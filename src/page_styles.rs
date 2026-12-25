@@ -34,6 +34,13 @@ a:hover { text-decoration: underline; }
 small { display: block; margin-top: 4px; color: #64748b; word-break: break-all; font-size: 12.5px; }
 .badge-ok { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
 .badge-warn { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
+.badge-err { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
+.toolbar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
+.toolbar-row input { padding: 7px 11px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13.5px; background: #ffffff; color: #0f172a; min-width: 240px; }
+.btn-primary { cursor: pointer; border: 1px solid #0f766e; background: #0f766e; color: #ffffff; border-radius: 6px; padding: 7px 13px; font-size: 13px; font-weight: 600; font-family: inherit; }
+.btn-primary:hover { background: #115e59; }
+.group-hdr { background: #f1f5f9; font-weight: 700; color: #334155; font-size: 13px; padding: 8px 16px; }
+.item-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; font-size: 12.5px; }
 "#
 }
 

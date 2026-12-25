@@ -43,6 +43,26 @@ pub fn purge_expired(cookies: &mut Vec<CookieItem>, now_secs: u64) -> usize {
     before - cookies.len()
 }
 
+/// Senkronize edilen çerez adları üzerinden (`SAPISID` veya `__Secure-3PSID`)
+/// aktif bir `google.com` oturumu olup olmadığını tespit eder. Çerez değerleri okunmaz/saklanmaz.
+pub fn has_google_session_cookie(cookies: &[CookieItem], now_secs: u64) -> bool {
+    cookies.iter().any(|c| {
+        let name = c.name.trim();
+        if name != "SAPISID" && name != "__Secure-3PSID" {
+            return false;
+        }
+        let domain = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let is_google_domain = domain == "google.com" || domain.ends_with(".google.com");
+        if !is_google_domain {
+            return false;
+        }
+        match c.expires_at {
+            Some(exp) if exp > 0 && exp <= now_secs => false,
+            _ => true,
+        }
+    })
+}
+
 /// RFC 3986 unreserved (`A-Z a-z 0-9 - . _ ~`) dışındaki tüm baytları `%XX` (büyük hex) ile kodlar.
 pub fn percent_encode_domain(domain: &str) -> String {
     let mut out = String::with_capacity(domain.len());
@@ -225,5 +245,33 @@ mod tests {
         assert_eq!(percent_decode_domain("%FF%FE"), None);
         // Boş girdi reddi
         assert_eq!(percent_decode_domain(""), None);
+    }
+
+    #[test]
+    fn google_session_cookie_detection_checks_names_domains_and_expiry() {
+        let now = 1_000_000u64;
+        // Farklı isimler veya benzer alan adları eşleşmemeli
+        assert!(!has_google_session_cookie(
+            &[
+                cookie("SID", "", ".google.com", None),
+                cookie("SAPISID", "", "evilgoogle.com", None),
+                cookie("SAPISID", "", ".google.com", Some(now - 10)),
+            ],
+            now
+        ));
+
+        // Geçerli SAPISID veya __Secure-3PSID google.com altında tespit edilmeli
+        assert!(has_google_session_cookie(
+            &[cookie("SAPISID", "", ".google.com", None)],
+            now
+        ));
+        assert!(has_google_session_cookie(
+            &[cookie("__Secure-3PSID", "", "accounts.google.com", Some(now + 3600))],
+            now
+        ));
+        assert!(has_google_session_cookie(
+            &[cookie("__Secure-3PSID", "", "google.com", Some(0))],
+            now
+        ));
     }
 }

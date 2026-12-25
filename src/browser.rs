@@ -111,21 +111,45 @@ pub struct CookieItem {
     pub expires_at: Option<u64>,
 }
 
+fn default_display_name() -> String {
+    "Kullanıcı".to_string()
+}
+
+fn default_avatar_color() -> u32 {
+    0x4285F4
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
+    #[serde(default = "default_display_name")]
     pub display_name: String,
+    #[serde(default = "default_avatar_color")]
     pub avatar_color: u32,
+    #[serde(default)]
     pub created_at: u64,
+    #[serde(default)]
+    pub signed_in: bool,
+    #[serde(default)]
+    pub email: String,
 }
 
 impl Default for UserProfile {
     fn default() -> Self {
         Self {
-            display_name: "Kullanıcı".to_string(),
-            avatar_color: 0x4285F4,
+            display_name: default_display_name(),
+            avatar_color: default_avatar_color(),
             created_at: now_secs(),
+            signed_in: false,
+            email: String::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryClearRange {
+    LastHour,
+    Today,
+    All,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,7 +353,62 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn format_history_day_label(visited_at: u64, now: u64) -> String {
+    if visited_at == 0 {
+        return "Tarih bilinmiyor".to_string();
+    }
+    let entry_day = visited_at / 86_400;
+    let today_day = now / 86_400;
+    if entry_day >= today_day {
+        return "Bugün".to_string();
+    }
+    if today_day - entry_day == 1 {
+        return "Dün".to_string();
+    }
+    // Howard Hinnant civil_from_days
+    let z = entry_day as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{d:02}.{m:02}.{year:04}")
+}
+
+fn download_display_parts(item: &DownloadItem) -> (String, String) {
+    if let Some(ref path) = item.path {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.display().to_string());
+        let folder = path
+            .parent()
+            .map(|p| p.display().to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Konum bilinmiyor".to_string());
+        (file_name, folder)
+    } else {
+        let file_name = url::Url::parse(&item.url)
+            .ok()
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|segs| segs.filter(|s| !s.is_empty()).last().map(str::to_string))
+            })
+            .unwrap_or_else(|| item.url.clone());
+        (file_name, "Konum bilinmiyor".to_string())
+    }
+}
+
 fn title_for_url(url: &str) -> String {
+    if url == "about:history" || url.starts_with("about:history?") {
+        return "Geçmiş".to_string();
+    }
     match url {
         "about:welcome" => "OxiBrowser".to_string(),
         "about:blank" => "Yeni Sekme".to_string(),
@@ -343,7 +422,7 @@ fn title_for_url(url: &str) -> String {
         "about:sync" => "Sync".to_string(),
         "about:extensions" => "Uzantılar".to_string(),
         "about:devtools" => "DevTools".to_string(),
-        "about:profile" => "Profil".to_string(),
+        "about:account" | "about:profile" => "Hesap".to_string(),
         "about:search-engines" => "Arama Motorları".to_string(),
         "about:import" => "İçe Aktar".to_string(),
         "about:import-bookmarks" => "İçe Aktar".to_string(),
@@ -915,21 +994,67 @@ impl Browser {
             let avatar_color = u32::from_str_radix(color_str, 16).unwrap_or(0x4285F4);
             let current_name = self.user_profile().display_name.clone();
             self.update_user_profile(&current_name, avatar_color);
-            self.current_url = "about:profile".to_string();
-            self.url_bar_text = self.current_url.clone();
-            self.url_bar_focused = false;
-            self.url_bar_select_all = false;
-            self.find_bar_active = false;
-            if let Some(tab) = self.active_tab_mut() {
-                tab.loading = false;
-                tab.url = "about:profile".to_string();
-                tab.title = title_for_url("about:profile");
-            }
-            self.persist_session();
-            return NavigationTarget::Html {
-                html: self.about_page_html("about:profile"),
-                url: "about:profile".to_string(),
+            return self.finish_internal_action("about:account");
+        }
+
+        if url == "about:account-signout" {
+            self.sign_out_account();
+            return self.finish_internal_action("about:account");
+        }
+
+        if url == "about:account-create" || url.starts_with("about:account-create?") {
+            let fallback_color = self.user_profile().avatar_color;
+            let (name, color, email) = Self::parse_account_create_params(&url, fallback_color);
+            self.create_local_account(&name, color, &email);
+            return self.finish_internal_action("about:account");
+        }
+
+        if matches!(
+            url.as_str(),
+            "about:clear-history"
+                | "about:clear-history-all"
+                | "about:clear-history-hour"
+                | "about:clear-history-today"
+        ) {
+            let range = match url.as_str() {
+                "about:clear-history-hour" => HistoryClearRange::LastHour,
+                "about:clear-history-today" => HistoryClearRange::Today,
+                _ => HistoryClearRange::All,
             };
+            self.clear_history_range(range);
+            return self.finish_internal_action("about:history");
+        }
+
+        if let Some(idx_str) = url.strip_prefix("about:delete-history-") {
+            if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                self.delete_history_at(idx);
+            } else {
+                self.status_message = "Geçersiz geçmiş kaydı indeksi".to_string();
+            }
+            return self.finish_internal_action("about:history");
+        }
+
+        if url == "about:clear-completed-downloads" {
+            self.clear_completed_downloads();
+            return self.finish_internal_action("about:downloads");
+        }
+
+        if let Some(idx_str) = url.strip_prefix("about:delete-download-") {
+            if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                self.delete_download_at(idx);
+            } else {
+                self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
+            }
+            return self.finish_internal_action("about:downloads");
+        }
+
+        if let Some(idx_str) = url.strip_prefix("about:show-download-") {
+            if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                self.reveal_download_in_folder(idx);
+            } else {
+                self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
+            }
+            return self.finish_internal_action("about:downloads");
         }
 
         if url.starts_with("about:import-history-")
@@ -983,21 +1108,7 @@ impl Browser {
             let name = url.trim_start_matches("about:set-name-");
             let current_color = self.user_profile().avatar_color;
             self.update_user_profile(name, current_color);
-            self.current_url = "about:profile".to_string();
-            self.url_bar_text = self.current_url.clone();
-            self.url_bar_focused = false;
-            self.url_bar_select_all = false;
-            self.find_bar_active = false;
-            if let Some(tab) = self.active_tab_mut() {
-                tab.loading = false;
-                tab.url = "about:profile".to_string();
-                tab.title = title_for_url("about:profile");
-            }
-            self.persist_session();
-            return NavigationTarget::Html {
-                html: self.about_page_html("about:profile"),
-                url: "about:profile".to_string(),
-            };
+            return self.finish_internal_action("about:account");
         }
 
         let is_about = url.starts_with("about:");
@@ -1348,16 +1459,203 @@ impl Browser {
     }
 
     pub fn update_user_profile(&mut self, display_name: &str, avatar_color: u32) {
+        let existing = self.profile.data.settings.user_profile.clone();
         self.profile.data.settings.user_profile = Some(UserProfile {
             display_name: display_name.to_string(),
             avatar_color,
-            created_at: self.profile.data.settings.user_profile
-                .as_ref()
-                .map(|p| p.created_at)
-                .unwrap_or_else(now_secs),
+            created_at: existing.as_ref().map(|p| p.created_at).unwrap_or_else(now_secs),
+            signed_in: existing.as_ref().map(|p| p.signed_in).unwrap_or(false),
+            email: existing.map(|p| p.email).unwrap_or_default(),
         });
         self.status_message = format!("Profil güncellendi: {}", display_name);
         let _ = self.profile.save();
+    }
+
+    pub fn create_local_account(&mut self, display_name: &str, avatar_color: u32, email: &str) {
+        let clean_name = display_name.trim();
+        let final_name = if clean_name.is_empty() {
+            default_display_name()
+        } else {
+            clean_name.chars().take(64).collect()
+        };
+        let clean_email: String = email.trim().chars().take(128).collect();
+        let created_at = self
+            .profile
+            .data
+            .settings
+            .user_profile
+            .as_ref()
+            .map(|p| p.created_at)
+            .unwrap_or_else(now_secs);
+        self.profile.data.settings.user_profile = Some(UserProfile {
+            display_name: final_name.clone(),
+            avatar_color,
+            created_at,
+            signed_in: true,
+            email: clean_email,
+        });
+        self.status_message = format!("Yerel hesap etkinleştirildi: {}", final_name);
+        let _ = self.profile.save();
+    }
+
+    pub fn sign_out_account(&mut self) {
+        if let Some(ref mut profile) = self.profile.data.settings.user_profile {
+            profile.signed_in = false;
+        }
+        self.status_message = "Hesaptan çıkış yapıldı; misafir modundasınız.".to_string();
+        let _ = self.profile.save();
+    }
+
+    pub fn has_google_session_hint(&self) -> bool {
+        crate::cookies::has_google_session_cookie(&self.profile.data.cookies, now_secs())
+    }
+
+    pub fn delete_history_at(&mut self, idx: usize) -> bool {
+        if idx >= self.profile.data.history.len() {
+            self.status_message = "Geçersiz geçmiş kaydı indeksi".to_string();
+            return false;
+        }
+        self.profile.data.history.remove(idx);
+        self.status_message = "Geçmiş kaydı silindi".to_string();
+        let _ = self.profile.save();
+        true
+    }
+
+    pub fn clear_history_range(&mut self, range: HistoryClearRange) -> usize {
+        self.clear_history_range_at(range, now_secs())
+    }
+
+    pub fn clear_history_range_at(&mut self, range: HistoryClearRange, now: u64) -> usize {
+        let before = self.profile.data.history.len();
+        match range {
+            HistoryClearRange::LastHour => {
+                let cutoff = now.saturating_sub(3_600);
+                self.profile
+                    .data
+                    .history
+                    .retain(|entry| entry.visited_at < cutoff);
+            }
+            HistoryClearRange::Today => {
+                let today_day = now / 86_400;
+                self.profile
+                    .data
+                    .history
+                    .retain(|entry| entry.visited_at / 86_400 < today_day);
+            }
+            HistoryClearRange::All => {
+                self.profile.data.history.clear();
+            }
+        }
+        let removed = before.saturating_sub(self.profile.data.history.len());
+        self.status_message = match range {
+            HistoryClearRange::LastHour => format!("Son 1 saatteki {removed} geçmiş kaydı silindi"),
+            HistoryClearRange::Today => format!("Bugünkü {removed} geçmiş kaydı silindi"),
+            HistoryClearRange::All => format!("Tüm geçmiş temizlendi ({removed} kayıt)"),
+        };
+        let _ = self.profile.save();
+        removed
+    }
+
+    pub fn delete_download_at(&mut self, idx: usize) -> bool {
+        if idx >= self.profile.data.downloads.len() {
+            self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
+            return false;
+        }
+        self.profile.data.downloads.remove(idx);
+        self.status_message = "İndirme kaydı listeden kaldırıldı".to_string();
+        let _ = self.profile.save();
+        true
+    }
+
+    pub fn clear_completed_downloads(&mut self) -> usize {
+        let before = self.profile.data.downloads.len();
+        self.profile
+            .data
+            .downloads
+            .retain(|item| item.state != DownloadState::Completed);
+        let removed = before.saturating_sub(self.profile.data.downloads.len());
+        self.status_message = format!("{removed} tamamlanan indirme kaydı temizlendi");
+        let _ = self.profile.save();
+        removed
+    }
+
+    pub fn download_path_for_reveal(&self, idx: usize) -> Option<PathBuf> {
+        let item = self.profile.data.downloads.get(idx)?;
+        let path = item.path.as_ref()?;
+        crate::win_focus::validate_existing_file_path(path)
+    }
+
+    pub fn reveal_download_in_folder(&mut self, idx: usize) -> bool {
+        let Some(item) = self.profile.data.downloads.get(idx) else {
+            self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
+            return false;
+        };
+        let Some(path) = item.path.as_deref() else {
+            self.status_message = "Bu indirme için dosya yolu kayıtlı değil".to_string();
+            return false;
+        };
+        if crate::win_focus::show_in_folder(path) {
+            self.status_message = "Dosya klasörde gösteriliyor".to_string();
+            true
+        } else {
+            self.status_message = "Dosya diskte bulunamadı veya klasörde gösterilemedi".to_string();
+            false
+        }
+    }
+
+    fn finish_internal_action(&mut self, page_url: &str) -> NavigationTarget {
+        self.current_url = page_url.to_string();
+        self.url_bar_text = self.current_url.clone();
+        self.url_bar_focused = false;
+        self.url_bar_select_all = false;
+        self.find_bar_active = false;
+        self.scroll_offset = 0.0;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.loading = false;
+            tab.url = page_url.to_string();
+            tab.title = title_for_url(page_url);
+        }
+        self.persist_session();
+        NavigationTarget::Html {
+            html: self.about_page_html(page_url),
+            url: page_url.to_string(),
+        }
+    }
+
+    pub fn parse_about_history_query(url: &str) -> Option<String> {
+        let qs = url.strip_prefix("about:history?")?;
+        for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+            if k == "q" {
+                return Some(v.into_owned());
+            }
+        }
+        Some(String::new())
+    }
+
+    fn parse_account_create_params(url: &str, fallback_color: u32) -> (String, u32, String) {
+        let mut name = String::new();
+        let mut color = fallback_color;
+        let mut email = String::new();
+        if let Some(qs) = url.strip_prefix("about:account-create?") {
+            for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+                match k.as_ref() {
+                    "name" => name = v.into_owned(),
+                    "email" => email = v.into_owned(),
+                    "color" => {
+                        let hex = v
+                            .trim()
+                            .trim_start_matches("0x")
+                            .trim_start_matches("0X")
+                            .trim_start_matches('#');
+                        if let Ok(parsed) = u32::from_str_radix(hex, 16) {
+                            color = parsed;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (name, color, email)
     }
 
     pub fn set_default_search_engine(&mut self, engine: &str) {
@@ -2137,12 +2435,15 @@ impl Browser {
     }
 
     fn about_page_html(&self, url: &str) -> String {
+        if let Some(query) = Self::parse_about_history_query(url) {
+            return self.history_html(&query);
+        }
         match url {
             "about:blank" => {
                 "<html><head><title>Yeni Sekme</title></head><body></body></html>".to_string()
             }
             "about:version" => self.about_version_html(),
-            "about:history" => self.history_html(),
+            "about:history" => self.history_html(""),
             "about:downloads" => self.downloads_html(),
             "about:bookmarks" => self.bookmarks_html(),
             "about:settings" => self.settings_html(),
@@ -2153,7 +2454,7 @@ impl Browser {
             "about:extensions" => self.extensions_html(),
             "about:devtools" => self.devtools_html(),
             "about:welcome" => self.welcome_html(),
-            "about:profile" => self.profile_html(),
+            "about:account" | "about:profile" => self.account_html(),
             "about:search-engines" => self.search_engines_html(),
             "about:import" => self.import_html(),
             "about:import-bookmarks" => self.import_bookmarks_html(),
@@ -2650,7 +2951,7 @@ document.addEventListener('click', function (e) {
         <div class="feature"><h3>Güvenlik ve Şifreleme</h3><p>TLS 1.2/1.3 (rustls + ring / WebView2), AES-256-GCM parola kasası (Windows DPAPI), SHA-256 bütünlük doğrulaması. <a href="about:security">Güvenlik ve TLS raporu</a> · <a href="about:shield">OxiShield</a></p></div>
         <div class="feature"><h3>Gizli Mod</h3><p><span class="shortcut">Cmd/Ctrl + Shift + N</span> ile WebView InPrivate/gizli sekme açın. Gizli sekmelerde geçmiş, parola ve oturum diske yazılmaz.</p></div>
         <div class="feature"><h3>Araçlar</h3><p><a href="about:vault">OxiVault</a> · <a href="about:performance">Performans</a> · <a href="about:bookmarks">Yer imleri</a> · <a href="about:downloads">İndirilenler</a> · <a href="about:passwords">Şifreler</a> · <a href="about:cookies">Cookie'ler</a> · <a href="about:sync">Sync</a> · <a href="about:extensions">Uzantılar</a> · <a href="about:devtools">DevTools</a></p></div>
-        <p><a href="about:profile">Profil</a> · <a href="about:settings">Ayarlar</a> · <a href="about:version">Sürüm bilgisi</a> · <a href="https://example.com">İnternet testi (example.com)</a></p>
+        <p><a href="about:account">Hesap</a> · <a href="about:import">İçe Aktar</a> · <a href="about:settings">Ayarlar</a> · <a href="about:version">Sürüm bilgisi</a> · <a href="https://example.com">İnternet testi (example.com)</a></p>
     </div>
     {script}
 </body>
@@ -2661,45 +2962,122 @@ document.addEventListener('click', function (e) {
         )
     }
 
-    fn history_html(&self) -> String {
+    fn history_html(&self, query: &str) -> String {
+        let now = now_secs();
+        let q_trimmed = query.trim();
+        let q_lc = q_trimmed.to_lowercase();
         let mut items = String::new();
-        for entry in self.profile.data.history.iter().rev().take(200) {
+        let mut current_group: Option<String> = None;
+        let mut rendered = 0usize;
+
+        for (idx, entry) in self.profile.data.history.iter().enumerate().rev() {
+            if !q_lc.is_empty()
+                && !entry.title.to_lowercase().contains(&q_lc)
+                && !entry.url.to_lowercase().contains(&q_lc)
+            {
+                continue;
+            }
+            let day_label = format_history_day_label(entry.visited_at, now);
+            if current_group.as_deref() != Some(day_label.as_str()) {
+                items.push_str(&format!(
+                    r#"<li class="group-hdr">{}</li>"#,
+                    Self::escape_html(&day_label)
+                ));
+                current_group = Some(day_label);
+            }
             items.push_str(&format!(
-                r#"<li><a href="{url}">{title}</a><small>{url}</small></li>"#,
+                r#"<li><a href="{url}">{title}</a><small>{url}</small><div class="item-actions"><a href="about:delete-history-{idx}">Sil</a></div></li>"#,
                 title = Self::escape_html(&entry.title),
-                url = Self::escape_html(&entry.url)
+                url = Self::escape_html(&entry.url),
+                idx = idx
             ));
+            rendered += 1;
+            if rendered >= 500 {
+                break;
+            }
         }
-        if items.is_empty() {
-            items.push_str("<li>Henüz geçmiş yok.</li>");
+        if rendered == 0 {
+            let empty_msg = if q_trimmed.is_empty() {
+                "Henüz geçmiş yok."
+            } else {
+                "Aramanızla eşleşen geçmiş kaydı yok."
+            };
+            items.push_str(&format!("<li>{empty_msg}</li>"));
         }
-        self.list_page_html("Geçmiş", "Ziyaret edilen sayfalar", &items)
+
+        let reset_link = if q_trimmed.is_empty() {
+            String::new()
+        } else {
+            r#"<a href="about:history">Aramayı temizle</a>"#.to_string()
+        };
+        let controls = format!(
+            r#"<div class="toolbar-row"><input id="history-search" type="search" value="{q}" placeholder="Geçmişte ara (başlık veya URL)"><button id="history-search-btn" class="btn-primary" type="button">Ara</button>{reset_link}<a href="about:clear-history-hour">Son 1 saati temizle</a><a href="about:clear-history-today">Bugünü temizle</a><a href="about:clear-history-all">Tümünü temizle</a></div>"#,
+            q = Self::escape_html(q_trimmed),
+            reset_link = reset_link
+        );
+        let search_script = r#"<script>
+(function () {
+  var inp = document.getElementById('history-search');
+  var btn = document.getElementById('history-search-btn');
+  function go() {
+    var q = inp ? inp.value.trim() : '';
+    var target = q ? ('about:history?q=' + encodeURIComponent(q)) : 'about:history';
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify({ kind: 'internal-nav', url: target }));
+    }
+  }
+  if (btn) btn.addEventListener('click', go);
+  if (inp) inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') go(); });
+})();
+</script>"#;
+        self.list_page_html_with_extra(
+            "Geçmiş",
+            "Ziyaret edilen sayfalar (en yeni 500 kayıt, gizli sekmeler kaydedilmez)",
+            &controls,
+            &items,
+            search_script,
+        )
     }
 
     fn downloads_html(&self) -> String {
         let mut items = String::new();
-        for item in self.profile.data.downloads.iter().rev().take(200) {
-            let state = match item.state {
-                DownloadState::InProgress => "Sürüyor",
-                DownloadState::Completed => "Tamamlandı",
-                DownloadState::Failed => "Başarısız",
+        for (idx, item) in self.profile.data.downloads.iter().enumerate().rev().take(200) {
+            let (badge_cls, state) = match item.state {
+                DownloadState::InProgress => ("badge-warn", "İndiriliyor"),
+                DownloadState::Completed => ("badge-ok", "Tamamlandı"),
+                DownloadState::Failed => ("badge-err", "Başarısız"),
             };
-            let path = item
-                .path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "Konum bilinmiyor".to_string());
+            let (file_name, folder) = download_display_parts(item);
+            let show_link = if item.path.is_some() {
+                format!(r#"<a href="about:show-download-{idx}">Klasörde göster</a>"#)
+            } else {
+                String::new()
+            };
             items.push_str(&format!(
-                r#"<li><a href="{url}">{url}</a><small>{state} · {path}</small></li>"#,
-                url = Self::escape_html(&item.url),
+                r#"<li><strong>{file_name} <span class="{badge_cls}">{state}</span></strong><small>Klasör: {folder}</small><small><a href="{url}">{url}</a></small><div class="item-actions">{show_link}<a href="about:delete-download-{idx}">Kayıttan kaldır</a></div></li>"#,
+                file_name = Self::escape_html(&file_name),
+                badge_cls = badge_cls,
                 state = state,
-                path = Self::escape_html(&path)
+                folder = Self::escape_html(&folder),
+                url = Self::escape_html(&item.url),
+                show_link = show_link,
+                idx = idx
             ));
         }
         if items.is_empty() {
             items.push_str("<li>Henüz indirme yok.</li>");
         }
-        self.list_page_html("İndirilenler", "İndirme kayıtları", &items)
+        let controls = format!(
+            r#"<div class="toolbar-row"><a href="about:clear-completed-downloads">Tamamlananları temizle</a><small style="margin:0;">{status}</small></div>"#,
+            status = Self::escape_html(&self.status_message)
+        );
+        self.list_page_html_with_extra(
+            "İndirilenler",
+            "İndirme kayıtları (dosyalar asla doğrudan çalıştırılmaz)",
+            &controls,
+            &items,
+            "",
+        )
     }
 
     fn bookmarks_html(&self) -> String {
@@ -2728,7 +3106,7 @@ document.addEventListener('click', function (e) {
         let items = format!(
             r#"
             <li><strong>Kullanıcı</strong><small><span style="display:inline-block;width:16px;height:16px;border-radius:50%;background:{avatar_color};vertical-align:middle;margin-right:6px;"></span>{name}</small></li>
-            <li><a href="about:profile">Profil ayarları</a><small>İsim ve avatar rengini değiştir</small></li>
+            <li><a href="about:account">Hesap ve profil ayarları</a><small>İsteğe bağlı yerel hesap, avatar rengi ve Google oturumu</small></li>
             <li><strong>Ana sayfa</strong><small>{home}</small></li>
             <li><strong>Arama motoru</strong><small>{search}</small></li>
             <li><a href="about:search-engines">Arama motorunu değiştir</a><small>Google, Bing, DuckDuckGo, Yahoo</small></li>
@@ -2737,7 +3115,7 @@ document.addEventListener('click', function (e) {
             <li><a href="about:shield">OxiShield — Gizlilik Kalkanı</a><small>İzleyici/reklam/phishing engelleme ve HTTPS-Only modu ({blocked_count} engellendi)</small></li>
             <li><a href="about:performance">Performans ve Bellek</a><small>Donanım hızlandırma profili, Memory Saver ve asenkron disk yazımı</small></li>
             <li><a href="about:bookmarks">Yer imleri</a><small>{bookmark_count} kayıtlı yer imi</small></li>
-            <li><a href="about:import-bookmarks">Chrome'dan yer imi içe aktar</a><small>Yerel Chrome Bookmarks JSON dosyasını oku</small></li>
+            <li><a href="about:import">Chrome ve Edge'den içe aktar</a><small>Geçmiş ve yer imlerini salt-okunur içe aktar</small></li>
             <li><a href="about:vault">OxiVault — Ana Parolalı Şifre Kasası</a><small>PBKDF2-HMAC-SHA256 + AES-256-GCM kilitlenebilir yerel kasa ({vault_count} kayıt)</small></li>
             <li><a href="about:passwords">Şifre yöneticisi</a><small>{password_count} AES-256-GCM şifreli giriş</small></li>
             <li><a href="about:cookies">Cookie yönetimi</a><small>{cookie_count} WebView cookie kaydı</small></li>
@@ -2915,9 +3293,10 @@ document.addEventListener('click', function (e) {
         )
     }
 
-    fn profile_html(&self) -> String {
+    fn account_html(&self) -> String {
         let profile = self.user_profile();
         let avatar_color = format!("#{:06X}", profile.avatar_color);
+        let color_hex = format!("{:06X}", profile.avatar_color);
         let colors = [
             ("0x4285F4", "Mavi"), ("0xEA4335", "Kırmızı"), ("0xFBBC04", "Sarı"),
             ("0x34A853", "Yeşil"), ("0x8E44AD", "Mor"), ("0xE67E22", "Turuncu"),
@@ -2928,24 +3307,92 @@ document.addEventListener('click', function (e) {
             let hex = format!("#{}", &color[2..]);
             let selected = hex.eq_ignore_ascii_case(&avatar_color);
             color_buttons.push_str(&format!(
-                r#"<a href="about:set-avatar-{}" style="display:inline-block;width:32px;height:32px;border-radius:50%;background:{};margin:4px;border:3px solid {};" title="{}"></a>"#,
+                r#"<a href="about:set-avatar-{}" style="display:inline-block;width:28px;height:28px;border-radius:50%;background:{};margin:4px;border:3px solid {};" title="{}"></a>"#,
                 &color[2..], hex, if selected { "#0f172a" } else { "transparent" }, name
             ));
         }
-        let items = format!(
-            r#"
-            <li><strong>Mevcut profil</strong><small><span style="display:inline-block;width:24px;height:24px;border-radius:50%;background:{avatar_color};vertical-align:middle;margin-right:8px;"></span>{name}</small></li>
-            <li><strong>Avatar rengi seç</strong><small>{colors}</small></li>
-            <li><a href="about:set-name-Kullanıcı">Varsayılan isme dön</a><small>İsmi "Kullanıcı" olarak sıfırla</small></li>
-            "#,
-            name = Self::escape_html(&profile.display_name),
-            avatar_color = avatar_color,
-            colors = color_buttons
-        );
-        self.list_page_html(
-            "Profil",
-            "Kullanıcı profil ayarları",
+
+        let honest_note = "Google, üçüncü taraf tarayıcılara Chrome Sync API'sini açmaz; geçmiş/yer imleri Chrome'dan içe aktarılır, Google hesabınıza OxiBrowser içinde tekrar giriş yaparsınız.";
+        let google_login_url = "https://accounts.google.com/ServiceLogin?continue=https://www.google.com/";
+        let escaped_name = Self::escape_html(&profile.display_name);
+        let escaped_email = Self::escape_html(&profile.email);
+        let google_badge = if self.has_google_session_hint() {
+            r#"<span class="badge-ok">Google oturumu açık</span>"#
+        } else {
+            r#"<span class="badge-warn">Google oturumu yok</span>"#
+        };
+
+        let items = if profile.signed_in {
+            let initial = profile
+                .display_name
+                .chars()
+                .next()
+                .unwrap_or('K')
+                .to_uppercase()
+                .to_string();
+            let email_line = if profile.email.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<small>{escaped_email}</small>"#)
+            };
+            format!(
+                r#"
+                <li><strong><span style="display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;background:{avatar_color};color:#ffffff;font-size:13px;font-weight:700;vertical-align:middle;margin-right:8px;">{initial}</span>{name} <span class="badge-ok">Yerel Hesap</span></strong>{email_line}<div class="item-actions"><a href="about:account-signout">Çıkış yap</a></div><small>Çıkış yaptığınızda misafir moduna dönersiniz; yer imleri, geçmiş, indirmeler ve parolalarınız korunur.</small></li>
+                <li><strong>Ad ve avatar rengini güncelle</strong><div class="toolbar-row" style="margin-top:8px;margin-bottom:6px;"><input id="account-name-input" type="text" maxlength="64" value="{name}" placeholder="Görünen ad"><button id="account-create-btn" class="btn-primary" type="button" data-color="{color_hex}">Güncelle</button></div><small>{colors}</small></li>
+                <li><strong>Google Oturumu: {google_badge}</strong><small>WebView2 çerez adları (SAPISID / __Secure-3PSID) üzerinden kontrol edilir; değerler asla saklanmaz.</small><div class="item-actions"><a href="{google_login_url}">Google ile giriş yap</a><a href="about:cookies">Çerezleri yönet</a><a href="about:clear-cookies">Tüm çerezleri temizle</a></div></li>
+                <li><a href="about:import">Chrome'dan içe aktar</a><small>Yer imleri ve geçmişinizi yerel Chrome profilinden içe aktarın.</small></li>
+                <li><strong>Bilgi</strong><small>{honest_note}</small></li>
+                "#,
+                avatar_color = avatar_color,
+                initial = Self::escape_html(&initial),
+                name = escaped_name,
+                email_line = email_line,
+                color_hex = color_hex,
+                colors = color_buttons,
+                google_badge = google_badge,
+                google_login_url = google_login_url,
+                honest_note = honest_note
+            )
+        } else {
+            format!(
+                r#"
+                <li><strong>Misafir Modu</strong><small>Hesapsız kullanıyorsunuz — tüm özellikler çalışır.</small></li>
+                <li><strong>Yerel hesap oluştur</strong><small>İsteğe bağlı olarak adınız ve avatar renginizle yerel profil oluşturun.</small><div class="toolbar-row" style="margin-top:8px;margin-bottom:6px;"><input id="account-name-input" type="text" maxlength="64" value="" placeholder="Adınız (ör. Kutay)"><button id="account-create-btn" class="btn-primary" type="button" data-color="{color_hex}">Yerel hesap oluştur</button></div><small>Avatar rengi: {colors}</small></li>
+                <li><strong>Google Oturumu: {google_badge}</strong><small>Mevcut sekmede Google oturum açma sayfasını açar; çerezler yalnızca WebView2 profilinizde saklanır.</small><div class="item-actions"><a href="{google_login_url}">Google ile giriş yap</a><a href="about:cookies">Çerezleri yönet</a><a href="about:clear-cookies">Tüm çerezleri temizle</a></div></li>
+                <li><a href="about:import">Chrome'dan içe aktar</a><small>Yer imleri ve tarama verilerini Chrome'dan aktarın.</small></li>
+                <li><strong>Bilgi</strong><small>{honest_note}</small></li>
+                "#,
+                color_hex = color_hex,
+                colors = color_buttons,
+                google_badge = google_badge,
+                google_login_url = google_login_url,
+                honest_note = honest_note
+            )
+        };
+
+        let account_script = r#"<script>
+(function () {
+  var inp = document.getElementById('account-name-input');
+  var btn = document.getElementById('account-create-btn');
+  function createAccount() {
+    var name = inp ? inp.value.trim() : '';
+    var color = btn ? (btn.getAttribute('data-color') || '4285F4') : '4285F4';
+    var target = 'about:account-create?name=' + encodeURIComponent(name) + '&color=' + encodeURIComponent(color);
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify({ kind: 'internal-nav', url: target }));
+    }
+  }
+  if (btn) btn.addEventListener('click', createAccount);
+  if (inp) inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') createAccount(); });
+})();
+</script>"#;
+
+        self.list_page_html_with_extra(
+            "Hesap",
+            "İsteğe bağlı yerel hesap ve Google oturum durumu",
+            "",
             &items,
+            account_script,
         )
     }
 
@@ -3529,6 +3976,17 @@ document.addEventListener('click', function (e) {
     }
 
     fn list_page_html(&self, title: &str, subtitle: &str, items: &str) -> String {
+        self.list_page_html_with_extra(title, subtitle, "", items, "")
+    }
+
+    fn list_page_html_with_extra(
+        &self,
+        title: &str,
+        subtitle: &str,
+        controls: &str,
+        items: &str,
+        extra_script: &str,
+    ) -> String {
         format!(
             r#"
 <!DOCTYPE html>
@@ -3541,17 +3999,21 @@ document.addEventListener('click', function (e) {
     <main>
         <h1>{title}</h1>
         <p>{subtitle}</p>
+        {controls}
         <ul>{items}</ul>
     </main>
     {script}
+    {extra_script}
 </body>
 </html>
 "#,
             css = crate::page_styles::list_page_css(),
             title = Self::escape_html(title),
             subtitle = Self::escape_html(subtitle),
+            controls = controls,
             items = items,
-            script = Self::internal_nav_script()
+            script = Self::internal_nav_script(),
+            extra_script = extra_script
         )
     }
 
@@ -4510,5 +4972,250 @@ mod tests {
         assert!(!browser.pending_sleep_now);
         let _ = browser.plan_navigation("about:perf-sleep-now");
         assert!(browser.pending_sleep_now);
+    }
+
+    #[test]
+    fn history_search_day_grouping_cap_delete_and_clear_ranges() {
+        let now = now_secs();
+        assert_eq!(format_history_day_label(0, now), "Tarih bilinmiyor");
+        assert_eq!(format_history_day_label(now, now), "Bugün");
+        assert_eq!(format_history_day_label(now.saturating_sub(86_400), now), "Dün");
+        // 2024-02-29 artık yıl günü (Unix day 19782)
+        assert_eq!(
+            format_history_day_label(19_782 * 86_400 + 3600, now),
+            "29.02.2024"
+        );
+
+        let guard = TempProfileGuard::new("history_faz6a");
+        let mut browser = guard.browser();
+        browser.new_tab("about:history");
+
+        // 520 kayıt ekle → render sınırı en yeni 500 olmalı
+        for i in 0..520 {
+            browser.profile.data.history.push(HistoryEntry {
+                title: if i == 519 {
+                    "Rust Kılavuzu".to_string()
+                } else {
+                    format!("Sayfa {i}")
+                },
+                url: format!("https://site-{i}.example"),
+                visited_at: now.saturating_sub(7_200),
+            });
+        }
+
+        match browser.navigation_target_for_url("about:history") {
+            NavigationTarget::Html { html, .. } => {
+                assert_eq!(html.matches("about:delete-history-").count(), 500);
+            }
+            NavigationTarget::Url(_) => panic!("about:history HTML dönmeli"),
+        }
+
+        // Arama: büyük/küçük harf duyarsız ve XSS kaçışlı
+        match browser.navigation_target_for_url("about:history?q=rUsT") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("Rust Kılavuzu"));
+                assert_eq!(html.matches("about:delete-history-").count(), 1);
+            }
+            NavigationTarget::Url(_) => panic!("about:history?q= HTML dönmeli"),
+        }
+
+        // Tek kayıt silme ve sınır dışı indeks reddi
+        assert!(!browser.delete_history_at(9999));
+        let prev_len = browser.profile.data.history.len();
+        let _ = browser.plan_navigation("about:delete-history-0");
+        assert_eq!(browser.profile.data.history.len(), prev_len - 1);
+
+        // Zaman aralığı temizleme (son 1 saat / bugün / tümü)
+        browser.profile.data.history.clear();
+        let fixed_now = 20_000 * 86_400 + 10_000;
+        browser.profile.data.history.push(HistoryEntry {
+            title: "Eski".to_string(),
+            url: "https://old.example".to_string(),
+            visited_at: fixed_now - 2 * 86_400,
+        });
+        browser.profile.data.history.push(HistoryEntry {
+            title: "Bugün sabah".to_string(),
+            url: "https://today.example".to_string(),
+            visited_at: fixed_now - 7_200,
+        });
+        browser.profile.data.history.push(HistoryEntry {
+            title: "Son saat".to_string(),
+            url: "https://hour.example".to_string(),
+            visited_at: fixed_now - 300,
+        });
+        assert_eq!(
+            browser.clear_history_range_at(HistoryClearRange::LastHour, fixed_now),
+            1
+        );
+        assert_eq!(browser.profile.data.history.len(), 2);
+        assert_eq!(
+            browser.clear_history_range_at(HistoryClearRange::Today, fixed_now),
+            1
+        );
+        assert_eq!(browser.profile.data.history.len(), 1);
+        assert_eq!(browser.profile.data.history[0].url, "https://old.example");
+        assert_eq!(
+            browser.clear_history_range_at(HistoryClearRange::All, fixed_now),
+            1
+        );
+        assert!(browser.profile.data.history.is_empty());
+
+        // Gizli sekmede gezinme geçmişe yazılmaz
+        let inc_id = browser.new_incognito_tab("https://secret-incog.example");
+        browser.finish_tab_load(inc_id, "https://secret-incog.example");
+        assert!(browser.profile.data.history.is_empty());
+    }
+
+    #[test]
+    fn downloads_badges_delete_clear_completed_and_reveal_validation() {
+        let guard = TempProfileGuard::new("downloads_faz6a");
+        let existing_file = guard.dir.join("rapor.pdf");
+        std::fs::write(&existing_file, b"pdf-stub").unwrap();
+        let missing_file = guard.dir.join("yok.bin");
+
+        let mut browser = guard.browser();
+        browser.new_tab("about:downloads");
+        browser.profile.data.downloads.push(DownloadItem {
+            url: "https://dl.example/files/rapor.pdf".to_string(),
+            path: Some(existing_file.clone()),
+            state: DownloadState::Completed,
+            started_at: 1,
+            finished_at: Some(2),
+        });
+        browser.profile.data.downloads.push(DownloadItem {
+            url: "https://dl.example/files/suruyor.zip".to_string(),
+            path: None,
+            state: DownloadState::InProgress,
+            started_at: 3,
+            finished_at: None,
+        });
+        browser.profile.data.downloads.push(DownloadItem {
+            url: "https://dl.example/files/hata.tar".to_string(),
+            path: Some(missing_file),
+            state: DownloadState::Failed,
+            started_at: 4,
+            finished_at: Some(5),
+        });
+
+        match browser.navigation_target_for_url("about:downloads") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("Tamamlandı"));
+                assert!(html.contains("İndiriliyor"));
+                assert!(html.contains("Başarısız"));
+                assert!(html.contains("rapor.pdf"));
+                assert!(html.contains("about:show-download-0"));
+                assert!(html.contains("about:delete-download-0"));
+                assert!(html.contains("about:clear-completed-downloads"));
+            }
+            NavigationTarget::Url(_) => panic!("about:downloads HTML dönmeli"),
+        }
+
+        // Dosya yolu doğrulama
+        assert!(browser.download_path_for_reveal(0).is_some());
+        assert!(browser.download_path_for_reveal(1).is_none());
+        assert!(browser.download_path_for_reveal(2).is_none());
+        assert!(browser.download_path_for_reveal(99).is_none());
+
+        // Dizin yolu reddedilmeli
+        browser.profile.data.downloads.push(DownloadItem {
+            url: "https://dl.example/dir".to_string(),
+            path: Some(guard.dir.clone()),
+            state: DownloadState::Completed,
+            started_at: 6,
+            finished_at: Some(7),
+        });
+        assert!(browser.download_path_for_reveal(3).is_none());
+
+        // Tamamlananları temizle → InProgress ve Failed korunur
+        assert_eq!(browser.clear_completed_downloads(), 2);
+        assert_eq!(browser.profile.data.downloads.len(), 2);
+        assert!(browser.delete_download_at(0));
+        assert!(!browser.delete_download_at(99));
+        assert_eq!(browser.profile.data.downloads.len(), 1);
+        assert_eq!(browser.profile.data.downloads[0].state, DownloadState::Failed);
+    }
+
+    #[test]
+    fn optional_account_guest_create_signout_legacy_deserialize_and_google_hint() {
+        let legacy: UserProfile =
+            serde_json::from_str(r#"{"display_name":"Eski","avatar_color":4359668,"created_at":10}"#)
+                .expect("eski UserProfile JSON çözülmeli");
+        assert!(!legacy.signed_in);
+        assert!(legacy.email.is_empty());
+
+        let guard = TempProfileGuard::new("account_faz6a");
+        let mut browser = guard.browser();
+        browser.new_tab("about:account");
+
+        // Misafir durumu (hem about:account hem about:profile)
+        for route in ["about:account", "about:profile"] {
+            match browser.navigation_target_for_url(route) {
+                NavigationTarget::Html { html, .. } => {
+                    assert!(html.contains("Misafir Modu"));
+                    assert!(html.contains("Google ile giriş yap"));
+                    assert!(html.contains("Chrome&#39;dan içe aktar") || html.contains("Chrome'dan içe aktar"));
+                    assert!(html.contains("Chrome Sync API"));
+                    assert!(html.contains("Google oturumu yok"));
+                }
+                NavigationTarget::Url(_) => panic!("{route} HTML dönmeli"),
+            }
+        }
+
+        // Yerel veri ekle (çıkış sonrası korunmalı)
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Rust".to_string(),
+            url: "https://www.rust-lang.org".to_string(),
+            created_at: 1,
+        });
+        browser.profile.data.history.push(HistoryEntry {
+            title: "Example".to_string(),
+            url: "https://example.com".to_string(),
+            visited_at: now_secs(),
+        });
+        browser.profile.data.downloads.push(DownloadItem {
+            url: "https://example.com/a.bin".to_string(),
+            path: None,
+            state: DownloadState::Completed,
+            started_at: 1,
+            finished_at: Some(2),
+        });
+        assert!(browser.save_password_for_url("https://example.com/login", "u", "Secret!12"));
+
+        // Yerel hesap oluştur → kalıcı olmalı
+        let _ = browser.plan_navigation("about:account-create?name=Kutay&color=EA4335");
+        assert!(browser.user_profile().signed_in);
+        assert_eq!(browser.user_profile().display_name, "Kutay");
+        assert_eq!(browser.user_profile().avatar_color, 0xEA4335);
+
+        let reloaded = guard.browser();
+        assert!(reloaded.user_profile().signed_in);
+        assert_eq!(reloaded.user_profile().display_name, "Kutay");
+
+        // Google oturum ipucu (sadece çerez adı, değer boş)
+        browser.sync_cookies_from_webview(vec![CookieItem {
+            name: "SAPISID".to_string(),
+            value: "never-stored".to_string(),
+            domain: ".google.com".to_string(),
+            path: "/".to_string(),
+            created_at: 1,
+            expires_at: None,
+        }]);
+        match browser.navigation_target_for_url("about:account") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("Google oturumu açık"));
+                assert!(html.contains("about:cookies"));
+                assert!(html.contains("about:clear-cookies"));
+                assert!(!html.contains("never-stored"));
+            }
+            NavigationTarget::Url(_) => panic!("about:account HTML dönmeli"),
+        }
+
+        // Çıkış yap → misafir moduna döner, yerel veriler korunur
+        let _ = browser.plan_navigation("about:account-signout");
+        assert!(!browser.user_profile().signed_in);
+        assert_eq!(browser.profile.data.bookmarks.len(), 1);
+        assert_eq!(browser.profile.data.history.len(), 1);
+        assert_eq!(browser.profile.data.downloads.len(), 1);
+        assert_eq!(browser.profile.data.passwords.len(), 1);
     }
 }
