@@ -29,6 +29,22 @@ impl Drop for ClipboardGuard {
     }
 }
 
+/// Windows'ta `winit::window::WindowAttributesExtWindows::with_owner_window` için ham `HWND` değeri.
+pub fn raw_hwnd_isize(window: &winit::window::Window) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        let raw = window.window_handle().ok()?;
+        if let RawWindowHandle::Win32(handle) = raw.as_raw() {
+            return Some(handle.hwnd.get());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+    None
+}
+
 /// Child WebView2 odağı tuttuğunda ana winit penceresine klavye odağını geri verir.
 pub fn focus_parent_window(window: &winit::window::Window) {
     #[cfg(windows)]

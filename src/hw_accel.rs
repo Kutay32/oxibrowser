@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 /// `wry 0.55.1` içinde `with_additional_browser_args` çağrıldığında varsayılan
@@ -192,8 +192,8 @@ pub fn select_all_sleepable_background_tabs(
 
 enum WriterMsg {
     Write(Vec<u8>),
-    Flush(Sender<()>),
-    Shutdown(Sender<()>),
+    Flush(Sender<Result<(), String>>),
+    Shutdown(Sender<Result<(), String>>),
 }
 
 /// Arka plan iş parçacığında (`oxibrowser-io`) ardışık profil yazımlarını birleştirip
@@ -201,18 +201,22 @@ enum WriterMsg {
 pub struct AsyncProfileWriter {
     tx: Sender<WriterMsg>,
     handle: Mutex<Option<JoinHandle<()>>>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl AsyncProfileWriter {
     pub fn new(path: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel::<WriterMsg>();
+        let last_error = Arc::new(Mutex::new(None));
+        let err_slot = last_error.clone();
         let handle = thread::Builder::new()
             .name("oxibrowser-io".to_string())
-            .spawn(move || writer_loop(path, rx))
+            .spawn(move || writer_loop(path, rx, err_slot))
             .ok();
         Self {
             tx,
             handle: Mutex::new(handle),
+            last_error,
         }
     }
 
@@ -220,11 +224,18 @@ impl AsyncProfileWriter {
         self.tx.send(WriterMsg::Write(json_bytes)).map_err(|_| ())
     }
 
-    pub fn flush(&self) {
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn flush(&self) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::channel();
-        if self.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv();
-        }
+        self.tx
+            .send(WriterMsg::Flush(ack_tx))
+            .map_err(|_| "Arka plan yazıcı kanalı kapalı".to_string())?;
+        ack_rx
+            .recv()
+            .map_err(|_| "Arka plan yazıcı yanıt vermedi".to_string())?
     }
 }
 
@@ -242,7 +253,23 @@ impl Drop for AsyncProfileWriter {
     }
 }
 
-fn writer_loop(path: PathBuf, rx: Receiver<WriterMsg>) {
+fn write_atomic_with_retry(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
+    match crate::crypto::write_file_atomic(path, bytes, false) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            thread::sleep(std::time::Duration::from_millis(15));
+            crate::crypto::write_file_atomic(path, bytes, false).map_err(|retry_err| {
+                format!("{retry_err} (ilk deneme: {first_err})")
+            })
+        }
+    }
+}
+
+fn writer_loop(
+    path: PathBuf,
+    rx: Receiver<WriterMsg>,
+    last_error: Arc<Mutex<Option<String>>>,
+) {
     while let Ok(msg) = rx.recv() {
         match msg {
             WriterMsg::Write(mut latest) => {
@@ -264,25 +291,46 @@ fn writer_loop(path: PathBuf, rx: Receiver<WriterMsg>) {
                     }
                 }
 
-                if let Err(err) = crate::crypto::write_file_atomic(&path, &latest, false) {
-                    log::warn!("Arka plan profil yazımı başarısız ({}): {}", path.display(), err);
+                let res = write_atomic_with_retry(&path, &latest);
+                match &res {
+                    Ok(()) => {
+                        if let Ok(mut slot) = last_error.lock() {
+                            *slot = None;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("Arka plan profil yazımı başarısız ({}): {}", path.display(), err);
+                        if let Ok(mut slot) = last_error.lock() {
+                            *slot = Some(err.clone());
+                        }
+                    }
                 }
 
                 for ack in flush_acks {
-                    let _ = ack.send(());
+                    let _ = ack.send(res.clone());
                 }
                 if !shutdown_acks.is_empty() {
                     for ack in shutdown_acks {
-                        let _ = ack.send(());
+                        let _ = ack.send(res.clone());
                     }
                     break;
                 }
             }
             WriterMsg::Flush(ack) => {
-                let _ = ack.send(());
+                let current_err = last_error.lock().ok().and_then(|g| g.clone());
+                let res = match current_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
+                let _ = ack.send(res);
             }
             WriterMsg::Shutdown(ack) => {
-                let _ = ack.send(());
+                let current_err = last_error.lock().ok().and_then(|g| g.clone());
+                let res = match current_err {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
+                let _ = ack.send(res);
                 break;
             }
         }
@@ -405,12 +453,32 @@ mod tests {
             let payload = format!(r#"{{"seq":{i}}}"#).into_bytes();
             writer.enqueue(payload).expect("kuyruğa yazılmalı");
         }
-        writer.flush();
+        writer.flush().expect("yazım başarılı olmalı");
 
         let disk = std::fs::read_to_string(&path).expect("profil dosyası yazılmış olmalı");
         assert_eq!(disk, r#"{"seq":49}"#);
+        assert_eq!(writer.last_error(), None);
 
         drop(writer);
+    }
+
+    #[test]
+    fn async_profile_writer_propagates_flush_error_and_recovers() {
+        let guard = TempDirGuard::new("writer-err");
+        let path = guard.dir.join("profile.json");
+        std::fs::create_dir_all(&path).expect("engelleyici dizin oluşturulmalı");
+
+        let writer = AsyncProfileWriter::new(path.clone());
+        writer.enqueue(br#"{"ok":false}"#.to_vec()).expect("enqueue");
+        let err = writer.flush();
+        assert!(err.is_err(), "yazım hatası flush() ile dönmeli");
+        assert!(writer.last_error().is_some());
+
+        std::fs::remove_dir_all(&path).expect("engelleyici dizin kaldırılmalı");
+        writer.enqueue(br#"{"ok":true}"#.to_vec()).expect("enqueue retry");
+        assert!(writer.flush().is_ok());
+        assert_eq!(writer.last_error(), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"ok":true}"#);
     }
 
     #[test]

@@ -185,6 +185,8 @@ pub struct BrowserSettings {
     pub auto_purge_tracker_cookies: bool,
     #[serde(default)]
     pub cookie_allowlist: Vec<String>,
+    #[serde(default)]
+    pub site_permissions: HashMap<String, crate::site_security::SitePermissions>,
 }
 
 impl Default for BrowserSettings {
@@ -207,6 +209,7 @@ impl Default for BrowserSettings {
             cookie_policy: crate::cookies::CookiePolicyMode::StandardBlockTrackers,
             auto_purge_tracker_cookies: true,
             cookie_allowlist: Vec::new(),
+            site_permissions: HashMap::new(),
         }
     }
 }
@@ -328,10 +331,15 @@ impl ProfileStore {
         }
     }
 
-    pub fn flush(&self) {
-        if let Some(writer) = &self.bg_writer {
-            writer.flush();
+    pub fn flush(&self) -> Result<(), String> {
+        match &self.bg_writer {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
         }
+    }
+
+    pub fn last_write_error(&self) -> Option<String> {
+        self.bg_writer.as_ref().and_then(|w| w.last_error())
     }
 }
 
@@ -450,6 +458,7 @@ fn title_for_url(url: &str) -> String {
         "about:security" => "Güvenlik ve TLS".to_string(),
         "about:shield" => "OxiShield — Gizlilik Kalkanı".to_string(),
         "about:performance" => "Performans ve Bellek".to_string(),
+        "about:permissions" => "Site İzinleri".to_string(),
         _ => url.to_string(),
     }
 }
@@ -507,6 +516,7 @@ pub struct Browser {
     pub pending_ubol_install: bool,
     pub tracker_cookies_purged: u64,
     pub pending_cookie_purge: bool,
+    pub startup_metrics: crate::telemetry::StartupMetrics,
 }
 
 impl Browser {
@@ -564,6 +574,7 @@ impl Browser {
             pending_ubol_install: false,
             tracker_cookies_purged: 0,
             pending_cookie_purge: false,
+            startup_metrics: crate::telemetry::StartupMetrics::new(),
         }
     }
 
@@ -1373,6 +1384,49 @@ impl Browser {
             return self.finish_internal_action("about:settings");
         }
 
+        if url == "about:set-perm" || url.starts_with("about:set-perm?") {
+            let (mut origin_raw, mut kind_raw, mut dec_raw) =
+                (String::new(), String::new(), String::new());
+            if let Some(qs) = url.strip_prefix("about:set-perm?") {
+                for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+                    match k.as_ref() {
+                        "origin" => origin_raw = v.into_owned(),
+                        "kind" => kind_raw = v.into_owned(),
+                        "decision" => dec_raw = v.into_owned(),
+                        _ => {}
+                    }
+                }
+            }
+            if let (Some(origin), Some(kind), Some(decision)) = (
+                crate::site_security::normalize_permission_origin(&origin_raw),
+                crate::site_security::PermissionKind::from_key(&kind_raw),
+                crate::site_security::PermissionDecision::from_key(&dec_raw),
+            ) {
+                self.set_site_permission(&origin, kind, decision);
+            } else {
+                self.status_message = "Geçersiz site izni parametresi.".to_string();
+            }
+            return self.finish_internal_action("about:permissions");
+        }
+
+        if url == "about:reset-perm" || url.starts_with("about:reset-perm?") {
+            let mut origin_raw = String::new();
+            if let Some(qs) = url.strip_prefix("about:reset-perm?") {
+                for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+                    if k == "origin" {
+                        origin_raw = v.into_owned();
+                        break;
+                    }
+                }
+            }
+            if let Some(origin) = crate::site_security::normalize_permission_origin(&origin_raw) {
+                self.reset_site_permissions(&origin);
+            } else {
+                self.status_message = "Geçersiz site adresi.".to_string();
+            }
+            return self.finish_internal_action("about:permissions");
+        }
+
         if let Some(idx_str) = url.strip_prefix("about:show-download-") {
             if let Ok(idx) = idx_str.trim().parse::<usize>() {
                 self.reveal_download_in_folder(idx);
@@ -1673,7 +1727,45 @@ impl Browser {
             .unwrap_or(false)
     }
 
+    pub fn set_site_permission(
+        &mut self,
+        origin: &str,
+        kind: crate::site_security::PermissionKind,
+        decision: crate::site_security::PermissionDecision,
+    ) {
+        let entry = self
+            .profile
+            .data
+            .settings
+            .site_permissions
+            .entry(origin.to_string())
+            .or_default();
+        entry.set(kind, decision);
+        if entry.is_all_default() {
+            self.profile.data.settings.site_permissions.remove(origin);
+        }
+        self.status_message = format!(
+            "{} için {} izni '{}' olarak güncellendi.",
+            origin,
+            kind.label_tr(),
+            decision.label_tr()
+        );
+        self.profile.save_background();
+    }
+
+    pub fn reset_site_permissions(&mut self, origin: &str) {
+        self.profile.data.settings.site_permissions.remove(origin);
+        self.status_message = format!("{origin} site izinleri varsayılana (Sor) sıfırlandı.");
+        self.profile.save_background();
+    }
+
     pub fn record_download_started(&mut self, url: String, path: PathBuf) {
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dosya")
+            .to_string();
+        let risk = crate::site_security::assess_download_risk(&url, &file_name);
         self.profile.data.downloads.push(DownloadItem {
             url: url.clone(),
             path: Some(path),
@@ -1681,7 +1773,12 @@ impl Browser {
             started_at: now_secs(),
             finished_at: None,
         });
-        self.status_message = format!("İndirme başladı: {}", url);
+        self.status_message = match risk.level {
+            crate::site_security::DownloadRiskLevel::Safe => {
+                format!("İndirme başladı: {}", url)
+            }
+            _ => format!("İndirme uyarısı ({}) — {}: {}", risk.label_tr, file_name, risk.reason),
+        };
         self.profile.save_background();
     }
 
@@ -2786,6 +2883,7 @@ impl Browser {
             "about:security" => self.security_html(),
             "about:shield" => self.shield_html(),
             "about:performance" => self.performance_html(),
+            "about:permissions" => self.permissions_html(),
             _ => self.error_page_html("Bilinmeyen about sayfası", url, "Bu iç sayfa bulunamadı."),
         }
     }
@@ -3542,17 +3640,33 @@ document.addEventListener('click', function (e) {
                 DownloadState::Failed => ("badge-err", "Başarısız"),
             };
             let (file_name, folder) = download_display_parts(item);
+            let risk = crate::site_security::assess_download_risk(&item.url, &file_name);
+            let risk_badge = format!(
+                r#"<span class="{}">{}</span>"#,
+                risk.badge_class,
+                Self::escape_html(risk.label_tr)
+            );
+            let risk_note = if risk.level != crate::site_security::DownloadRiskLevel::Safe {
+                format!(
+                    r#"<small style="color:#b45309;">Güvenlik notu: {}</small>"#,
+                    Self::escape_html(risk.reason)
+                )
+            } else {
+                String::new()
+            };
             let show_link = if item.path.is_some() {
                 format!(r#"<a href="about:show-download-{idx}">Klasörde göster</a>"#)
             } else {
                 String::new()
             };
             items.push_str(&format!(
-                r#"<li><strong>{file_name} <span class="{badge_cls}">{state}</span></strong><small>Klasör: {folder}</small><small><a href="{url}">{url}</a></small><div class="item-actions">{show_link}<a href="about:delete-download-{idx}">Kayıttan kaldır</a></div></li>"#,
+                r#"<li><strong>{file_name} <span class="{badge_cls}">{state}</span> {risk_badge}</strong><small>Klasör: {folder}</small>{risk_note}<small><a href="{url}">{url}</a></small><div class="item-actions">{show_link}<a href="about:delete-download-{idx}">Kayıttan kaldır</a></div></li>"#,
                 file_name = Self::escape_html(&file_name),
                 badge_cls = badge_cls,
                 state = state,
+                risk_badge = risk_badge,
                 folder = Self::escape_html(&folder),
+                risk_note = risk_note,
                 url = Self::escape_html(&item.url),
                 show_link = show_link,
                 idx = idx
@@ -3824,6 +3938,7 @@ document.addEventListener('click', function (e) {
             <summary>Gelişmiş ve Sistem Sayfaları (about:*)</summary>
             <div class="adv-grid">
                 <a href="about:security">Güvenlik ve TLS</a>
+                <a href="about:permissions">Site İzinleri</a>
                 <a href="about:performance">Performans ve Donanım</a>
                 <a href="about:shield">OxiShield Ayrıntıları</a>
                 <a href="about:cookies">Cookie Yönetimi ({cookie_count})</a>
@@ -4665,10 +4780,14 @@ document.addEventListener('click', function (e) {
             .iter()
             .filter(|c| VaultCipher::is_encrypted(&c.password))
             .count();
+        let wv2_version = crate::site_security::detect_webview2_runtime_version();
+        let wv2_note = crate::site_security::webview2_freshness_note(wv2_version.as_deref());
         let items = format!(
             r#"
             <li><strong>Rust ağ / TLS yığını</strong><small>{rust_tls}</small></li>
             <li><strong>WebView TLS motoru</strong><small>{webview_tls}</small></li>
+            <li><strong>WebView2 Runtime güncelliği</strong><small>{wv2_note}</small></li>
+            <li><strong>Site izinleri</strong><small>Varsayılan: Sor (kamera, mikrofon, bildirimler, konum). <a href="about:permissions">İzinleri yönet</a></small></li>
             <li><strong>Parola şifreleme</strong><small>{vault_cipher} · Anahtar koruması: {key_backend} · Şifreli kayıt: {encrypted_count}/{total_pw}</small></li>
             <li><strong>Özet / KDF algoritmaları</strong><small>{hash_alg}</small></li>
             <li><strong>SHA-256 öz-testi (NIST &quot;{vec_in}&quot;)</strong><small>{sha_badge} · {digest}</small></li>
@@ -4682,6 +4801,7 @@ document.addEventListener('click', function (e) {
             "#,
             rust_tls = Self::escape_html(caps.rust_tls_stack),
             webview_tls = Self::escape_html(caps.webview_tls_stack),
+            wv2_note = Self::escape_html(&wv2_note),
             vault_cipher = Self::escape_html(caps.vault_cipher),
             key_backend = key_backend,
             encrypted_count = encrypted_count,
@@ -4741,6 +4861,87 @@ document.addEventListener('click', function (e) {
         )
     }
 
+    fn permissions_html(&self) -> String {
+        let mut entries: Vec<(&String, &crate::site_security::SitePermissions)> = self
+            .profile
+            .data
+            .settings
+            .site_permissions
+            .iter()
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+
+        let mut items = String::new();
+        items.push_str(&format!(
+            r#"<li class="section-hdr">Varsayılan Politika</li>
+            <li><strong>Kamera, Mikrofon, Bildirimler ve Konum</strong><small>Tüm yeni siteler varsayılan olarak <strong>Sor</strong> durumundadır. Durum: {}</small></li>
+            <li class="section-hdr">Kayıtlı Site İzinleri</li>"#,
+            Self::escape_html(&self.status_message)
+        ));
+
+        for (origin, perms) in entries {
+            let escaped_origin = Self::escape_html(origin);
+            let encoded_origin: String =
+                url::form_urlencoded::byte_serialize(origin.as_bytes()).collect();
+            let mut row_html = String::new();
+            for kind in crate::site_security::PermissionKind::ALL {
+                let dec = perms.get(kind);
+                row_html.push_str(&format!(
+                    r#"<span class="{cls}">{kind}: {dec}</span> "#,
+                    cls = dec.badge_class(),
+                    kind = kind.label_tr(),
+                    dec = dec.label_tr()
+                ));
+            }
+            items.push_str(&format!(
+                r#"<li><strong>{escaped_origin}</strong><div class="pill-row">{row_html}</div><div class="item-actions"><a href="about:reset-perm?origin={encoded_origin}">Varsayılana (Sor) sıfırla</a></div></li>"#
+            ));
+        }
+        if self.profile.data.settings.site_permissions.is_empty() {
+            items.push_str("<li>Henüz özelleştirilmiş site izni yok. Aşağıdaki formdan örnek bir site için kural tanımlayabilirsiniz.</li>");
+        }
+
+        let controls = r#"<div class="toolbar-row">
+            <input id="perm-origin-input" type="text" placeholder="https://ornek.com">
+            <select id="perm-kind-select">
+                <option value="camera">Kamera</option>
+                <option value="microphone">Mikrofon</option>
+                <option value="notifications">Bildirimler</option>
+                <option value="geolocation">Konum</option>
+            </select>
+            <select id="perm-decision-select">
+                <option value="block">Engelle</option>
+                <option value="allow">İzin Ver</option>
+                <option value="ask">Sor</option>
+            </select>
+            <button id="perm-save-btn" class="btn-primary" type="button">Kaydet</button>
+        </div>"#;
+
+        let script = r#"<script>
+(function () {
+  var btn = document.getElementById('perm-save-btn');
+  if (!btn) return;
+  btn.addEventListener('click', function () {
+    var o = (document.getElementById('perm-origin-input') || {}).value || '';
+    var k = (document.getElementById('perm-kind-select') || {}).value || 'camera';
+    var d = (document.getElementById('perm-decision-select') || {}).value || 'block';
+    if (o.trim() && window.ipc && window.ipc.postMessage) {
+      var target = 'about:set-perm?origin=' + encodeURIComponent(o.trim()) + '&kind=' + encodeURIComponent(k) + '&decision=' + encodeURIComponent(d);
+      window.ipc.postMessage(JSON.stringify({ kind: 'internal-nav', url: target }));
+    }
+  });
+})();
+</script>"#;
+
+        self.list_page_html_with_extra(
+            "Site İzinleri",
+            "Kamera, mikrofon, bildirim ve konum erişim kuralları",
+            controls,
+            &items,
+            script,
+        )
+    }
+
     fn performance_html(&self) -> String {
         let settings = &self.profile.data.settings;
         let active_profile = settings.hw_accel_profile;
@@ -4790,8 +4991,17 @@ document.addEventListener('click', function (e) {
         .collect::<Vec<_>>()
         .join("\n");
 
+        let startup_summary = self.startup_metrics.summary_tr();
+        let shell_mb = crate::telemetry::current_shell_rss_mb();
+        let shell_mb_str = shell_mb
+            .map(|m| format!("{m:.1} MB"))
+            .unwrap_or_else(|| "—".to_string());
+        let per_tab_str = crate::telemetry::estimate_shell_mb_per_live_tab(shell_mb, self.live_webview_count)
+            .map(|m| format!("{m:.1} MB / canlı WebView"))
+            .unwrap_or_else(|| "—".to_string());
         let items = format!(
             r#"
+            <li><strong>Açılış ve Bellek Gözlemi (yerel)</strong><small>{startup_summary}</small><small>Kabuk RSS: {shell_mb_str} · Oran: {per_tab_str} (WebView2 alt süreç toplamı için: <code>scripts/bench_startup_memory.ps1</code>)</small></li>
             <li><strong>Aktif Donanım Profili: {active_label}</strong><small>WebView2 GPU ve süreç bayrakları bir sonraki açılışta uygulanır; Memory Saver canlı olarak çalışır.</small><small><code>{args_escaped}</code></small></li>
             {profile_links}
             <li><strong>Memory Saver: {memory_saver_state}</strong><small>Aktif WebView: {live} · Uyuyan Sekme: {sleeping} · Boşta uyutma süresi: {sleep_mins} dk</small></li>
@@ -4801,6 +5011,9 @@ document.addEventListener('click', function (e) {
             <li><div class="footer-links"><a href="about:settings">Ayarlar</a><a href="about:security">Güvenlik ve TLS</a><a href="about:shield">OxiShield</a><a href="about:welcome">Başlangıç sayfası</a></div></li>
             "#,
             active_label = Self::escape_html(active_profile.label_tr()),
+            startup_summary = Self::escape_html(&startup_summary),
+            shell_mb_str = Self::escape_html(&shell_mb_str),
+            per_tab_str = Self::escape_html(&per_tab_str),
             args_escaped = args_escaped,
             profile_links = profile_links,
             memory_saver_state = memory_saver_state,
@@ -5217,7 +5430,7 @@ mod tests {
         assert!(browser.profile.data.history.is_empty());
 
         browser.persist_session();
-        browser.profile.flush();
+        let _ = browser.profile.flush();
         let disk = std::fs::read_to_string(&g.path).unwrap();
         assert!(!disk.contains("private.example"));
         assert!(disk.contains("normal.example"));

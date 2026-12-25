@@ -1,6 +1,8 @@
 /// Browser UI - winit + softbuffer ile pencere yönetimi
 use crate::browser::{Browser, CookieItem, NavigationTarget, DEFAULT_ZOOM_PERCENT};
-use crate::chrome_menu::{self, MenuAction, BOOKMARKS_BAR_HEIGHT, CHROME_MENU_HEIGHT};
+use crate::chrome_menu::{
+    self, MenuAction, MenuPopupState, BOOKMARKS_BAR_HEIGHT, POPUP_MENU_HEIGHT, POPUP_MENU_WIDTH,
+};
 use crate::find_bar::{self, FindBarHit, FindBarState, FIND_BAR_HEIGHT};
 use crate::icons;
 use crate::input::{
@@ -172,6 +174,13 @@ impl BrowserUI {
             hovered_toolbar_btn: None,
             menu_open: false,
             hovered_menu_action: None,
+            menu_window: None,
+            menu_surface: None,
+            menu_pixmap: None,
+            menu_cursor_pos: PhysicalPosition::new(0.0, 0.0),
+            menu_needs_open: false,
+            menu_needs_redraw: false,
+            menu_closed_at: None,
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
             hovered_omnibox_row: None,
@@ -241,6 +250,13 @@ struct BrowserApp {
     hovered_toolbar_btn: Option<ChromeHit>,
     menu_open: bool,
     hovered_menu_action: Option<MenuAction>,
+    menu_window: Option<Arc<Window>>,
+    menu_surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    menu_pixmap: Option<Pixmap>,
+    menu_cursor_pos: PhysicalPosition<f64>,
+    menu_needs_open: bool,
+    menu_needs_redraw: bool,
+    menu_closed_at: Option<Instant>,
     omnibox_suggestions: Vec<OmniboxSuggestion>,
     omnibox_selected: Option<usize>,
     hovered_omnibox_row: Option<usize>,
@@ -348,7 +364,9 @@ impl ChromeLayerLayout {
             0.0
         };
         let menu_y = bookmarks_bar_y + bookmarks_h;
-        let menu_h = if menu_open { CHROME_MENU_HEIGHT } else { 0.0 };
+        // Açılır menü bağımsız floating popup penceresinde çizildiği için web alanını kaydırmaz.
+        let _ = menu_open;
+        let menu_h = 0.0;
         let omnibox_y = menu_y + menu_h;
         let omnibox_h = omnibox::omnibox_height(omnibox_count);
         let find_bar_y = omnibox_y + omnibox_h;
@@ -402,6 +420,7 @@ impl ApplicationHandler for BrowserApp {
         }
 
         self.window = Some(window.clone());
+        self.lock_browser().startup_metrics.record_window_ready();
 
         let size = window.inner_size();
         self.scale_factor = window.scale_factor();
@@ -417,18 +436,33 @@ impl ApplicationHandler for BrowserApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: winit::window::WindowId,
+        window_id: winit::window::WindowId,
         event: WindowEvent,
     ) {
+        if self.menu_window.as_ref().map(|w| w.id()) == Some(window_id) {
+            self.handle_menu_window_event(event_loop, event);
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
+                self.close_menu_popup(false);
                 if let Ok(mut browser) = self.ui.lock() {
                     browser.persist_session();
-                    browser.profile.flush();
+                    if let Err(err) = browser.profile.flush() {
+                        log::warn!("Çıkışta profil diske yazılamadı: {err}");
+                    }
                 }
                 event_loop.exit();
             }
+            WindowEvent::Moved(_) => {
+                if self.menu_open {
+                    self.close_menu_popup(false);
+                }
+            }
             WindowEvent::Resized(size) => {
+                if self.menu_open {
+                    self.close_menu_popup(false);
+                }
                 if let Some(ref window) = self.window {
                     self.is_maximized = window.is_maximized();
                 }
@@ -455,7 +489,6 @@ impl ApplicationHandler for BrowserApp {
                 let prev_hovered_close = self.hovered_close_tab;
                 let prev_hovered_new = self.hovered_new_tab;
                 let prev_hovered_btn = self.hovered_toolbar_btn;
-                let prev_hovered_menu = self.hovered_menu_action;
                 let prev_hovered_omnibox = self.hovered_omnibox_row;
                 let prev_hovered_bookmark = self.hovered_bookmark_url.clone();
                 let prev_hovered_autofill = self.hovered_autofill_btn;
@@ -543,16 +576,6 @@ impl ApplicationHandler for BrowserApp {
                 } else {
                     None
                 };
-                self.hovered_menu_action = if self.menu_open {
-                    chrome_menu::hit_test_menu(
-                        logical_mx,
-                        logical_my,
-                        layout.menu_y,
-                        logical_width,
-                    )
-                } else {
-                    None
-                };
                 self.hovered_omnibox_row = if !self.omnibox_suggestions.is_empty() {
                     omnibox::hit_test(
                         logical_mx,
@@ -600,7 +623,6 @@ impl ApplicationHandler for BrowserApp {
                         CursorIcon::Text
                     } else if hit.is_some()
                         || self.hovered_tab_index.is_some()
-                        || self.hovered_menu_action.is_some()
                         || self.hovered_bookmark_url.is_some()
                         || self.hovered_omnibox_row.is_some()
                         || self.hovered_autofill_btn.is_some()
@@ -616,7 +638,6 @@ impl ApplicationHandler for BrowserApp {
                     || self.hovered_close_tab != prev_hovered_close
                     || self.hovered_new_tab != prev_hovered_new
                     || self.hovered_toolbar_btn != prev_hovered_btn
-                    || self.hovered_menu_action != prev_hovered_menu
                     || self.hovered_omnibox_row != prev_hovered_omnibox
                     || self.hovered_bookmark_url != prev_hovered_bookmark
                     || self.hovered_autofill_btn != prev_hovered_autofill
@@ -773,19 +794,6 @@ impl ApplicationHandler for BrowserApp {
                                 self.focus_active_webview();
                                 return;
                             }
-                        }
-                    }
-
-                    // 3-Dot Quick-Action Drawer click
-                    if self.menu_open {
-                        if let Some(action) = chrome_menu::hit_test_menu(
-                            logical_mx,
-                            logical_my,
-                            layout.menu_y,
-                            logical_width,
-                        ) {
-                            self.execute_menu_action(action);
-                            return;
                         }
                     }
 
@@ -952,7 +960,9 @@ impl ApplicationHandler for BrowserApp {
                         Some(ChromeHit::WinClose) => {
                             if let Ok(mut browser) = self.ui.lock() {
                                 browser.persist_session();
-                                browser.profile.flush();
+                                if let Err(err) = browser.profile.flush() {
+                        log::warn!("Çıkışta profil diske yazılamadı: {err}");
+                    }
                             }
                             event_loop.exit();
                         }
@@ -1425,7 +1435,17 @@ impl ApplicationHandler for BrowserApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.menu_needs_open {
+            self.menu_needs_open = false;
+            self.open_menu_popup(event_loop);
+        }
+        if self.menu_needs_redraw {
+            self.menu_needs_redraw = false;
+            if let Some(ref w) = self.menu_window {
+                w.request_redraw();
+            }
+        }
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
         self.drain_pending_https_upgrades();
@@ -1562,12 +1582,234 @@ impl BrowserApp {
     }
 
     fn toggle_menu(&mut self) {
-        self.menu_open = !self.menu_open;
-        if !self.menu_open {
-            self.hovered_menu_action = None;
+        if self.menu_open {
+            self.close_menu_popup(true);
+            return;
         }
-        self.update_webview_bounds();
+        // Popup odaktan çıktığında ana penceredeki 3-nokta tıklaması aynı anda gelir; hemen tekrar açılmasını önle.
+        if let Some(closed_at) = self.menu_closed_at {
+            if closed_at.elapsed() < std::time::Duration::from_millis(220) {
+                return;
+            }
+        }
+        self.close_omnibox();
+        self.menu_needs_open = true;
+    }
+
+    fn close_menu_popup(&mut self, record_timestamp: bool) {
+        self.menu_needs_open = false;
+        self.menu_needs_redraw = false;
+        let was_open = self.menu_open || self.menu_window.is_some();
+        self.menu_open = false;
+        self.hovered_menu_action = None;
+        self.menu_surface = None;
+        self.menu_pixmap = None;
+        self.menu_window = None;
+        if was_open && record_timestamp {
+            self.menu_closed_at = Some(Instant::now());
+        }
+        if was_open {
+            self.request_redraw();
+        }
+    }
+
+    fn open_menu_popup(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(main_window) = self.window.clone() else {
+            return;
+        };
+        let scale = main_window.scale_factor();
+        let main_size = main_window.inner_size();
+        let main_pos = main_window
+            .inner_position()
+            .or_else(|_| main_window.outer_position())
+            .unwrap_or(PhysicalPosition::new(100, 50));
+
+        let popup_w_px = (POPUP_MENU_WIDTH as f64 * scale).round() as i32;
+        let popup_h_px = (POPUP_MENU_HEIGHT as f64 * scale).round() as i32;
+        let mut x = main_pos.x + main_size.width as i32 - popup_w_px - (8.0 * scale).round() as i32;
+        let mut y = main_pos.y + ((CHROME_HEIGHT - 2.0) as f64 * scale).round() as i32;
+
+        if let Some(monitor) = main_window.current_monitor() {
+            let mpos = monitor.position();
+            let msize = monitor.size();
+            let min_x = mpos.x + 4;
+            let max_x = mpos.x + msize.width as i32 - popup_w_px - 4;
+            let min_y = mpos.y + 4;
+            let max_y = mpos.y + msize.height as i32 - popup_h_px - 4;
+            if max_x >= min_x {
+                x = x.clamp(min_x, max_x);
+            }
+            if max_y >= min_y {
+                y = y.clamp(min_y, max_y);
+            }
+        }
+
+        let mut attrs = WindowAttributes::default()
+            .with_title("OxiBrowser Menü")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_visible(true)
+            .with_inner_size(LogicalSize::new(POPUP_MENU_WIDTH, POPUP_MENU_HEIGHT))
+            .with_position(PhysicalPosition::new(x, y));
+
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            attrs = attrs
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round);
+            if let Some(owner_hwnd) = crate::win_focus::raw_hwnd_isize(&main_window) {
+                attrs = attrs.with_owner_window(owner_hwnd);
+            }
+        }
+
+        let Ok(popup) = event_loop.create_window(attrs) else {
+            return;
+        };
+        crate::win_focus::apply_win11_frameless_style(&popup);
+        let popup = Arc::new(popup);
+
+        let surface = self
+            .context
+            .as_ref()
+            .and_then(|ctx| Surface::new(ctx, popup.clone()).ok())
+            .or_else(|| {
+                softbuffer::Context::new(popup.clone())
+                    .ok()
+                    .and_then(|ctx| Surface::new(&ctx, popup.clone()).ok())
+            });
+        let psize = popup.inner_size();
+        let pixmap = Pixmap::new(psize.width.max(1), psize.height.max(1));
+
+        self.menu_window = Some(popup.clone());
+        self.menu_surface = surface;
+        self.menu_pixmap = pixmap;
+        self.menu_open = true;
+        self.hovered_menu_action = None;
+        self.menu_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
+        crate::win_focus::focus_parent_window(&popup);
+        popup.request_redraw();
         self.request_redraw();
+    }
+
+    fn handle_menu_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            WindowEvent::RedrawRequested => {
+                self.render_menu_popup();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.menu_cursor_pos = position;
+                let scale = self
+                    .menu_window
+                    .as_ref()
+                    .map(|w| w.scale_factor())
+                    .unwrap_or(self.scale_factor);
+                let mx = position.x as f32 / scale as f32;
+                let my = position.y as f32 / scale as f32;
+                let next_hover = chrome_menu::hit_test_popup(mx, my);
+                if let Some(ref w) = self.menu_window {
+                    w.set_cursor(if next_hover.is_some() {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+                }
+                if next_hover != self.hovered_menu_action {
+                    self.hovered_menu_action = next_hover;
+                    self.menu_needs_redraw = true;
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.hovered_menu_action.is_some() {
+                    self.hovered_menu_action = None;
+                    self.menu_needs_redraw = true;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let scale = self
+                    .menu_window
+                    .as_ref()
+                    .map(|w| w.scale_factor())
+                    .unwrap_or(self.scale_factor);
+                let mx = self.menu_cursor_pos.x as f32 / scale as f32;
+                let my = self.menu_cursor_pos.y as f32 / scale as f32;
+                if let Some(action) = chrome_menu::hit_test_popup(mx, my) {
+                    self.execute_menu_action(event_loop, action);
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && event.physical_key == PhysicalKey::Code(KeyCode::Escape) =>
+            {
+                log::debug!("Menu popup closed via Escape");
+                self.close_menu_popup(true);
+                self.focus_active_webview();
+            }
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
+                log::debug!("Menu popup closed via focus loss / close");
+                self.close_menu_popup(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_menu_popup(&mut self) {
+        let Some(ref popup) = self.menu_window else {
+            return;
+        };
+        let size = popup.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let scale = popup.scale_factor() as f32;
+
+        let state = {
+            let browser = self.lock_browser();
+            let profile = browser.user_profile();
+            let zoom_percent = browser
+                .active_tab()
+                .map(|t| t.zoom_percent)
+                .unwrap_or(DEFAULT_ZOOM_PERCENT);
+            MenuPopupState {
+                user_display_name: profile.display_name.clone(),
+                user_avatar_color: profile.avatar_color,
+                user_signed_in: profile.signed_in,
+                zoom_percent,
+                bookmarks_bar_open: browser.profile.data.settings.show_bookmarks_bar,
+                hovered: self.hovered_menu_action,
+            }
+        };
+
+        if self
+            .menu_pixmap
+            .as_ref()
+            .map(|p| p.width() != width || p.height() != height)
+            .unwrap_or(true)
+        {
+            self.menu_pixmap = Pixmap::new(width, height);
+        }
+        let Some(ref mut pixmap) = self.menu_pixmap else {
+            return;
+        };
+
+        chrome_menu::draw_popup_menu(pixmap, width, height, &state, scale);
+
+        if let Some(ref mut surface) = self.menu_surface {
+            if let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+                let _ = surface.resize(nz_w, nz_h);
+            }
+            if let Ok(mut buffer) = surface.buffer_mut() {
+                let buf_w = buffer.width().get() as usize;
+                let buf_h = buffer.height().get() as usize;
+                let rows = buf_h.min(height as usize);
+                blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, buf_w, rows);
+                let _ = buffer.present();
+            }
+        }
     }
 
     fn toggle_bookmarks_bar(&mut self) {
@@ -1579,13 +1821,28 @@ impl BrowserApp {
         self.request_redraw();
     }
 
-    fn execute_menu_action(&mut self, action: MenuAction) {
-        self.menu_open = false;
-        self.hovered_menu_action = None;
-        if action == MenuAction::BookmarksBarToggle {
-            self.lock_browser().toggle_bookmarks_bar();
+    fn execute_menu_action(&mut self, event_loop: &ActiveEventLoop, action: MenuAction) {
+        // Yakınlaştır kontrolleri Chrome'daki gibi menüyü açık tutar.
+        match action {
+            MenuAction::ZoomOut => {
+                self.zoom_active(ZoomChange::Out);
+                self.menu_needs_redraw = true;
+                return;
+            }
+            MenuAction::ZoomReset => {
+                self.zoom_active(ZoomChange::Reset);
+                self.menu_needs_redraw = true;
+                return;
+            }
+            MenuAction::ZoomIn => {
+                self.zoom_active(ZoomChange::In);
+                self.menu_needs_redraw = true;
+                return;
+            }
+            _ => {}
         }
-        self.update_webview_bounds();
+
+        self.close_menu_popup(true);
         match action {
             MenuAction::NewTab => {
                 let url = self.lock_browser().new_tab_target_url();
@@ -1593,18 +1850,35 @@ impl BrowserApp {
             }
             MenuAction::IncognitoTab => self.create_incognito_tab(),
             MenuAction::ReopenClosedTab => self.reopen_last_closed_tab(),
+            MenuAction::Profile => self.navigate_active("about:account"),
             MenuAction::Vault => self.navigate_active("about:vault"),
-            MenuAction::BookmarksBarToggle => {}
+            MenuAction::BookmarksBarToggle => {
+                self.toggle_bookmarks_bar();
+            }
             MenuAction::History => self.navigate_active("about:history"),
             MenuAction::Downloads => self.navigate_active("about:downloads"),
+            MenuAction::Extensions => self.navigate_active("about:extensions"),
+            MenuAction::ClearData => {
+                self.lock_browser().clear_browsing_data();
+                self.clear_webview_data();
+            }
             MenuAction::Find => self.open_find_bar(),
-            MenuAction::ZoomOut => self.zoom_active(ZoomChange::Out),
-            MenuAction::ZoomReset => self.zoom_active(ZoomChange::Reset),
-            MenuAction::ZoomIn => self.zoom_active(ZoomChange::In),
             MenuAction::Security => self.navigate_active("about:security"),
             MenuAction::Shield => self.navigate_active("about:shield"),
             MenuAction::Performance => self.navigate_active("about:performance"),
+            MenuAction::Cookies => self.navigate_active("about:cookies"),
             MenuAction::Settings => self.navigate_active("about:settings"),
+            MenuAction::About => self.navigate_active("about:version"),
+            MenuAction::Exit => {
+                if let Ok(mut browser) = self.ui.lock() {
+                    browser.persist_session();
+                    if let Err(err) = browser.profile.flush() {
+                        log::warn!("Çıkışta profil diske yazılamadı: {err}");
+                    }
+                }
+                event_loop.exit();
+            }
+            MenuAction::ZoomOut | MenuAction::ZoomReset | MenuAction::ZoomIn => {}
         }
         self.request_redraw();
     }
@@ -1773,7 +2047,8 @@ impl BrowserApp {
 
     fn create_webview_for_tab(&mut self, window: &Arc<Window>, tab_id: u32) -> Result<WebView, String> {
         let (target, incognito, adblock_enabled, cookie_policy) = {
-            let browser = self.lock_browser();
+            let mut browser = self.lock_browser();
+            browser.startup_metrics.record_first_webview();
             let tab = browser.tab(tab_id);
             let incog = tab.map(|t| t.incognito).unwrap_or(false);
             let tgt = tab
@@ -1872,9 +2147,15 @@ impl BrowserApp {
                         }
                     }
                     "vault-action" => {
-                        if is_internal_ipc_source(&source_url)
-                            && !source_url.trim().starts_with("file://")
-                        {
+                        let authorized = browser_for_ipc
+                            .lock()
+                            .ok()
+                            .map(|b| {
+                                let tab_url = b.tab(tab_id).map(|t| t.url.as_str());
+                                is_authorized_vault_ipc(&source_url, tab_url)
+                            })
+                            .unwrap_or(false);
+                        if authorized {
                             if let Some(payload) = message.payload {
                                 if let Ok(mut queue) = vault_actions_for_ipc.lock() {
                                     queue.push((tab_id, source_url, payload));
@@ -1883,9 +2164,15 @@ impl BrowserApp {
                         }
                     }
                     "copy-text" => {
-                        if is_internal_ipc_source(&source_url)
-                            && !source_url.trim().starts_with("file://")
-                        {
+                        let authorized = browser_for_ipc
+                            .lock()
+                            .ok()
+                            .map(|b| {
+                                let tab_url = b.tab(tab_id).map(|t| t.url.as_str());
+                                is_authorized_vault_ipc(&source_url, tab_url)
+                            })
+                            .unwrap_or(false);
+                        if authorized {
                             if let Some(text) = message.text {
                                 if text.len() <= MAX_VAULT_COPY_BYTES {
                                     if let Ok(mut queue) = copy_texts_for_ipc.lock() {
@@ -2010,7 +2297,10 @@ impl BrowserApp {
                 if let Ok(mut browser) = browser_for_load.lock() {
                     match event {
                         PageLoadEvent::Started => browser.mark_tab_loading(tab_id, &url),
-                        PageLoadEvent::Finished => browser.finish_tab_load(tab_id, &url),
+                        PageLoadEvent::Finished => {
+                            browser.startup_metrics.record_first_page_ready();
+                            browser.finish_tab_load(tab_id, &url);
+                        }
                     }
                 }
                 if matches!(event, PageLoadEvent::Finished) && is_http {
@@ -2648,30 +2938,16 @@ impl BrowserApp {
             return 0;
         };
 
-        let mut purged = 0usize;
-        let mut surviving = Vec::with_capacity(raw_cookies.len());
-        for raw_cookie in raw_cookies {
-            let name = raw_cookie.name();
-            let domain = raw_cookie.domain().unwrap_or("");
-            if crate::cookies::should_purge_cookie(
-                name,
-                domain,
-                site_host.as_deref(),
-                policy,
-                &allowlist,
-            ) {
-                let _ = wv.delete_cookie(&raw_cookie);
-                purged += 1;
-            } else {
-                surviving.push(CookieItem {
-                    name: name.to_string(),
-                    value: String::new(),
-                    domain: domain.to_string(),
-                    path: raw_cookie.path().unwrap_or("/").to_string(),
-                    created_at: 0,
-                    expires_at: None,
-                });
-            }
+        let (surviving, purged, failed) = apply_cookie_sweep(
+            raw_cookies,
+            site_host.as_deref(),
+            policy,
+            &allowlist,
+            |c| (c.name().to_string(), c.domain().unwrap_or("").to_string(), c.path().unwrap_or("/").to_string()),
+            |c| wv.delete_cookie(c).map_err(|e| e.to_string()),
+        );
+        if failed > 0 {
+            log::warn!("{} izleyici çerezi silinemedi (sayaç artırılmadı)", failed);
         }
 
         let mut browser = self.lock_browser();
@@ -3341,17 +3617,6 @@ impl BrowserApp {
                 logical_width,
             );
         }
-        if self.menu_open {
-            chrome_menu::draw_chrome_menu(
-                pixmap,
-                width,
-                layout.menu_y,
-                self.hovered_menu_action,
-                chrome.bookmarks_bar_open,
-                scale,
-                logical_width,
-            );
-        }
         if !self.omnibox_suggestions.is_empty() {
             omnibox::draw_omnibox(
                 pixmap,
@@ -3818,6 +4083,60 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
         "lock-vault" => Some("lock-vault"),
         _ => None,
     }
+}
+
+pub fn apply_cookie_sweep<T, M, D>(
+    raw_cookies: Vec<T>,
+    site_host: Option<&str>,
+    policy: crate::cookies::CookiePolicyMode,
+    allowlist: &[String],
+    meta_fn: M,
+    mut delete_fn: D,
+) -> (Vec<CookieItem>, usize, usize)
+where
+    M: Fn(&T) -> (String, String, String),
+    D: FnMut(&T) -> Result<(), String>,
+{
+    let mut purged = 0usize;
+    let mut failed = 0usize;
+    let mut surviving = Vec::with_capacity(raw_cookies.len());
+
+    for raw_cookie in raw_cookies {
+        let (name, domain, path) = meta_fn(&raw_cookie);
+        let keep = if crate::cookies::should_purge_cookie(
+            &name,
+            &domain,
+            site_host,
+            policy,
+            allowlist,
+        ) {
+            match delete_fn(&raw_cookie) {
+                Ok(()) => {
+                    purged += 1;
+                    false
+                }
+                Err(err) => {
+                    log::warn!("Çerez silinemedi ({name} @ {domain}): {err}");
+                    failed += 1;
+                    true
+                }
+            }
+        } else {
+            true
+        };
+        if keep {
+            surviving.push(CookieItem {
+                name,
+                value: String::new(),
+                domain,
+                path,
+                created_at: 0,
+                expires_at: None,
+            });
+        }
+    }
+
+    (surviving, purged, failed)
 }
 
 pub fn build_tab_init_script(
@@ -4702,9 +5021,9 @@ fn draw_toolbar(
         );
     }
 
-    // Menu button
+    // Menu button (3-nokta Chrome tarzı açılır menü)
     let menu_hover = hovered_toolbar_btn == Some(ChromeHit::Menu);
-    draw_nav_button(pixmap, width - 42.0 * scale, btn_y, "menu", true, menu_hover, scale);
+    draw_nav_button(pixmap, width - 42.0 * scale, btn_y, "more_vert", true, menu_hover, scale);
 
     // Zoom pill inside URL bar (right side, left of search button) when zoom != 100%
     if chrome.zoom_percent != DEFAULT_ZOOM_PERCENT {
@@ -5477,7 +5796,7 @@ mod tests {
 
         assert!((full.bookmarks_bar_y - CHROME_HEIGHT).abs() < 0.01);
         assert!((full.menu_y - (CHROME_HEIGHT + BOOKMARKS_BAR_HEIGHT)).abs() < 0.01);
-        assert!((full.omnibox_y - (full.menu_y + CHROME_MENU_HEIGHT)).abs() < 0.01);
+        assert!((full.omnibox_y - full.menu_y).abs() < 0.01);
         assert!((full.find_bar_y - (full.omnibox_y + omnibox_h)).abs() < 0.01);
         assert!((full.banner_y - (full.find_bar_y + FIND_BAR_HEIGHT)).abs() < 0.01);
         assert!((full.top_chrome_height - (full.banner_y + banner_h)).abs() < 0.01);
@@ -5515,5 +5834,33 @@ mod tests {
         assert!(!none.contains("data-oxibrowser-adblock"));
         assert!(!none.contains("__oxiTrackerGuardInstalled"));
         assert!(!none.contains("TRACKER_COOKIE_PREFIXES"));
+    }
+
+    #[test]
+    fn apply_cookie_sweep_counts_only_successful_deletes_and_keeps_failed() {
+        use crate::cookies::CookiePolicyMode;
+        let sample = vec![
+            ("SAPISID", ".google.com", "/"),
+            ("_ga", ".example.com", "/"),
+            ("_fbp", ".example.com", "/"),
+        ];
+        let (surviving, purged, failed) = apply_cookie_sweep(
+            sample,
+            Some("example.com"),
+            CookiePolicyMode::StandardBlockTrackers,
+            &[],
+            |&(n, d, p)| (n.to_string(), d.to_string(), p.to_string()),
+            |&(n, _, _)| {
+                if n == "_fbp" {
+                    Err("mock delete failure".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(purged, 1);
+        assert_eq!(failed, 1);
+        let names: Vec<&str> = surviving.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["SAPISID", "_fbp"]);
     }
 }

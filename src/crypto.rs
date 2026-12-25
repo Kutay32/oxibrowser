@@ -201,6 +201,9 @@ pub fn key_path_for_profile(profile_path: &Path) -> PathBuf {
 /// Dosyayı kardeş geçici dosyaya yazıp atomik olarak hedef konuma taşır.
 /// `secret == true` ve Unix platformlarında izinler `0o600` olarak ayarlanır.
 pub fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
+    if path.is_dir() {
+        return Err(format!("Hedef yol bir dizin, dosya yazılamadı: {}", path.display()));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -216,12 +219,21 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), 
 
     let write_res = (|| -> Result<(), String> {
         use std::io::Write;
-        let mut file = std::fs::File::create(&tmp_path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
             .map_err(|e| format!("Geçici dosya oluşturulamadı: {e}"))?;
         #[cfg(unix)]
         if secret {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Gizli dosya izinleri (0600) ayarlanamadı: {e}"))?;
         }
         #[cfg(not(unix))]
         let _ = secret;
@@ -246,7 +258,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), 
                 // Hedefi yedekleyip taşı; başarısız olursa yedeği geri koy.
                 let backup_path =
                     path.with_file_name(format!(".{file_name}.bak-{}-{seq}", std::process::id()));
-                let had_existing = path.exists();
+                let had_existing = path.is_file();
                 if had_existing {
                     let _ = std::fs::remove_file(&backup_path);
                     if std::fs::rename(path, &backup_path).is_err() {
@@ -580,6 +592,52 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["data.json"]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_atomic_returns_error_when_target_is_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-atomic-err-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target_as_dir = dir.join("occupied");
+        std::fs::create_dir_all(&target_as_dir).unwrap();
+
+        let err = write_file_atomic(&target_as_dir, b"payload", true);
+        assert!(err.is_err(), "hedef dizinken atomik yazım hata dönmeli");
+
+        // Geride artık .tmp dosyası bırakılmamalı
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["occupied"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_secret_enforces_0600_mode_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-atomic-mode-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = dir.join("secret.key");
+        write_file_atomic(&target, b"secret", true).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

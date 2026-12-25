@@ -1,13 +1,35 @@
-//! 3-Nokta Quick-Action Drawer ve Bookmarks Bar çizimi/hit-test modülü.
+//! Chrome tarzı sağa hizalı açılır menü (floating popup) ve Bookmarks Bar modülü.
 
 use crate::browser::Bookmark;
-use crate::render::fill_rounded_rect;
+use crate::icons;
+use crate::render::{fill_rounded_rect, fill_solid_rect, fit_text_exact, stroke_rounded_rect};
 use crate::types::{Color, TextAlign};
 use tiny_skia::Pixmap;
 
-pub const CHROME_MENU_HEIGHT: f32 = 42.0;
+pub const POPUP_MENU_WIDTH: f32 = 304.0;
 pub const BOOKMARKS_BAR_HEIGHT: f32 = 30.0;
 const MAX_BOOKMARKS_BAR_ITEMS: usize = 8;
+
+const PAD_X: f32 = 12.0;
+const CARD_W: f32 = POPUP_MENU_WIDTH - PAD_X * 2.0;
+const TILE_Y: f32 = 10.0;
+const TILE_H: f32 = 52.0;
+const TILE_GAP: f32 = 8.0;
+const PROFILE_LABEL_Y: f32 = TILE_Y + TILE_H + 10.0;
+const PROFILE_CARD_Y: f32 = PROFILE_LABEL_Y + 18.0;
+const PROFILE_CARD_H: f32 = 44.0;
+const GROUP1_Y: f32 = PROFILE_CARD_Y + PROFILE_CARD_H + 8.0;
+const ROW_H: f32 = 31.0;
+const GROUP1_H: f32 = 6.0 * ROW_H;
+const TOOLS_LABEL_Y: f32 = GROUP1_Y + GROUP1_H + 10.0;
+const ZOOM_CARD_Y: f32 = TOOLS_LABEL_Y + 18.0;
+const ZOOM_CARD_H: f32 = 38.0;
+const GROUP2_Y: f32 = ZOOM_CARD_Y + ZOOM_CARD_H + 8.0;
+const GROUP2_H: f32 = 5.0 * ROW_H;
+const FOOTER_DIVIDER_Y: f32 = GROUP2_Y + GROUP2_H + 8.0;
+const FOOTER_Y: f32 = FOOTER_DIVIDER_Y + 4.0;
+const FOOTER_H: f32 = 34.0;
+pub const POPUP_MENU_HEIGHT: f32 = FOOTER_Y + FOOTER_H + 6.0;
 
 /// Bookmarks Bar için izinli URL şemaları (`javascript:` / `data:` engellenir).
 pub fn is_safe_bookmark_url(url: &str) -> bool {
@@ -18,138 +40,679 @@ pub fn is_safe_bookmark_url(url: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     NewTab,
-    IncognitoTab,
     ReopenClosedTab,
+    IncognitoTab,
+    Profile,
     Vault,
-    BookmarksBarToggle,
     History,
     Downloads,
-    Find,
+    BookmarksBarToggle,
+    Extensions,
+    ClearData,
     ZoomOut,
     ZoomReset,
     ZoomIn,
+    Find,
     Security,
     Shield,
     Performance,
+    Cookies,
+    Exit,
     Settings,
+    About,
 }
 
-const MENU_ITEMS: &[(MenuAction, &str, f32)] = &[
-    (MenuAction::NewTab, "+ Sekme", 66.0),
-    (MenuAction::IncognitoTab, "Gizli", 48.0),
-    (MenuAction::ReopenClosedTab, "Geri Aç", 60.0),
-    (MenuAction::Vault, "Kasa", 48.0),
-    (MenuAction::BookmarksBarToggle, "Çubuk", 54.0),
-    (MenuAction::History, "Geçmiş", 60.0),
-    (MenuAction::Downloads, "İndir", 48.0),
-    (MenuAction::Find, "Bul", 42.0),
-    (MenuAction::ZoomOut, "−", 28.0),
-    (MenuAction::ZoomReset, "100%", 46.0),
-    (MenuAction::ZoomIn, "+", 28.0),
-    (MenuAction::Security, "Güvenlik", 66.0),
-    (MenuAction::Shield, "Kalkan", 56.0),
-    (MenuAction::Performance, "Performans", 70.0),
-    (MenuAction::Settings, "Ayarlar", 58.0),
+#[derive(Debug, Clone)]
+pub struct MenuPopupState {
+    pub user_display_name: String,
+    pub user_avatar_color: u32,
+    pub user_signed_in: bool,
+    pub zoom_percent: u16,
+    pub bookmarks_bar_open: bool,
+    pub hovered: Option<MenuAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuHitRect {
+    pub action: MenuAction,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+const TOP_TILES: &[(MenuAction, &str, &str)] = &[
+    (MenuAction::NewTab, "plus", "Yeni sekme"),
+    (MenuAction::ReopenClosedTab, "restore", "Geri aç"),
+    (MenuAction::IncognitoTab, "incognito", "Gizli mod"),
 ];
 
-/// Quick-Action Drawer buton dikdörtgenlerini hesaplar (çizim ve hit-test tek kaynak).
-pub fn menu_button_rects(
-    bar_y: f32,
-    logical_width: f32,
-) -> Vec<(MenuAction, &'static str, f32, f32, f32, f32)> {
-    let pad_x = 10.0;
-    let gap = 6.0;
-    let btn_h = 28.0;
-    let btn_y = bar_y + (CHROME_MENU_HEIGHT - btn_h) * 0.5;
-    let available = (logical_width - pad_x * 2.0).max(120.0);
-    let total_base: f32 =
-        MENU_ITEMS.iter().map(|(_, _, w)| *w).sum::<f32>() + gap * (MENU_ITEMS.len() - 1) as f32;
-    let shrink = if total_base > available {
-        let gap_total = 3.0 * (MENU_ITEMS.len() - 1) as f32;
-        ((available - gap_total) / (total_base - gap * (MENU_ITEMS.len() - 1) as f32)).clamp(0.55, 1.0)
-    } else {
-        1.0
-    };
-    let effective_gap = if shrink < 1.0 { 3.0 } else { gap };
+const GROUP1_ROWS: &[(MenuAction, &str, &str, &str, bool)] = &[
+    (MenuAction::Vault, "key", "OxiVault Şifre Kasası", "", true),
+    (MenuAction::History, "history", "Geçmiş", "Ctrl+Y", false),
+    (MenuAction::Downloads, "download", "İndirilenler", "Ctrl+J", false),
+    (MenuAction::BookmarksBarToggle, "star_outline", "Yer imleri çubuğu", "", false),
+    (MenuAction::Extensions, "extension", "Uzantılar", "", true),
+    (MenuAction::ClearData, "delete", "Tarama verilerini sil", "Ctrl+Alt+Del", false),
+];
 
-    let mut rects = Vec::with_capacity(MENU_ITEMS.len());
-    let mut x = pad_x;
-    for &(action, label, base_w) in MENU_ITEMS {
-        let w = (base_w * shrink).max(20.0);
-        if x + w > logical_width - pad_x + 0.5 {
-            break;
-        }
-        rects.push((action, label, x, btn_y, w, btn_h));
-        x += w + effective_gap;
+const GROUP2_ROWS: &[(MenuAction, &str, &str, &str, bool)] = &[
+    (MenuAction::Find, "search", "Sayfada bul", "Ctrl+F", false),
+    (MenuAction::Security, "lock", "Güvenlik ve TLS", "", true),
+    (MenuAction::Shield, "shield", "OxiShield Kalkanı", "", true),
+    (MenuAction::Performance, "speed", "Performans", "", true),
+    (MenuAction::Cookies, "cookie", "Çerez yönetimi", "", true),
+];
+
+const FOOTER_ITEMS: &[(MenuAction, &str, &str)] = &[
+    (MenuAction::Exit, "logout", "Çıkış"),
+    (MenuAction::Settings, "settings", "Ayarlar"),
+    (MenuAction::About, "info", "Hakkında"),
+];
+
+/// Açılır menüdeki tüm tıklanabilir bölgeleri (çizim ve hit-test tek kaynak) döndürür.
+pub fn popup_hit_rects() -> Vec<MenuHitRect> {
+    let mut rects = Vec::with_capacity(24);
+
+    // Üst 3 hızlı işlem kartı
+    let tile_w = (CARD_W - TILE_GAP * 2.0) / 3.0;
+    for (i, &(action, _, _)) in TOP_TILES.iter().enumerate() {
+        rects.push(MenuHitRect {
+            action,
+            x: PAD_X + i as f32 * (tile_w + TILE_GAP),
+            y: TILE_Y,
+            w: tile_w,
+            h: TILE_H,
+        });
     }
+
+    // Profil kartı
+    rects.push(MenuHitRect {
+        action: MenuAction::Profile,
+        x: PAD_X,
+        y: PROFILE_CARD_Y,
+        w: CARD_W,
+        h: PROFILE_CARD_H,
+    });
+
+    // Grup 1 (Şifreler, Geçmiş, İndirilenler, Yer imleri, Uzantılar, Temizle)
+    for (i, &(action, _, _, _, _)) in GROUP1_ROWS.iter().enumerate() {
+        rects.push(MenuHitRect {
+            action,
+            x: PAD_X,
+            y: GROUP1_Y + i as f32 * ROW_H,
+            w: CARD_W,
+            h: ROW_H,
+        });
+    }
+
+    // Yakınlaştır satırı (−, %100, +)
+    let zoom_btn_y = ZOOM_CARD_Y + (ZOOM_CARD_H - 28.0) * 0.5;
+    let zoom_btn_h = 28.0;
+    let plus_x = PAD_X + CARD_W - 10.0 - 28.0;
+    let pct_w = 50.0;
+    let pct_x = plus_x - 4.0 - pct_w;
+    let minus_x = pct_x - 4.0 - 28.0;
+    rects.push(MenuHitRect {
+        action: MenuAction::ZoomOut,
+        x: minus_x,
+        y: zoom_btn_y,
+        w: 28.0,
+        h: zoom_btn_h,
+    });
+    rects.push(MenuHitRect {
+        action: MenuAction::ZoomReset,
+        x: pct_x,
+        y: zoom_btn_y,
+        w: pct_w,
+        h: zoom_btn_h,
+    });
+    rects.push(MenuHitRect {
+        action: MenuAction::ZoomIn,
+        x: plus_x,
+        y: zoom_btn_y,
+        w: 28.0,
+        h: zoom_btn_h,
+    });
+
+    // Grup 2 (Bul, Güvenlik, Kalkan, Performans, Çerezler)
+    for (i, &(action, _, _, _, _)) in GROUP2_ROWS.iter().enumerate() {
+        rects.push(MenuHitRect {
+            action,
+            x: PAD_X,
+            y: GROUP2_Y + i as f32 * ROW_H,
+            w: CARD_W,
+            h: ROW_H,
+        });
+    }
+
+    // Alt çubuk (Çıkış, Ayarlar, Hakkında)
+    let footer_w = CARD_W / 3.0;
+    for (i, &(action, _, _)) in FOOTER_ITEMS.iter().enumerate() {
+        rects.push(MenuHitRect {
+            action,
+            x: PAD_X + i as f32 * footer_w,
+            y: FOOTER_Y,
+            w: footer_w,
+            h: FOOTER_H,
+        });
+    }
+
     rects
 }
 
-pub fn hit_test_menu(mx: f32, my: f32, bar_y: f32, logical_width: f32) -> Option<MenuAction> {
-    if my < bar_y || my >= bar_y + CHROME_MENU_HEIGHT || mx < 0.0 || mx >= logical_width {
+pub fn hit_test_popup(mx: f32, my: f32) -> Option<MenuAction> {
+    if mx < 0.0 || my < 0.0 || mx >= POPUP_MENU_WIDTH || my >= POPUP_MENU_HEIGHT {
         return None;
     }
-    for (action, _, x, y, w, h) in menu_button_rects(bar_y, logical_width) {
-        if mx >= x && mx < x + w && my >= y && my < y + h {
-            return Some(action);
-        }
-    }
-    None
+    popup_hit_rects()
+        .into_iter()
+        .find(|r| mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h)
+        .map(|r| r.action)
 }
 
-pub fn draw_chrome_menu(
-    pixmap: &mut Pixmap,
-    width: u32,
-    bar_y: f32,
-    hovered: Option<MenuAction>,
-    bookmarks_bar_open: bool,
-    scale: f32,
-    logical_width: f32,
-) {
-    crate::render::fill_solid_rect(
+fn color_from_rgb_u32(rgb: u32) -> Color {
+    Color::new(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+        255,
+    )
+}
+
+fn draw_card(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32, scale: f32) {
+    fill_rounded_rect(
         pixmap,
-        0.0,
-        bar_y * scale,
-        width as f32,
-        CHROME_MENU_HEIGHT * scale,
-        Color::new(248, 249, 250, 255),
+        x * scale,
+        y * scale,
+        w * scale,
+        h * scale,
+        radius * scale,
+        Color::new(255, 255, 255, 255),
     );
-    crate::render::fill_solid_rect(
+    stroke_rounded_rect(
         pixmap,
-        0.0,
-        (bar_y + CHROME_MENU_HEIGHT - 1.0) * scale,
-        width as f32,
+        x * scale,
+        y * scale,
+        w * scale,
+        h * scale,
+        radius * scale,
         1.0 * scale,
-        Color::new(218, 220, 224, 255),
+        Color::new(224, 227, 231, 255),
+    );
+}
+
+fn draw_row_icon_and_text(
+    pixmap: &mut Pixmap,
+    y: f32,
+    icon_name: &str,
+    label: &str,
+    shortcut: &str,
+    has_chevron: bool,
+    is_hover: bool,
+    toggle_pill: Option<bool>,
+    scale: f32,
+) {
+    let icon_color = Color::new(68, 71, 70, 255);
+    let text_color = Color::new(31, 31, 31, 255);
+    let muted_color = Color::new(95, 99, 104, 255);
+
+    if is_hover {
+        fill_rounded_rect(
+            pixmap,
+            (PAD_X + 4.0) * scale,
+            (y + 3.0) * scale,
+            (CARD_W - 8.0) * scale,
+            (ROW_H - 6.0) * scale,
+            8.0 * scale,
+            Color::new(236, 240, 246, 255),
+        );
+    }
+
+    icons::draw_icon(
+        pixmap,
+        icon_name,
+        (PAD_X + 12.0) * scale,
+        (y + (ROW_H - 17.0) * 0.5) * scale,
+        17.0 * scale,
+        icon_color,
     );
 
-    for (action, label, x, y, w, h) in menu_button_rects(bar_y, logical_width) {
-        let is_hover = hovered == Some(action);
-        let is_active_toggle = action == MenuAction::BookmarksBarToggle && bookmarks_bar_open;
-        let bg = if is_active_toggle {
-            Color::new(210, 227, 252, 255)
-        } else if is_hover {
-            Color::new(226, 229, 234, 255)
+    let label_max_w = if toggle_pill.is_some() {
+        165.0
+    } else if !shortcut.is_empty() {
+        148.0
+    } else {
+        210.0
+    };
+    let fitted = fit_text_exact(label, 12.0 * scale, label_max_w * scale);
+    crate::render::draw_ui_text(
+        pixmap,
+        &fitted,
+        (PAD_X + 39.0) * scale,
+        (y + (ROW_H - 12.0) * 0.5) * scale,
+        label_max_w * scale,
+        12.0 * scale,
+        text_color,
+        TextAlign::Left,
+    );
+
+    if let Some(enabled) = toggle_pill {
+        let pill_w = 46.0;
+        let pill_h = 20.0;
+        let pill_x = PAD_X + CARD_W - 12.0 - pill_w;
+        let pill_y = y + (ROW_H - pill_h) * 0.5;
+        let (bg, fg, txt) = if enabled {
+            (
+                Color::new(211, 227, 253, 255),
+                Color::new(26, 115, 232, 255),
+                "Açık",
+            )
         } else {
-            Color::new(238, 240, 244, 255)
+            (
+                Color::new(238, 240, 244, 255),
+                Color::new(95, 99, 104, 255),
+                "Kapalı",
+            )
         };
-        let fg = if is_active_toggle {
-            Color::new(26, 115, 232, 255)
-        } else {
-            Color::new(32, 33, 36, 255)
-        };
-        fill_rounded_rect(pixmap, x * scale, y * scale, w * scale, h * scale, 6.0 * scale, bg);
+        fill_rounded_rect(
+            pixmap,
+            pill_x * scale,
+            pill_y * scale,
+            pill_w * scale,
+            pill_h * scale,
+            10.0 * scale,
+            bg,
+        );
         crate::render::draw_ui_text(
             pixmap,
-            label,
-            x * scale,
-            (y + 8.0) * scale,
-            w * scale,
-            11.0 * scale,
+            txt,
+            pill_x * scale,
+            (pill_y + 4.5) * scale,
+            pill_w * scale,
+            10.5 * scale,
             fg,
             TextAlign::Center,
         );
+    } else if !shortcut.is_empty() {
+        crate::render::draw_ui_text(
+            pixmap,
+            shortcut,
+            (PAD_X + CARD_W - 96.0) * scale,
+            (y + (ROW_H - 10.5) * 0.5) * scale,
+            84.0 * scale,
+            10.5 * scale,
+            muted_color,
+            TextAlign::Right,
+        );
+    } else if has_chevron {
+        icons::draw_icon(
+            pixmap,
+            "chevron_right",
+            (PAD_X + CARD_W - 26.0) * scale,
+            (y + (ROW_H - 16.0) * 0.5) * scale,
+            16.0 * scale,
+            muted_color,
+        );
     }
+}
+
+/// Chrome tarzı sağa hizalı açılır menüyü çizer.
+pub fn draw_popup_menu(
+    pixmap: &mut Pixmap,
+    width: u32,
+    height: u32,
+    state: &MenuPopupState,
+    scale: f32,
+) {
+    let bg_surface = Color::new(243, 245, 248, 255);
+    let border_outer = Color::new(212, 216, 222, 255);
+    let section_color = Color::new(68, 71, 70, 255);
+    let text_color = Color::new(31, 31, 31, 255);
+    let muted_color = Color::new(95, 99, 104, 255);
+
+    fill_solid_rect(pixmap, 0.0, 0.0, width as f32, height as f32, bg_surface);
+
+    // 1. Üst hızlı işlem kartları
+    let tile_w = (CARD_W - TILE_GAP * 2.0) / 3.0;
+    for (i, &(action, icon_name, label)) in TOP_TILES.iter().enumerate() {
+        let tx = PAD_X + i as f32 * (tile_w + TILE_GAP);
+        let is_hover = state.hovered == Some(action);
+        fill_rounded_rect(
+            pixmap,
+            tx * scale,
+            TILE_Y * scale,
+            tile_w * scale,
+            TILE_H * scale,
+            11.0 * scale,
+            if is_hover {
+                Color::new(228, 236, 248, 255)
+            } else {
+                Color::new(255, 255, 255, 255)
+            },
+        );
+        stroke_rounded_rect(
+            pixmap,
+            tx * scale,
+            TILE_Y * scale,
+            tile_w * scale,
+            TILE_H * scale,
+            11.0 * scale,
+            1.0 * scale,
+            if is_hover {
+                Color::new(168, 199, 250, 255)
+            } else {
+                Color::new(224, 227, 231, 255)
+            },
+        );
+        icons::draw_icon(
+            pixmap,
+            icon_name,
+            (tx + (tile_w - 19.0) * 0.5) * scale,
+            (TILE_Y + 10.0) * scale,
+            19.0 * scale,
+            text_color,
+        );
+        crate::render::draw_ui_text(
+            pixmap,
+            label,
+            tx * scale,
+            (TILE_Y + 34.0) * scale,
+            tile_w * scale,
+            10.5 * scale,
+            text_color,
+            TextAlign::Center,
+        );
+    }
+
+    // 2. Profiliniz
+    crate::render::draw_ui_text(
+        pixmap,
+        "Profiliniz",
+        (PAD_X + 4.0) * scale,
+        PROFILE_LABEL_Y * scale,
+        CARD_W * scale,
+        11.0 * scale,
+        section_color,
+        TextAlign::Left,
+    );
+    draw_card(pixmap, PAD_X, PROFILE_CARD_Y, CARD_W, PROFILE_CARD_H, 12.0, scale);
+    if state.hovered == Some(MenuAction::Profile) {
+        fill_rounded_rect(
+            pixmap,
+            (PAD_X + 4.0) * scale,
+            (PROFILE_CARD_Y + 4.0) * scale,
+            (CARD_W - 8.0) * scale,
+            (PROFILE_CARD_H - 8.0) * scale,
+            9.0 * scale,
+            Color::new(236, 240, 246, 255),
+        );
+    }
+    let avatar_d = 26.0;
+    let avatar_x = PAD_X + 12.0;
+    let avatar_y = PROFILE_CARD_Y + (PROFILE_CARD_H - avatar_d) * 0.5;
+    fill_rounded_rect(
+        pixmap,
+        avatar_x * scale,
+        avatar_y * scale,
+        avatar_d * scale,
+        avatar_d * scale,
+        (avatar_d * 0.5) * scale,
+        color_from_rgb_u32(state.user_avatar_color),
+    );
+    let initial = state
+        .user_display_name
+        .chars()
+        .next()
+        .unwrap_or('K')
+        .to_uppercase()
+        .to_string();
+    crate::render::draw_ui_text(
+        pixmap,
+        &initial,
+        avatar_x * scale,
+        (avatar_y + 7.0) * scale,
+        avatar_d * scale,
+        12.0 * scale,
+        Color::new(255, 255, 255, 255),
+        TextAlign::Center,
+    );
+    let disp_name = fit_text_exact(&state.user_display_name, 12.5 * scale, 108.0 * scale);
+    crate::render::draw_ui_text(
+        pixmap,
+        &disp_name,
+        (PAD_X + 46.0) * scale,
+        (PROFILE_CARD_Y + 16.0) * scale,
+        110.0 * scale,
+        12.5 * scale,
+        text_color,
+        TextAlign::Left,
+    );
+    let (pill_txt, pill_bg, pill_fg, pill_w) = if state.user_signed_in {
+        (
+            "Oturum açıldı",
+            Color::new(211, 227, 253, 255),
+            Color::new(26, 115, 232, 255),
+            82.0,
+        )
+    } else {
+        (
+            "Misafir",
+            Color::new(238, 240, 244, 255),
+            muted_color,
+            54.0,
+        )
+    };
+    let pill_h = 20.0;
+    let pill_x = PAD_X + CARD_W - 28.0 - pill_w;
+    let pill_y = PROFILE_CARD_Y + (PROFILE_CARD_H - pill_h) * 0.5;
+    fill_rounded_rect(
+        pixmap,
+        pill_x * scale,
+        pill_y * scale,
+        pill_w * scale,
+        pill_h * scale,
+        10.0 * scale,
+        pill_bg,
+    );
+    crate::render::draw_ui_text(
+        pixmap,
+        pill_txt,
+        pill_x * scale,
+        (pill_y + 4.5) * scale,
+        pill_w * scale,
+        10.0 * scale,
+        pill_fg,
+        TextAlign::Center,
+    );
+    icons::draw_icon(
+        pixmap,
+        "chevron_right",
+        (PAD_X + CARD_W - 24.0) * scale,
+        (PROFILE_CARD_Y + 15.0) * scale,
+        16.0 * scale,
+        muted_color,
+    );
+
+    // 3. Grup 1 kartı
+    let group1_h = GROUP1_H;
+    draw_card(pixmap, PAD_X, GROUP1_Y, CARD_W, group1_h, 12.0, scale);
+    for (i, &(action, icon_name, label, shortcut, has_chevron)) in GROUP1_ROWS.iter().enumerate() {
+        let toggle = if action == MenuAction::BookmarksBarToggle {
+            Some(state.bookmarks_bar_open)
+        } else {
+            None
+        };
+        draw_row_icon_and_text(
+            pixmap,
+            GROUP1_Y + i as f32 * ROW_H,
+            icon_name,
+            label,
+            shortcut,
+            has_chevron,
+            state.hovered == Some(action),
+            toggle,
+            scale,
+        );
+    }
+
+    // 4. Araçlar ve işlemler
+    crate::render::draw_ui_text(
+        pixmap,
+        "Araçlar ve işlemler",
+        (PAD_X + 4.0) * scale,
+        TOOLS_LABEL_Y * scale,
+        CARD_W * scale,
+        11.0 * scale,
+        section_color,
+        TextAlign::Left,
+    );
+    draw_card(pixmap, PAD_X, ZOOM_CARD_Y, CARD_W, ZOOM_CARD_H, 12.0, scale);
+    icons::draw_icon(
+        pixmap,
+        "search",
+        (PAD_X + 12.0) * scale,
+        (ZOOM_CARD_Y + (ZOOM_CARD_H - 17.0) * 0.5) * scale,
+        17.0 * scale,
+        section_color,
+    );
+    crate::render::draw_ui_text(
+        pixmap,
+        "Yakınlaştır",
+        (PAD_X + 39.0) * scale,
+        (ZOOM_CARD_Y + (ZOOM_CARD_H - 12.0) * 0.5) * scale,
+        110.0 * scale,
+        12.0 * scale,
+        text_color,
+        TextAlign::Left,
+    );
+    let zoom_btn_y = ZOOM_CARD_Y + (ZOOM_CARD_H - 28.0) * 0.5;
+    let zoom_btn_h = 28.0;
+    let plus_x = PAD_X + CARD_W - 10.0 - 28.0;
+    let pct_w = 50.0;
+    let pct_x = plus_x - 4.0 - pct_w;
+    let minus_x = pct_x - 4.0 - 28.0;
+    for (bx, action, icon_name) in [
+        (minus_x, MenuAction::ZoomOut, "minus"),
+        (plus_x, MenuAction::ZoomIn, "plus"),
+    ] {
+        let hovered = state.hovered == Some(action);
+        fill_rounded_rect(
+            pixmap,
+            bx * scale,
+            zoom_btn_y * scale,
+            28.0 * scale,
+            zoom_btn_h * scale,
+            14.0 * scale,
+            if hovered {
+                Color::new(218, 224, 234, 255)
+            } else {
+                Color::new(241, 243, 244, 255)
+            },
+        );
+        icons::draw_icon(
+            pixmap,
+            icon_name,
+            (bx + 6.0) * scale,
+            (zoom_btn_y + 6.0) * scale,
+            16.0 * scale,
+            text_color,
+        );
+    }
+    if state.hovered == Some(MenuAction::ZoomReset) {
+        fill_rounded_rect(
+            pixmap,
+            pct_x * scale,
+            zoom_btn_y * scale,
+            pct_w * scale,
+            zoom_btn_h * scale,
+            8.0 * scale,
+            Color::new(236, 240, 246, 255),
+        );
+    }
+    crate::render::draw_ui_text(
+        pixmap,
+        &format!("%{}", state.zoom_percent),
+        pct_x * scale,
+        (zoom_btn_y + 8.0) * scale,
+        pct_w * scale,
+        11.5 * scale,
+        text_color,
+        TextAlign::Center,
+    );
+
+    // 5. Grup 2 kartı
+    let group2_h = GROUP2_H;
+    draw_card(pixmap, PAD_X, GROUP2_Y, CARD_W, group2_h, 12.0, scale);
+    for (i, &(action, icon_name, label, shortcut, has_chevron)) in GROUP2_ROWS.iter().enumerate() {
+        draw_row_icon_and_text(
+            pixmap,
+            GROUP2_Y + i as f32 * ROW_H,
+            icon_name,
+            label,
+            shortcut,
+            has_chevron,
+            state.hovered == Some(action),
+            None,
+            scale,
+        );
+    }
+
+    // 6. Alt çubuk (Çıkış | Ayarlar | Hakkında)
+    fill_solid_rect(
+        pixmap,
+        0.0,
+        FOOTER_DIVIDER_Y * scale,
+        width as f32,
+        1.0 * scale,
+        Color::new(220, 224, 229, 255),
+    );
+    let footer_w = CARD_W / 3.0;
+    for (i, &(action, icon_name, label)) in FOOTER_ITEMS.iter().enumerate() {
+        let fx = PAD_X + i as f32 * footer_w;
+        if state.hovered == Some(action) {
+            fill_rounded_rect(
+                pixmap,
+                (fx + 2.0) * scale,
+                (FOOTER_Y + 2.0) * scale,
+                (footer_w - 4.0) * scale,
+                (FOOTER_H - 4.0) * scale,
+                8.0 * scale,
+                Color::new(228, 232, 238, 255),
+            );
+        }
+        let icon_x = fx + 10.0;
+        icons::draw_icon(
+            pixmap,
+            icon_name,
+            icon_x * scale,
+            (FOOTER_Y + 9.0) * scale,
+            16.0 * scale,
+            section_color,
+        );
+        crate::render::draw_ui_text(
+            pixmap,
+            label,
+            (icon_x + 20.0) * scale,
+            (FOOTER_Y + 11.0) * scale,
+            (footer_w - 32.0) * scale,
+            11.5 * scale,
+            text_color,
+            TextAlign::Left,
+        );
+    }
+
+    // İnce dış çerçeve
+    stroke_rounded_rect(
+        pixmap,
+        0.5 * scale,
+        0.5 * scale,
+        (POPUP_MENU_WIDTH - 1.0) * scale,
+        (POPUP_MENU_HEIGHT - 1.0) * scale,
+        10.0 * scale,
+        1.0 * scale,
+        border_outer,
+    );
 }
 
 /// Bookmarks Bar çip yerleşimini hesaplar: sabit `OxiVault` + en fazla 8 yer imi.
@@ -230,7 +793,7 @@ pub fn draw_bookmarks_bar(
     scale: f32,
     logical_width: f32,
 ) {
-    crate::render::fill_solid_rect(
+    fill_solid_rect(
         pixmap,
         0.0,
         bar_y * scale,
@@ -238,7 +801,7 @@ pub fn draw_bookmarks_bar(
         BOOKMARKS_BAR_HEIGHT * scale,
         Color::new(255, 255, 255, 255),
     );
-    crate::render::fill_solid_rect(
+    fill_solid_rect(
         pixmap,
         0.0,
         (bar_y + BOOKMARKS_BAR_HEIGHT - 1.0) * scale,
@@ -293,29 +856,57 @@ mod tests {
     }
 
     #[test]
-    fn menu_buttons_do_not_overlap_at_1000_and_1200_px() {
-        for width in [1000.0, 1200.0] {
-            let rects = menu_button_rects(93.0, width);
-            assert_eq!(rects.len(), MENU_ITEMS.len());
-            for pair in rects.windows(2) {
-                let (_, _, x1, _, w1, _) = pair[0];
-                let (_, _, x2, _, _, _) = pair[1];
-                assert!(x1 + w1 <= x2 + 0.01, "overlap at width={width}: {x1}+{w1} > {x2}");
+    fn popup_hit_rects_do_not_overlap_and_fit_inside_bounds() {
+        let rects = popup_hit_rects();
+        assert_eq!(rects.len(), 21);
+        for (i, a) in rects.iter().enumerate() {
+            assert!(a.x >= 0.0 && a.y >= 0.0);
+            assert!(a.x + a.w <= POPUP_MENU_WIDTH + 0.01);
+            assert!(a.y + a.h <= POPUP_MENU_HEIGHT + 0.01);
+            for b in rects.iter().skip(i + 1) {
+                let separated = a.x + a.w <= b.x + 0.01
+                    || b.x + b.w <= a.x + 0.01
+                    || a.y + a.h <= b.y + 0.01
+                    || b.y + b.h <= a.y + 0.01;
+                assert!(separated, "overlap between {:?} and {:?}", a.action, b.action);
             }
-            let last = rects.last().unwrap();
-            assert!(last.2 + last.4 <= width);
         }
     }
 
     #[test]
-    fn hit_test_menu_returns_expected_actions() {
-        let bar_y = 93.0;
-        let rects = menu_button_rects(bar_y, 1200.0);
-        for (action, _, x, y, w, h) in rects {
-            assert_eq!(hit_test_menu(x + w * 0.5, y + h * 0.5, bar_y, 1200.0), Some(action));
+    fn hit_test_popup_returns_every_menu_action() {
+        for r in popup_hit_rects() {
+            assert_eq!(hit_test_popup(r.x + r.w * 0.5, r.y + r.h * 0.5), Some(r.action));
         }
-        assert_eq!(hit_test_menu(10.0, bar_y - 2.0, bar_y, 1200.0), None);
-        assert_eq!(hit_test_menu(10.0, bar_y + CHROME_MENU_HEIGHT + 2.0, bar_y, 1200.0), None);
+        assert_eq!(hit_test_popup(-1.0, 10.0), None);
+        assert_eq!(hit_test_popup(POPUP_MENU_WIDTH + 1.0, 10.0), None);
+        assert_eq!(hit_test_popup(10.0, POPUP_MENU_HEIGHT + 1.0), None);
+    }
+
+    #[test]
+    fn draw_popup_menu_renders_pixels() {
+        let mut pixmap = Pixmap::new(POPUP_MENU_WIDTH as u32, POPUP_MENU_HEIGHT as u32).unwrap();
+        let state = MenuPopupState {
+            user_display_name: "Kutay".to_string(),
+            user_avatar_color: 0x4285F4,
+            user_signed_in: true,
+            zoom_percent: 100,
+            bookmarks_bar_open: true,
+            hovered: Some(MenuAction::History),
+        };
+        draw_popup_menu(
+            &mut pixmap,
+            POPUP_MENU_WIDTH as u32,
+            POPUP_MENU_HEIGHT as u32,
+            &state,
+            1.0,
+        );
+        let non_bg = pixmap
+            .pixels()
+            .iter()
+            .filter(|p| p.red() != 243 || p.green() != 245 || p.blue() != 248)
+            .count();
+        assert!(non_bg > 5000);
     }
 
     #[test]
@@ -359,16 +950,6 @@ mod tests {
         assert!(narrow.len() < wide.len());
         for (_, _, x, _, w, _) in narrow {
             assert!(x + w <= 260.0);
-        }
-    }
-
-    #[test]
-    fn menu_narrow_window_stays_inside_bounds() {
-        let rects = menu_button_rects(93.0, 500.0);
-        assert!(!rects.is_empty());
-        for (_, _, x, _, w, _) in rects {
-            assert!(x >= 0.0);
-            assert!(x + w <= 500.0);
         }
     }
 
