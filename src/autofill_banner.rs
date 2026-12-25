@@ -41,13 +41,26 @@ impl AutofillBannerRects {
     pub fn compute(logical_width: f32, banner_y: f32) -> Self {
         let btn_h = 26.0;
         let btn_y = banner_y + (AUTOFILL_BANNER_HEIGHT - btn_h) * 0.5;
-        let right_pad = 12.0;
-        let gap = 8.0;
-        let dismiss_w = 72.0;
-        let primary_w = 92.0;
+        let right_pad = 12.0_f32;
+        let gap = 8.0_f32;
+        let default_dismiss_w = 72.0_f32;
+        let default_primary_w = 92.0_f32;
+        let needed = right_pad + default_primary_w + gap + default_dismiss_w;
 
-        let dismiss_x = (logical_width - right_pad - dismiss_w).max(0.0);
-        let primary_x = (dismiss_x - gap - primary_w).max(0.0);
+        let (primary_w, dismiss_w, pad, g) = if logical_width >= needed || logical_width <= 0.0 {
+            (default_primary_w, default_dismiss_w, right_pad, gap)
+        } else {
+            let g = (logical_width * 0.04).min(gap);
+            let pad = (logical_width * 0.04).min(right_pad);
+            let avail = (logical_width - pad - g).max(0.0);
+            let ratio = default_primary_w / (default_primary_w + default_dismiss_w);
+            let pw = avail * ratio;
+            let dw = avail - pw;
+            (pw, dw, pad, g)
+        };
+
+        let dismiss_x = (logical_width - pad - dismiss_w).max(0.0);
+        let primary_x = (dismiss_x - g - primary_w).max(0.0);
 
         Self {
             primary_x,
@@ -346,6 +359,29 @@ mod tests {
             assert!(rects.primary_y + rects.primary_h <= 93.0 + AUTOFILL_BANNER_HEIGHT);
             assert!(rects.dismiss_y >= 93.0);
             assert!(rects.dismiss_y + rects.dismiss_h <= 93.0 + AUTOFILL_BANNER_HEIGHT);
+        }
+    }
+
+    #[test]
+    fn rects_do_not_overlap_on_narrow_widths() {
+        for width in [100.0, 120.0, 160.0, 183.0] {
+            let rects = AutofillBannerRects::compute(width, 93.0);
+            assert!(
+                rects.primary_x >= 0.0,
+                "width={width}: primary_x={}",
+                rects.primary_x
+            );
+            assert!(
+                rects.primary_x + rects.primary_w < rects.dismiss_x,
+                "width={width}: primary right {} overlaps dismiss_x {}",
+                rects.primary_x + rects.primary_w,
+                rects.dismiss_x
+            );
+            assert!(
+                rects.dismiss_x + rects.dismiss_w <= width + 0.01,
+                "width={width}: dismiss right {} exceeds width",
+                rects.dismiss_x + rects.dismiss_w
+            );
         }
     }
 

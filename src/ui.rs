@@ -8,7 +8,7 @@ use crate::input::{
 use crate::types::{Color, TextAlign};
 use serde::Deserialize;
 use softbuffer::Surface;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -95,6 +95,8 @@ impl BrowserUI {
             hovered_toolbar_btn: None,
             active_autofill_banner: None,
             hovered_autofill_btn: None,
+            last_banner_check_key: None,
+            dismissed_unlock_banners: HashSet::new(),
             hovered_link_url: None,
             window_width: 1024.0,
             scale_factor: 1.0,
@@ -137,6 +139,8 @@ struct BrowserApp {
     hovered_toolbar_btn: Option<ChromeHit>,
     active_autofill_banner: Option<crate::autofill_banner::AutofillBannerMode>,
     hovered_autofill_btn: Option<crate::autofill_banner::AutofillBannerHit>,
+    last_banner_check_key: Option<(u32, String, usize)>,
+    dismissed_unlock_banners: HashSet<(u32, String)>,
     hovered_link_url: Option<String>,
     window_width: f32,
     scale_factor: f64,
@@ -542,39 +546,49 @@ impl ApplicationHandler for BrowserApp {
                             }
                             self.active_autofill_banner = None;
                             self.hovered_autofill_btn = None;
+                            self.last_banner_check_key = None;
                             self.update_webview_bounds();
                             self.apply_password_autofill();
                             self.request_redraw();
                         }
                         Some(ChromeHit::AutofillDeny) => {
-                            let deny_info = self
-                                .active_autofill_banner
-                                .as_ref()
-                                .and_then(|mode| match mode {
+                            let mode_opt = self.active_autofill_banner.clone();
+                            match mode_opt {
+                                Some(
                                     crate::autofill_banner::AutofillBannerMode::PromptCredentials {
                                         tab_id,
                                         ..
-                                    } => Some(*tab_id),
-                                    _ => None,
-                                });
-                            if let Some(tab_id) = deny_info {
-                                let url_opt = {
-                                    let browser = self.lock_browser();
-                                    browser.tab(tab_id).map(|t| t.url.clone())
-                                };
-                                if let Some(url) = url_opt {
-                                    let mut browser = self.lock_browser();
-                                    browser.autofill.deny(tab_id, &url);
+                                    },
+                                ) => {
+                                    let url_opt = {
+                                        let browser = self.lock_browser();
+                                        browser.tab(tab_id).map(|t| t.url.clone())
+                                    };
+                                    if let Some(url) = url_opt {
+                                        let mut browser = self.lock_browser();
+                                        browser.autofill.deny(tab_id, &url);
+                                    }
                                 }
+                                Some(
+                                    crate::autofill_banner::AutofillBannerMode::PromptUnlockVault {
+                                        tab_id,
+                                        origin,
+                                    },
+                                ) => {
+                                    self.dismissed_unlock_banners.insert((tab_id, origin));
+                                }
+                                None => {}
                             }
                             self.active_autofill_banner = None;
                             self.hovered_autofill_btn = None;
+                            self.last_banner_check_key = None;
                             self.update_webview_bounds();
                             self.request_redraw();
                         }
                         Some(ChromeHit::AutofillUnlockVault) => {
                             self.active_autofill_banner = None;
                             self.hovered_autofill_btn = None;
+                            self.last_banner_check_key = None;
                             self.update_webview_bounds();
                             self.navigate_active("about:vault");
                         }
@@ -926,6 +940,7 @@ impl ApplicationHandler for BrowserApp {
                                 info
                             };
                             let _ = active_info;
+                            self.refresh_autofill_banner_force();
                             self.apply_password_autofill();
                             self.request_redraw();
                         }
@@ -1394,7 +1409,7 @@ impl BrowserApp {
                 }
             }
         }
-        self.refresh_autofill_banner();
+        self.refresh_autofill_banner_force();
         self.request_redraw();
     }
 
@@ -1427,7 +1442,7 @@ impl BrowserApp {
             browser.persist_session();
         }
         self.sync_webviews();
-        self.refresh_autofill_banner();
+        self.refresh_autofill_banner_force();
         self.request_redraw();
     }
 
@@ -1438,7 +1453,7 @@ impl BrowserApp {
             browser.persist_session();
         }
         self.sync_webviews();
-        self.refresh_autofill_banner();
+        self.refresh_autofill_banner_force();
         self.request_redraw();
     }
 
@@ -1459,7 +1474,9 @@ impl BrowserApp {
             browser.close_tab_by_id(tab_id);
         }
         self.sync_webviews();
-        self.refresh_autofill_banner();
+        self.dismissed_unlock_banners.retain(|(id, _)| *id != tab_id);
+        self.last_banner_check_key = None;
+        self.refresh_autofill_banner_force();
         self.request_redraw();
     }
 
@@ -1487,18 +1504,32 @@ impl BrowserApp {
         if browser.switch_to_tab_id(tab_id) {
             drop(browser);
             self.sync_webviews();
-            self.refresh_autofill_banner();
+            self.refresh_autofill_banner_force();
             self.request_redraw();
         }
     }
 
     fn refresh_autofill_banner(&mut self) {
-        let next_banner = {
+        let key_opt = {
+            let browser = self.lock_browser();
+            browser
+                .active_tab()
+                .map(|tab| (tab.id, tab.url.clone(), browser.profile.data.passwords.len()))
+        };
+        if key_opt.is_none() || self.last_banner_check_key == key_opt {
+            return;
+        }
+        self.refresh_autofill_banner_force();
+    }
+
+    fn refresh_autofill_banner_force(&mut self) {
+        let (key_opt, next_banner) = {
             let browser = self.lock_browser();
             let Some(tab) = browser.active_tab() else {
                 return;
             };
-            if tab.incognito || !tab.url.starts_with("https://") {
+            let key = (tab.id, tab.url.clone(), browser.profile.data.passwords.len());
+            let banner = if tab.incognito || !tab.url.starts_with("https://") {
                 None
             } else {
                 let credentials = browser.credentials_for_url(&tab.url);
@@ -1527,8 +1558,10 @@ impl BrowserApp {
                             }
                         })
                 }
-            }
+            };
+            (Some(key), banner)
         };
+        self.last_banner_check_key = key_opt;
         if next_banner != self.active_autofill_banner {
             self.active_autofill_banner = next_banner;
             self.hovered_autofill_btn = None;
