@@ -1912,17 +1912,7 @@ document.addEventListener('click', function (e) {
 <html>
 <head>
     <title>OxiBrowser</title>
-    <style>
-        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 22px 28px; background: #f8fafc; color: #1f2937; }}
-        .container {{ max-width: 780px; margin: 0 auto; background: white; padding: 22px 26px; border: 1px solid #d7dee8; border-radius: 10px; }}
-        h1 {{ margin: 0 0 6px 0; color: #0f766e; font-size: 32px; }}
-        p {{ font-size: 15px; line-height: 1.55; color: #334155; }}
-        a {{ color: #0f766e; font-weight: 600; text-decoration: none; }}
-        a:hover {{ text-decoration: underline; }}
-        .feature {{ margin: 12px 0; padding: 12px 14px; border-left: 4px solid #0f766e; background: #f0fdfa; border-radius: 4px; }}
-        .feature h3 {{ margin: 0 0 5px 0; color: #115e59; font-size: 16px; }}
-        .shortcut {{ display: inline-block; background: #f1f5f9; border: 1px solid #cbd5e1; padding: 2px 7px; border-radius: 4px; font-size: 12px; font-family: monospace; }}
-    </style>
+    <style>{css}</style>
 </head>
 <body>
     <div class="container">
@@ -1938,6 +1928,7 @@ document.addEventListener('click', function (e) {
 </body>
 </html>
 "#,
+            css = crate::page_styles::welcome_css(),
             script = Self::internal_nav_script()
         )
     }
@@ -2298,18 +2289,7 @@ document.addEventListener('click', function (e) {
 <html>
 <head>
     <title>{title}</title>
-    <style>
-        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; background: #f8fafc; color: #1f2937; }}
-        main {{ max-width: 920px; margin: 0 auto; padding: 36px 28px; }}
-        h1 {{ margin: 0 0 6px; color: #111827; font-size: 32px; }}
-        p {{ margin: 0 0 22px; color: #64748b; }}
-        ul {{ list-style: none; margin: 0; padding: 0; background: white; border: 1px solid #d7dee8; border-radius: 8px; overflow: hidden; }}
-        li {{ padding: 14px 16px; border-bottom: 1px solid #e5e7eb; }}
-        li:last-child {{ border-bottom: 0; }}
-        a, strong {{ display: block; color: #0f766e; text-decoration: none; font-size: 15px; }}
-        a:hover {{ text-decoration: underline; }}
-        small {{ display: block; margin-top: 5px; color: #64748b; word-break: break-all; }}
-    </style>
+    <style>{css}</style>
 </head>
 <body>
     <main>
@@ -2321,6 +2301,7 @@ document.addEventListener('click', function (e) {
 </body>
 </html>
 "#,
+            css = crate::page_styles::list_page_css(),
             title = Self::escape_html(title),
             subtitle = Self::escape_html(subtitle),
             items = items,
@@ -2334,26 +2315,21 @@ document.addEventListener('click', function (e) {
 <html>
 <head>
     <title>OxiBrowser Sürüm</title>
-    <style>
-        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 32px; color: #1f2937; background: #f8fafc; }}
-        .box {{ max-width: 680px; border: 1px solid #d7dee8; padding: 24px; background: white; border-radius: 8px; }}
-        h1 {{ margin-top: 0; color: #0f766e; }}
-        p {{ line-height: 1.55; }}
-        a {{ color: #0f766e; font-weight: 600; text-decoration: none; }}
-    </style>
+    <style>{css}</style>
 </head>
 <body>
     <div class="box">
-        <h1>OxiBrowser {}</h1>
+        <h1>OxiBrowser {version}</h1>
         <p>Lisans: MIT · Rust, winit, softbuffer, tiny-skia kabuğu ve Wry native WebView motoru.</p>
         <p><a href="about:security">Güvenlik, TLS ve SHA-256 durumu</a> · <a href="about:welcome">Başlangıç sayfasına dön</a></p>
     </div>
-    {}
+    {script}
 </body>
 </html>
 "#,
-            env!("CARGO_PKG_VERSION"),
-            Self::internal_nav_script()
+            css = crate::page_styles::version_css(),
+            version = env!("CARGO_PKG_VERSION"),
+            script = Self::internal_nav_script()
         )
     }
 
@@ -2363,12 +2339,7 @@ document.addEventListener('click', function (e) {
 <html>
 <head>
     <title>{title}</title>
-    <style>
-        body {{ font-family: Helvetica, Arial, sans-serif; margin: 32px; background: #fff7ed; color: #1f2937; }}
-        .box {{ max-width: 760px; background: white; border: 1px solid #fed7aa; padding: 24px; border-radius: 8px; }}
-        h1 {{ margin-top: 0; color: #c2410c; }}
-        code {{ color: #7c2d12; }}
-    </style>
+    <style>{css}</style>
 </head>
 <body>
     <div class="box">
@@ -2381,6 +2352,7 @@ document.addEventListener('click', function (e) {
 </body>
 </html>
 "#,
+            css = crate::page_styles::error_css(),
             title = Self::escape_html(title),
             url = Self::escape_html(url),
             message = Self::escape_html(message),

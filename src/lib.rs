@@ -9,6 +9,7 @@ pub mod icons;
 pub mod js;
 pub mod layout;
 pub mod net;
+pub mod page_styles;
 pub mod platform;
 pub mod render;
 pub mod style;
