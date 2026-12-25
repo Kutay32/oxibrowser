@@ -7,11 +7,12 @@
 **Rust shell ve native WebView motoru ile geliştirilmiş; güvenlik odaklı, hafif ve modern web tarayıcısı.**
 
 [![CI](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/Version-0.2.0-teal)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/Edition-2021-informational)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#kurulum-ve-derleme)
-[![Tests](https://img.shields.io/badge/Tests-187%20Unit%20%2B%2043%20Pentest-brightgreen)](#test-ve-ci-doğrulama)
+[![Tests](https://img.shields.io/badge/Tests-216%20Unit%20%2B%2054%20Pentest-brightgreen)](#test-ve-ci-doğrulama)
 
 [Özellikler](#-özellikler) • [Mühendislik İlkeleri](#-mühendislik-i̇lkeleri-ne--nasıl--neden) • [Kurulum](#-kurulum-ve-derleme) • [Mimari](#-mimari) • [Kısayollar](#-klavye-kısayolları) • [İç Sayfalar](#-i̇ç-sayfalar-about)
 
@@ -19,13 +20,14 @@
 
 ---
 
-OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünürlüklü (HiDPI) özel tarayıcı kabuğunu, platformun kendi WebView motoru (**WebView2 / WKWebView / WebKitGTK**) ile birleştiren açık kaynaklı bir masaüstü tarayıcısıdır. Güvenlik, düşük bellek kullanımı ve temiz kod mimarisi temel alınarak Faz 1 → Faz 6b boyunca aşamalı olarak geliştirilmiştir.
+OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünürlüklü (HiDPI) özel tarayıcı kabuğunu, platformun kendi WebView motoru (**WebView2 / WKWebView / WebKitGTK**) ile birleştiren açık kaynaklı bir masaüstü tarayıcısıdır. Güvenlik, düşük bellek kullanımı ve temiz kod mimarisi temel alınarak Faz 1 → Faz 8 boyunca aşamalı olarak geliştirilmiştir (`v0.2.0`).
 
 ---
 
 ## ✨ Özellikler
 
 ### 🧭 Gezinme & Arayüz (Chrome Refresh UI)
+- **Tüketici Giriş Sayfası & Kategorize Ayarlar:** `about:welcome` başlangıç ekranı, sadeleştirilmiş ayarlar, `Alt + Home` ana sayfa düğmesi ve yerel indirme klasörü seçici.
 - **Çerçevesiz Modern Kabuk:** Windows 11 uyumlu frameless pencere, Material Design vektör ikonları (SVG-path ayrıştırıcı ile pürüzsüz çizim), keskin tipografi ve akıcı geçişler.
 - **Sekme Ergonomisi & Bookmarks Bar:** Çoklu sekme yönetimi, oturum geri yükleme (Session Restore), hızlı yer imi çubuğu ve **3-Nokta Quick-Action Drawer**.
 - **Akıllı Omnibox:** UTF-8 güvenli adres/arama çubuğu, `O(n)` öneri motoru, fare/klavye ile metin seçimi ve AltGr/IME güvenli Türkçe-Q klavye desteği.
@@ -37,6 +39,8 @@ OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünü
 - **Çift Katmanlı Parola Koruması:** `AES-256-GCM` (96-bit rastgele nonce + `origin:username` AAD), Windows'ta `DPAPI` (`dpapi:v1:`), Unix sistemlerde `0600` izinli yerel anahtar koruması ve `zeroize` ile bellek temizliği.
 - **Onaylı Autofill & Görsel Banner:** Kullanıcı onayı olmadan şifre doldurmayan görsel autofill bildirimi ve tek tıkla parola silme.
 - **OxiShield:** İzleyici, reklam ve phishing/malware alan adlarını engelleyen `O(labels)` koruma kalkanı ve HTTPS yükseltme desteği (`about:shield`).
+- **uBlock Origin Lite (MV3) & Cloudflare `1.1.1.1` DoH:** Açılışta profil dizinine dinamik indirilen yerleşik reklam engelleyici ve şifreli DNS-over-HTTPS desteği (`src/adblock.rs`, `src/dns.rs`).
+- **Çerez Yönetişimi & Tracker Guard:** Zorunlu/oturum çerezlerini koruyan, izleyici çerezleri canlı temizleyen WebView2 çerez yöneticisi (`about:cookies`), GPC/DNT, 3P çerez engelleme ve Privacy Sandbox kapatma (`src/cookies.rs`, `src/tracker_guard.rs`). uBOL kapatılsa bile JS çerez koruması bağımsız olarak çalışmaya devam eder.
 - **Gizli Mod (InPrivate):** `wry .with_incognito(true)` ile geçmiş, parola ve sekme oturumunu diske yazmayan izole sekmeler (`Ctrl/Cmd + Shift + N`).
 - **Sertleştirilmiş İç Yönlendirme & IPC:** Sıkılaştırılmış `about:*` yönlendirmesi, percent-encoding uyumlu cookie yönetimi, güvenli Win32 pano erişimi ve `SHA-256` bütünlük doğrulamalı taşınabilir JSON sync snapshot'ı (parolalar düz metin dışa aktarılmaz).
 - **TLS & Öz-Test:** `rustls + ring` tabanlı minimum TLS 1.2 / 1.3 ağ katmanı ve `about:security` üzerinde canlı kripto öz-testi.
@@ -110,7 +114,7 @@ Projedeki her ana bileşen, ölçülebilir bir güvenlik, performans veya bakım
 | Web Motoru | `wry 0.55` (`devtools` özelliği aktif) |
 | Ağ & TLS | `reqwest 0.12` (`rustls-tls`), `tokio 1`, `url 2.5` |
 | Kriptografi | `ring 0.17`, `base64 0.22`, `zeroize 1`, Win32 `DPAPI` |
-| Veri & İçe Aktarma | `serde`, `serde_json`, `dirs 6`, `rusqlite 0.44` (`bundled`) |
+| Veri & İçe Aktarma | `serde`, `serde_json`, `dirs 6`, `rusqlite 0.44` (`bundled`), `zip 2` |
 | Tipografi | `ab_glyph 0.2`, `fontdb 0.16` |
 | Platform Bağlamaları | `windows 0.61`, `objc2 0.6`, `objc2-app-kit 0.3` |
 
@@ -144,7 +148,7 @@ cargo run -- https://example.com
 
 ## 🧪 Test ve CI Doğrulama
 
-Depo, **187 birim testi** ve **43 penetrasyon/güvenlik testi** olmak üzere toplam **230 otomatik test** içerir.
+Depo, **216 birim testi** ve **54 penetrasyon/güvenlik testi** olmak üzere toplam **270 otomatik test** (ayrıca **2** canlı TLS/Cloudflare DoH testi) içerir.
 
 ```bash
 # Kütüphane (birim) testleri
@@ -184,6 +188,7 @@ GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerin
 | `Ctrl/Cmd + Alt + Delete` | Tüm tarama verilerini temizle |
 | `Ctrl/Cmd + +` / `-` / `0` | Yakınlaştır / Uzaklaştır / Sıfırla |
 | `Ctrl/Cmd/Alt + ←` / `→` | Geri / İleri |
+| `Alt + Home` | Ana sayfaya git |
 | `Page Up/Down`, `Home/End`, `↑/↓` | Sayfa kaydırma |
 | `Escape` | URL veya arama çubuğundan çık |
 
@@ -221,10 +226,11 @@ GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerin
 ```text
 .github/workflows/ci.yml    # Windows / macOS / Linux CI ve lisans/hijyen kapısı
 LICENSE                     # MIT lisansı
+CHANGELOG.md                # Sürüm değişiklik günlüğü (v0.1.0 → v0.2.0)
 THIRD_PARTY_NOTICES.md      # Üçüncü parti bağımlılık lisans dökümü
 assets/                     # AppIcon.ico/.icns/.iconset, plist ve entitlements
 scripts/                    # macOS bundle, iOS build ve ikon üretim betikleri
-tests/pentest_security.rs   # 43 penetrasyon ve güvenlik regresyon testi
+tests/pentest_security.rs   # 54 penetrasyon ve güvenlik regresyon testi (Suite 1–11)
 src/
 ├── main.rs                 # Binary giriş noktası
 ├── lib.rs                  # Kütüphane kökü ve modül dışa aktarımları
@@ -238,6 +244,9 @@ src/
 ├── crypto.rs               # SHA-256, PBKDF2-HMAC-SHA256, AES-256-GCM, DPAPI
 ├── vault_locker.rs         # OxiVault (MUK/VK sarmalama ve vault.json)
 ├── shield.rs               # OxiShield izleyici, reklam ve phishing/malware engelleme
+├── adblock.rs              # Dinamik uBlock Origin Lite (MV3) yükleyici ve güvenli zip açıcı
+├── dns.rs                  # Cloudflare 1.1.1.1 DoH ve WebView2 Local State yazıcısı
+├── tracker_guard.rs        # Tracker Guard (GPC/DNT, istek/çerez engelleme, Privacy Sandbox)
 ├── autofill.rs             # Onaylı şifre doldurma mantığı
 ├── autofill_banner.rs      # Görsel autofill onay bandı
 ├── cookies.rs              # Cookie senkronizasyonu ve percent-encoding yönetimi
@@ -262,6 +271,8 @@ src/
 - **Faz 4 (A–C):** Atomik disk yazımı, OxiShield, sekme ergonomisi, Bookmarks Bar, Omnibox, 3-Dot Quick-Action Drawer ve penetrasyon test suiti.
 - **Faz 5 (A–B):** Donanım hızlandırma profilleri, Memory Saver, lazy WebView, `AsyncProfileWriter`, Windows 11 frameless Chrome Refresh UI ve Material Design vektör ikonları.
 - **Faz 6 (A–B):** Chrome/Edge salt-okunur içe aktarma (`about:import`), gelişmiş geçmiş/indirilenler, isteğe bağlı yerel hesap ve iç yönlendirme sertleştirmesi.
+- **Faz 7 (A–B):** Yerleşik uBlock Origin Lite (MV3), Cloudflare `1.1.1.1` DoH, tüketici giriş sayfası (`about:welcome`), kategorize ayarlar, `Alt + Home` ana sayfa düğmesi ve yerel indirme klasörü seçici.
+- **Faz 8 (A–D, `v0.2.0`):** Çerez yönetişimi ve canlı WebView2 izleyici çerez temizleyici, Tracker Guard (GPC/DNT, Privacy Sandbox kapatma, 3P çerez engelleme), gizli sekme izolasyonu, Suite 11 pentestler ve canlı Wikipedia / `1.1.1.1/help` / Google / YouTube uyumluluk doğrulaması.
 
 ---
 

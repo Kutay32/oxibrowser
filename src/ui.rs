@@ -1805,22 +1805,7 @@ impl BrowserApp {
         let start_searches_for_ipc = self.pending_start_searches.clone();
         let pick_dl_for_ipc = self.pending_pick_download_dir.clone();
 
-        let block_js_cookies = cookie_policy != crate::cookies::CookiePolicyMode::AllowAll;
-        let init_script = if adblock_enabled {
-            format!(
-                "{}\n{}\n{}\n{}",
-                password_capture_script(),
-                shortcut_forwarder_script(),
-                crate::adblock::cosmetic_adblock_script(),
-                crate::tracker_guard::tracker_guard_script(block_js_cookies)
-            )
-        } else {
-            format!(
-                "{}\n{}",
-                password_capture_script(),
-                shortcut_forwarder_script()
-            )
-        };
+        let init_script = build_tab_init_script(adblock_enabled, cookie_policy);
 
         let bounds = self.current_webview_bounds();
         let launch_args = self.launch_hw_args.clone();
@@ -3835,6 +3820,24 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
     }
 }
 
+pub fn build_tab_init_script(
+    adblock_enabled: bool,
+    cookie_policy: crate::cookies::CookiePolicyMode,
+) -> String {
+    let mut parts: Vec<String> = vec![
+        password_capture_script().to_string(),
+        shortcut_forwarder_script().to_string(),
+    ];
+    if adblock_enabled {
+        parts.push(crate::adblock::cosmetic_adblock_script().to_string());
+    }
+    let block_js_cookies = cookie_policy != crate::cookies::CookiePolicyMode::AllowAll;
+    if adblock_enabled || block_js_cookies {
+        parts.push(crate::tracker_guard::tracker_guard_script(block_js_cookies));
+    }
+    parts.join("\n")
+}
+
 fn shortcut_forwarder_script() -> &'static str {
     r#"
 (function () {
@@ -5487,5 +5490,30 @@ mod tests {
         assert_eq!(parse_shortcut_action("clear-data"), None);
         assert_eq!(parse_shortcut_action("FOCUS-URL"), None);
         assert_eq!(parse_shortcut_action("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn build_tab_init_script_decouples_cookie_guard_from_adblock() {
+        use crate::cookies::CookiePolicyMode;
+
+        let both = build_tab_init_script(true, CookiePolicyMode::StandardBlockTrackers);
+        assert!(both.contains("data-oxibrowser-adblock"));
+        assert!(both.contains("__oxiTrackerGuardInstalled"));
+        assert!(both.contains("TRACKER_COOKIE_PREFIXES"));
+
+        let cookies_only = build_tab_init_script(false, CookiePolicyMode::StandardBlockTrackers);
+        assert!(!cookies_only.contains("data-oxibrowser-adblock"));
+        assert!(cookies_only.contains("__oxiTrackerGuardInstalled"));
+        assert!(cookies_only.contains("TRACKER_COOKIE_PREFIXES"));
+
+        let adblock_only = build_tab_init_script(true, CookiePolicyMode::AllowAll);
+        assert!(adblock_only.contains("data-oxibrowser-adblock"));
+        assert!(adblock_only.contains("__oxiTrackerGuardInstalled"));
+        assert!(!adblock_only.contains("TRACKER_COOKIE_PREFIXES"));
+
+        let none = build_tab_init_script(false, CookiePolicyMode::AllowAll);
+        assert!(!none.contains("data-oxibrowser-adblock"));
+        assert!(!none.contains("__oxiTrackerGuardInstalled"));
+        assert!(!none.contains("TRACKER_COOKIE_PREFIXES"));
     }
 }
