@@ -1113,14 +1113,15 @@ impl Browser {
         let _ = self.profile.save();
     }
 
-    pub fn add_cookie(&mut self, name: &str, value: &str, domain: &str, path: &str, expires: Option<u64>) {
+    pub fn add_cookie(&mut self, name: &str, _value: &str, domain: &str, path: &str, expires: Option<u64>) {
         // Remove existing cookie with same name/domain/path
         self.profile.data.cookies.retain(|c| {
             !(c.name == name && c.domain == domain && c.path == path)
         });
+        // Güvenlik: Ham cookie değerleri asla profile.json içine düz metin olarak yazılmaz.
         self.profile.data.cookies.push(CookieItem {
             name: name.to_string(),
-            value: value.to_string(),
+            value: String::new(),
             domain: domain.to_string(),
             path: path.to_string(),
             created_at: now_secs(),

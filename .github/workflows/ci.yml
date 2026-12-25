@@ -19,6 +19,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run library tests
         run: cargo test --lib
+      - name: Run penetration & security test suite
+        run: cargo test --test pentest_security
       - name: Check all targets
         run: cargo check --all-targets
 
@@ -31,6 +33,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run library tests
         run: cargo test --lib
+      - name: Run penetration & security test suite
+        run: cargo test --test pentest_security
       - name: Check all targets
         run: cargo check --all-targets
 
@@ -51,6 +55,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run library tests
         run: cargo test --lib
+      - name: Run penetration & security test suite
+        run: cargo test --test pentest_security
       - name: Check all targets
         run: cargo check --all-targets
 
