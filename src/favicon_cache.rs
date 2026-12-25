@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use tiny_skia::{FilterQuality, Paint, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use url::{Host, Url};
 
 use crate::render::{draw_ui_text, fill_rounded_rect};
@@ -21,9 +21,13 @@ const TARGET_DOWNSCALE_DIM: u32 = 64;
 
 fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
     let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
     let is_reserved = octets[0] >= 240;
-    !(ip.is_loopback()
+    !(is_this_network
+        || ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
@@ -31,6 +35,8 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_documentation()
         || is_cgnat
+        || is_ietf_protocol
+        || is_benchmark
         || is_reserved)
 }
 
@@ -38,16 +44,27 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_public_ipv4(mapped);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    let seg0 = segs[0];
     let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
     let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
-    let is_doc = seg0 == 0x2001 && ip.segments()[1] == 0x0db8;
+    let is_doc = seg0 == 0x2001 && segs[1] == 0x0db8;
+    let is_nat64 = segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0; // 64:ff9b::/96
+    let is_ipv4_compatible =
+        segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0; // ::a.b.c.d (includes :: and ::1)
     !(ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || is_unique_local
         || is_link_local
-        || is_doc)
+        || is_doc
+        || is_nat64
+        || is_ipv4_compatible)
 }
 
 /// Favicon indirme URL'sinin SSRF ve şema kurallarına uygun olup olmadığını denetler.
@@ -116,6 +133,23 @@ fn downscale_if_needed(pixmap: Pixmap) -> Option<Pixmap> {
     Some(dst)
 }
 
+/// Decompression bomb koruması için `decode_png` öncesi PNG IHDR boyutlarını doğrular.
+fn parse_png_ihdr_dimensions(slice: &[u8]) -> Option<(u32, u32)> {
+    if slice.len() < 24 || !slice.starts_with(PNG_MAGIC) {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes([slice[8], slice[9], slice[10], slice[11]]);
+    if ihdr_len != 13 || &slice[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([slice[16], slice[17], slice[18], slice[19]]);
+    let height = u32::from_be_bytes([slice[20], slice[21], slice[22], slice[23]]);
+    if width == 0 || height == 0 || width > MAX_ICON_DIM || height > MAX_ICON_DIM {
+        return None;
+    }
+    Some((width, height))
+}
+
 /// Doğrudan PNG veya içine PNG gömülü ICO bayt dizisini güvenli biçimde çözer.
 pub fn decode_favicon_png_or_ico(bytes: &[u8]) -> Option<Pixmap> {
     if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
@@ -123,6 +157,7 @@ pub fn decode_favicon_png_or_ico(bytes: &[u8]) -> Option<Pixmap> {
     }
 
     if bytes.starts_with(PNG_MAGIC) {
+        parse_png_ihdr_dimensions(bytes)?;
         let pixmap = Pixmap::decode_png(bytes).ok()?;
         return downscale_if_needed(pixmap);
     }
@@ -162,7 +197,7 @@ pub fn decode_favicon_png_or_ico(bytes: &[u8]) -> Option<Pixmap> {
                 continue;
             }
             let slice = &bytes[offset..end];
-            if !slice.starts_with(PNG_MAGIC) {
+            if parse_png_ihdr_dimensions(slice).is_none() {
                 continue;
             }
             if let Ok(decoded) = Pixmap::decode_png(slice) {
@@ -331,8 +366,6 @@ pub fn draw_favicon_or_monogram(
         Color::WHITE,
         TextAlign::Center,
     );
-
-    let _ = Paint::default();
 }
 
 #[cfg(test)]
@@ -383,11 +416,18 @@ mod tests {
             "https://172.31.255.254/favicon.ico",
             "https://169.254.169.254/latest/meta-data/",
             "https://0.0.0.0/favicon.ico",
+            "https://0.1.2.3/favicon.ico",
             "https://100.64.0.1/favicon.ico",
+            "https://192.0.0.1/favicon.ico",
+            "https://198.18.0.1/favicon.ico",
+            "https://198.19.255.254/favicon.ico",
             "https://224.0.0.1/favicon.ico",
             "https://255.255.255.255/favicon.ico",
             "https://[::1]/favicon.ico",
             "https://[::]/favicon.ico",
+            "https://[::1.2.3.4]/favicon.ico",
+            "https://[64:ff9b::127.0.0.1]/favicon.ico",
+            "https://[64:ff9b::8.8.8.8]/favicon.ico",
             "https://[fc00::1]/favicon.ico",
             "https://[fd12:3456::1]/favicon.ico",
             "https://[fe80::1]/favicon.ico",
@@ -448,6 +488,19 @@ mod tests {
         // Dimension > 256 rejected
         let png300 = make_png(300, 300);
         assert!(decode_favicon_png_or_ico(&png300).is_none());
+
+        // Decompression bomb: 16384x16384 IHDR in a tiny fake PNG rejected before decode_png
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(PNG_MAGIC);
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&16384u32.to_be_bytes());
+        bomb.extend_from_slice(&16384u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0]); // bit depth, color type, comp, filter, interlace
+        assert_eq!(parse_png_ihdr_dimensions(&bomb), None);
+        assert!(decode_favicon_png_or_ico(&bomb).is_none());
+        let bomb_ico = make_ico_with_png(&bomb, 0, 0);
+        assert!(decode_favicon_png_or_ico(&bomb_ico).is_none());
     }
 
     #[test]

@@ -173,12 +173,29 @@ fn quick_actions() -> Vec<CommandItem> {
     ]
 }
 
+/// Türkçe büyük/küçük harf kurallarına uygun küçük harfe çevirme (`İ` -> `i`, `I` -> `ı`).
+fn tr_lowercase(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'İ' => out.push('i'),
+            'I' => out.push('ı'),
+            _ => {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn match_score(needle: &str, title: &str, secondary: &str, base_bonus: u16) -> Option<u16> {
     if needle.is_empty() {
         return Some(base_bonus);
     }
-    let title_l = title.to_lowercase();
-    let sec_l = secondary.to_lowercase();
+    let title_l = tr_lowercase(title);
+    let sec_l = tr_lowercase(secondary);
 
     if title_l == needle {
         return Some(base_bonus.saturating_add(400));
@@ -214,13 +231,23 @@ pub fn filter_commands(
     }
 
     let trimmed = truncate_chars(query.trim(), MAX_QUERY_CHARS);
-    let lowered = trimmed.to_lowercase();
+    let lowered = tr_lowercase(trimmed);
 
-    // `@sekme` veya `@tab` öneki kontrolü
-    let (tabs_only, needle) = if let Some(rest) = lowered.strip_prefix("@sekme") {
-        (true, rest.trim())
+    // `@sekme` veya `@tab` öneki yalnızca tam eşleşme veya hemen ardından boşluk varsa tetiklenir
+    let (tabs_only, needle) = if lowered == "@sekme" || lowered == "@tab" {
+        (true, "")
+    } else if let Some(rest) = lowered.strip_prefix("@sekme") {
+        if rest.starts_with(char::is_whitespace) {
+            (true, rest.trim())
+        } else {
+            (false, lowered.as_str())
+        }
     } else if let Some(rest) = lowered.strip_prefix("@tab") {
-        (true, rest.trim())
+        if rest.starts_with(char::is_whitespace) {
+            (true, rest.trim())
+        } else {
+            (false, lowered.as_str())
+        }
     } else {
         (false, lowered.as_str())
     };
@@ -281,7 +308,7 @@ pub fn filter_commands(
         // 3) Yer imleri ve geçmiş (URL tekilleştirilmiş)
         let mut seen_urls: HashSet<String> = HashSet::new();
         for (title, url) in bookmarks {
-            let key = url.trim().to_lowercase();
+            let key = tr_lowercase(url.trim());
             if key.is_empty() || !seen_urls.insert(key) {
                 continue;
             }
@@ -299,7 +326,7 @@ pub fn filter_commands(
         }
 
         for (title, url) in history {
-            let key = url.trim().to_lowercase();
+            let key = tr_lowercase(url.trim());
             if key.is_empty() || !seen_urls.insert(key) {
                 continue;
             }
@@ -564,6 +591,22 @@ mod tests {
 
         let all_tabs = filter_commands("@sekme", &tabs, &bookmarks, &[], 8);
         assert_eq!(all_tabs.len(), 3);
+
+        // `@sekmefoo` sekme modu olarak tetiklenmemeli
+        let not_tab_mode = filter_commands("@sekmefoo", &tabs, &bookmarks, &[], 8);
+        assert!(not_tab_mode.is_empty());
+    }
+
+    #[test]
+    fn turkish_dotted_i_lowercase_matches_istanbul_and_indirilenler() {
+        let tabs = sample_tabs();
+        let ist = filter_commands("istanbul", &tabs, &[], &[], 8);
+        assert_eq!(ist.len(), 1);
+        assert_eq!(ist[0].action, CommandAction::SwitchTab(2));
+
+        let ind = filter_commands("indirilenler", &tabs, &[], &[], 8);
+        assert_eq!(ind.len(), 1);
+        assert_eq!(ind[0].action, CommandAction::OpenDownloads);
     }
 
     #[test]

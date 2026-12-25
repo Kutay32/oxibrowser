@@ -101,7 +101,7 @@ impl TabGroupRegistry {
     }
 
     pub fn remove_tab(&mut self, tab_id: u32) {
-        self.tab_to_group.remove(&tab_id);
+        self.unassign_tab(tab_id);
     }
 
     pub fn group_for_tab(&self, tab_id: u32) -> Option<&TabGroup> {
@@ -173,6 +173,8 @@ impl SplitViewState {
             || !total_h.is_finite()
             || !top_chrome.is_finite()
             || !left_sidebar_w.is_finite()
+            || top_chrome < 0.0
+            || left_sidebar_w < 0.0
         {
             return None;
         }
@@ -373,6 +375,8 @@ mod tests {
 
         assert!(split.compute_split_bounds(180.0, 700.0, 100.0, 0.0).is_none());
         assert!(split.compute_split_bounds(1000.0, 90.0, 100.0, 0.0).is_none());
+        assert!(split.compute_split_bounds(1000.0, 700.0, -1.0, 0.0).is_none());
+        assert!(split.compute_split_bounds(1000.0, 700.0, 100.0, -10.0).is_none());
         assert!(split.compute_split_bounds(f32::NAN, 700.0, 100.0, 0.0).is_none());
     }
 
