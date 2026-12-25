@@ -29,6 +29,167 @@ impl Drop for ClipboardGuard {
     }
 }
 
+/// Pencereyi monitör çalışma alanına (görev çubuğunu kapatmadan) hizalamak için hedef dikdörtgeni hesaplar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapSide {
+    Left,
+    Right,
+}
+
+pub fn compute_snap_rect(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    side: SnapSide,
+) -> Option<(i32, i32, u32, u32)> {
+    let w = work_right - work_left;
+    let h = work_bottom - work_top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let half = w / 2;
+    match side {
+        SnapSide::Left => Some((work_left, work_top, half.max(1) as u32, h as u32)),
+        SnapSide::Right => Some((work_left + half, work_top, (w - half).max(1) as u32, h as u32)),
+    }
+}
+
+/// Pencereyi bulunduğu monitörün çalışma alanının (`rcWork`, görev çubuğu hariç) sol veya sağ yarısına yaslar.
+pub fn snap_window_to_side(window: &winit::window::Window, side: SnapSide) -> bool {
+    window.set_fullscreen(None);
+    window.set_maximized(false);
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Rect {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+        #[repr(C)]
+        struct MonitorInfo {
+            cb_size: u32,
+            rc_monitor: Rect,
+            rc_work: Rect,
+            dw_flags: u32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn MonitorFromWindow(hwnd: *mut core::ffi::c_void, dw_flags: u32) -> *mut core::ffi::c_void;
+            fn GetMonitorInfoW(hmonitor: *mut core::ffi::c_void, lpmi: *mut MonitorInfo) -> i32;
+            fn SetWindowPos(
+                hwnd: *mut core::ffi::c_void,
+                insert_after: *mut core::ffi::c_void,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                flags: u32,
+            ) -> i32;
+        }
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+
+        if let Some(raw_hwnd) = raw_hwnd_isize(window) {
+            let hwnd = raw_hwnd as *mut core::ffi::c_void;
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if !hmon.is_null() {
+                let mut info = MonitorInfo {
+                    cb_size: core::mem::size_of::<MonitorInfo>() as u32,
+                    rc_monitor: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+                    rc_work: Rect { left: 0, top: 0, right: 0, bottom: 0 },
+                    dw_flags: 0,
+                };
+                if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+                    if let Some((x, y, w, h)) = compute_snap_rect(
+                        info.rc_work.left,
+                        info.rc_work.top,
+                        info.rc_work.right,
+                        info.rc_work.bottom,
+                        side,
+                    ) {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                core::ptr::null_mut(),
+                                x,
+                                y,
+                                w as i32,
+                                h as i32,
+                                SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(monitor) = window.current_monitor() {
+        let pos = monitor.position();
+        let size = monitor.size();
+        if let Some((x, y, w, h)) = compute_snap_rect(
+            pos.x,
+            pos.y,
+            pos.x + size.width as i32,
+            pos.y + size.height as i32,
+            side,
+        ) {
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+            return true;
+        }
+    }
+    false
+}
+
+/// Windows'ta `winit 0.30`'un `PostMessageW(&points)` hatasını aşarak senkron `WM_NCLBUTTONDOWN`
+/// + `HTCAPTION` + `MAKELPARAM(x, y)` ile gerçek Aero Snap ve maximized-drag başlatır.
+pub fn start_native_window_drag(window: &winit::window::Window) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetCursorPos(lp_point: *mut Point) -> i32;
+            fn ReleaseCapture() -> i32;
+            fn SendMessageW(
+                hwnd: *mut core::ffi::c_void,
+                msg: u32,
+                wparam: usize,
+                lparam: isize,
+            ) -> isize;
+        }
+        const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+        const HTCAPTION: usize = 2;
+
+        if let Some(raw_hwnd) = raw_hwnd_isize(window) {
+            let mut pt = Point { x: 0, y: 0 };
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ReleaseCapture();
+                let lparam = ((pt.x as i16 as u16 as u32) | ((pt.y as i16 as u16 as u32) << 16))
+                    as i32 as isize;
+                let _ = SendMessageW(
+                    raw_hwnd as *mut core::ffi::c_void,
+                    WM_NCLBUTTONDOWN,
+                    HTCAPTION,
+                    lparam,
+                );
+            }
+            return;
+        }
+    }
+    let _ = window.drag_window();
+}
+
 /// Windows'ta `winit::window::WindowAttributesExtWindows::with_owner_window` için ham `HWND` değeri.
 pub fn raw_hwnd_isize(window: &winit::window::Window) -> Option<isize> {
     #[cfg(windows)]
@@ -427,5 +588,18 @@ mod tests {
         assert!(validate_download_dir(std::path::Path::new("relative/path")).is_err());
         assert!(validate_download_dir(std::path::Path::new("")).is_err());
         assert!(validate_download_dir(std::path::Path::new("C:\\bad\0dir")).is_err());
+    }
+
+    #[test]
+    fn compute_snap_rect_splits_work_area_without_covering_taskbar() {
+        assert_eq!(
+            compute_snap_rect(0, 0, 1920, 1032, SnapSide::Left),
+            Some((0, 0, 960, 1032))
+        );
+        assert_eq!(
+            compute_snap_rect(0, 0, 1920, 1032, SnapSide::Right),
+            Some((960, 0, 960, 1032))
+        );
+        assert_eq!(compute_snap_rect(100, 50, 100, 800, SnapSide::Left), None);
     }
 }

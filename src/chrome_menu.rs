@@ -24,7 +24,9 @@ const GROUP1_H: f32 = 6.0 * ROW_H;
 const TOOLS_LABEL_Y: f32 = GROUP1_Y + GROUP1_H + 10.0;
 const ZOOM_CARD_Y: f32 = TOOLS_LABEL_Y + 18.0;
 const ZOOM_CARD_H: f32 = 38.0;
-const GROUP2_Y: f32 = ZOOM_CARD_Y + ZOOM_CARD_H + 8.0;
+const SNAP_ROW_Y: f32 = ZOOM_CARD_Y + ZOOM_CARD_H + 6.0;
+const SNAP_ROW_H: f32 = 30.0;
+const GROUP2_Y: f32 = SNAP_ROW_Y + SNAP_ROW_H + 6.0;
 const GROUP2_H: f32 = 5.0 * ROW_H;
 const FOOTER_DIVIDER_Y: f32 = GROUP2_Y + GROUP2_H + 8.0;
 const FOOTER_Y: f32 = FOOTER_DIVIDER_Y + 4.0;
@@ -52,6 +54,9 @@ pub enum MenuAction {
     ZoomOut,
     ZoomReset,
     ZoomIn,
+    Fullscreen,
+    SnapLeft,
+    SnapRight,
     Find,
     Security,
     Shield,
@@ -146,13 +151,14 @@ pub fn popup_hit_rects() -> Vec<MenuHitRect> {
         });
     }
 
-    // Yakınlaştır satırı (−, %100, +)
+    // Yakınlaştır satırı (−, %100, +, tam ekran)
     let zoom_btn_y = ZOOM_CARD_Y + (ZOOM_CARD_H - 28.0) * 0.5;
     let zoom_btn_h = 28.0;
-    let plus_x = PAD_X + CARD_W - 10.0 - 28.0;
-    let pct_w = 50.0;
-    let pct_x = plus_x - 4.0 - pct_w;
-    let minus_x = pct_x - 4.0 - 28.0;
+    let fs_x = PAD_X + CARD_W - 10.0 - 28.0;
+    let plus_x = fs_x - 6.0 - 28.0;
+    let pct_w = 46.0;
+    let pct_x = plus_x - 2.0 - pct_w;
+    let minus_x = pct_x - 2.0 - 28.0;
     rects.push(MenuHitRect {
         action: MenuAction::ZoomOut,
         x: minus_x,
@@ -173,6 +179,31 @@ pub fn popup_hit_rects() -> Vec<MenuHitRect> {
         y: zoom_btn_y,
         w: 28.0,
         h: zoom_btn_h,
+    });
+    rects.push(MenuHitRect {
+        action: MenuAction::Fullscreen,
+        x: fs_x,
+        y: zoom_btn_y,
+        w: 28.0,
+        h: zoom_btn_h,
+    });
+
+    // Pencereyi sola / sağa yasla (görev çubuğunu kapatmadan)
+    let snap_gap = 6.0;
+    let snap_w = (CARD_W - snap_gap) * 0.5;
+    rects.push(MenuHitRect {
+        action: MenuAction::SnapLeft,
+        x: PAD_X,
+        y: SNAP_ROW_Y,
+        w: snap_w,
+        h: SNAP_ROW_H,
+    });
+    rects.push(MenuHitRect {
+        action: MenuAction::SnapRight,
+        x: PAD_X + snap_w + snap_gap,
+        y: SNAP_ROW_Y,
+        w: snap_w,
+        h: SNAP_ROW_H,
     });
 
     // Grup 2 (Bul, Güvenlik, Kalkan, Performans, Çerezler)
@@ -588,13 +619,15 @@ pub fn draw_popup_menu(
     );
     let zoom_btn_y = ZOOM_CARD_Y + (ZOOM_CARD_H - 28.0) * 0.5;
     let zoom_btn_h = 28.0;
-    let plus_x = PAD_X + CARD_W - 10.0 - 28.0;
-    let pct_w = 50.0;
-    let pct_x = plus_x - 4.0 - pct_w;
-    let minus_x = pct_x - 4.0 - 28.0;
+    let fs_x = PAD_X + CARD_W - 10.0 - 28.0;
+    let plus_x = fs_x - 6.0 - 28.0;
+    let pct_w = 46.0;
+    let pct_x = plus_x - 2.0 - pct_w;
+    let minus_x = pct_x - 2.0 - 28.0;
     for (bx, action, icon_name) in [
         (minus_x, MenuAction::ZoomOut, "minus"),
         (plus_x, MenuAction::ZoomIn, "plus"),
+        (fs_x, MenuAction::Fullscreen, "fullscreen"),
     ] {
         let hovered = state.hovered == Some(action);
         fill_rounded_rect(
@@ -640,6 +673,65 @@ pub fn draw_popup_menu(
         text_color,
         TextAlign::Center,
     );
+
+    // 4b. Pencereyi sola / sağa yasla satırı
+    let snap_gap = 6.0;
+    let snap_w = (CARD_W - snap_gap) * 0.5;
+    for (i, (action, label)) in [
+        (MenuAction::SnapLeft, "Sola yasla"),
+        (MenuAction::SnapRight, "Sağa yasla"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sx = PAD_X + i as f32 * (snap_w + snap_gap);
+        let hovered = state.hovered == Some(*action);
+        fill_rounded_rect(
+            pixmap,
+            sx * scale,
+            SNAP_ROW_Y * scale,
+            snap_w * scale,
+            SNAP_ROW_H * scale,
+            9.0 * scale,
+            if hovered {
+                Color::new(228, 236, 248, 255)
+            } else {
+                Color::new(255, 255, 255, 255)
+            },
+        );
+        stroke_rounded_rect(
+            pixmap,
+            sx * scale,
+            SNAP_ROW_Y * scale,
+            snap_w * scale,
+            SNAP_ROW_H * scale,
+            9.0 * scale,
+            1.0 * scale,
+            if hovered {
+                Color::new(168, 199, 250, 255)
+            } else {
+                Color::new(224, 227, 231, 255)
+            },
+        );
+        icons::draw_icon(
+            pixmap,
+            if i == 0 { "dock_left" } else { "dock_right" },
+            (sx + 16.0) * scale,
+            (SNAP_ROW_Y + 7.0) * scale,
+            16.0 * scale,
+            section_color,
+        );
+        crate::render::draw_ui_text(
+            pixmap,
+            label,
+            (sx + 36.0) * scale,
+            (SNAP_ROW_Y + 9.0) * scale,
+            (snap_w - 42.0) * scale,
+            11.5 * scale,
+            text_color,
+            TextAlign::Left,
+        );
+    }
 
     // 5. Grup 2 kartı
     let group2_h = GROUP2_H;
@@ -858,7 +950,7 @@ mod tests {
     #[test]
     fn popup_hit_rects_do_not_overlap_and_fit_inside_bounds() {
         let rects = popup_hit_rects();
-        assert_eq!(rects.len(), 21);
+        assert_eq!(rects.len(), 24);
         for (i, a) in rects.iter().enumerate() {
             assert!(a.x >= 0.0 && a.y >= 0.0);
             assert!(a.x + a.w <= POPUP_MENU_WIDTH + 0.01);

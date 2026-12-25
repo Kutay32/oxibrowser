@@ -26,6 +26,7 @@ pub mod render;
 pub mod shield;
 pub mod site_security;
 pub mod style;
+pub mod tab_drag;
 pub mod telemetry;
 pub mod tracker_guard;
 pub mod types;
