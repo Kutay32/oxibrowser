@@ -2,6 +2,9 @@
 name = "oxibrowser"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+repository = "https://github.com/Kutay32/oxibrowser"
 description = "Rust shell ve native WebView motoru ile Chrome-benzeri web tarayıcısı - OxiBrowser"
 default-run = "oxibrowser"
 
@@ -23,17 +26,17 @@ wry = { version = "0.55", features = ["devtools"] }
 # 2D Rendering
 tiny-skia = "0.11"
 
-# HTML/CSS - kendi parser'ımız, html5ever kullanmıyoruz
-# cssparser sadece CSS renk ayrıştırma için referans
-cssparser = "0.33"
-raw-window-handle = "0.6"
-
-# HTTP networking
+# HTTP networking (rustls + ring, TLS 1.2 / 1.3)
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }
 url = "2.5"
+
+# Cryptography & secret handling (SHA-256, PBKDF2-HMAC-SHA256, AES-256-GCM)
+ring = "0.17"
+base64 = "0.22"
+zeroize = "1"
 
 # Persistence
 serde = { version = "1", features = ["derive"] }
@@ -47,15 +50,13 @@ dirs = "6"
 ab_glyph = "0.2"
 fontdb = "0.16"
 
-# Image
-image = "0.25"
-
-# Text layout
-unicode-linebreak = "0.1"
-
 # Logging
 log = "0.4"
 env_logger = "0.11"
+
+# Windows native secret protection (DPAPI)
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
 
 # Apple platform dependencies
 [target.'cfg(target_vendor = "apple")'.dependencies]

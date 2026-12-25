@@ -140,15 +140,20 @@ def generate_ios_icons():
         img.save(path, "PNG")
         print(f"    Oluşturuldu: {name} ({w}x{h}, {idiom})")
 
-        scale = "@3x" if "3x" in name else ("@2x" if "@2x" in name else "1x")
-        size_str = f"{w // int(scale[-2]) if scale[-2].isdigit() else w}x{h // int(scale[-2]) if scale[-2].isdigit() else h}"
+        scale = "3x" if "@3x" in name else ("2x" if "@2x" in name else "1x")
+        scale_num = int(scale[0])
+        pt_w = w / scale_num
+        pt_h = h / scale_num
+
+        def fmt_pt(val):
+            return str(int(val)) if val == int(val) else f"{val:g}"
 
         contents["images"].append(
             {
                 "filename": name,
                 "idiom": idiom,
                 "scale": scale,
-                "size": f"{w/100:.1f}x{h/100:.1f}".replace(".0", ""),
+                "size": f"{fmt_pt(pt_w)}x{fmt_pt(pt_h)}",
             }
         )
 

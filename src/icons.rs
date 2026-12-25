@@ -1,4 +1,4 @@
-/// Icon drawing utilities - tiny-skia ile vektÃ¶rel ikonlar
+/// Icon drawing utilities - tiny-skia ile vektörel ikonlar
 use crate::types::Color;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -49,23 +49,31 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
         "refresh" => {
             let cx = x + s * 0.5;
             let cy = y + s * 0.5;
-            let r = s * 0.3;
+            let r = s * 0.31;
             let mut pb = PathBuilder::new();
-            // Approximate circle with quad curves
-            let k = r * 0.55;
-            pb.move_to(cx, cy - r);
-            pb.quad_to(cx + k, cy - r, cx + r, cy - k);
-            pb.quad_to(cx + r, cy, cx + r, cy + k);
-            pb.quad_to(cx + r, cy + r, cx + k, cy + r);
-            pb.quad_to(cx, cy + r, cx - k, cy + r);
-            pb.quad_to(cx - r, cy + r, cx - r, cy + k);
-            pb.quad_to(cx - r, cy, cx - r, cy - k);
-            pb.quad_to(cx - r, cy - r, cx - k, cy - r);
-            pb.quad_to(cx, cy - r, cx, cy - r);
-            // Arrow tip
-            pb.move_to(cx + r * 0.5, cy - r * 0.9);
-            pb.line_to(cx + r * 0.9, cy - r * 0.5);
-            pb.line_to(cx + r * 0.9, cy - r * 0.1);
+            // Crisp 290-degree clockwise circular arc
+            let start_deg: f32 = -30.0;
+            let sweep_deg: f32 = 290.0;
+            let steps = 20;
+            let mut end_x = cx;
+            let mut end_y = cy;
+            for i in 0..=steps {
+                let deg = start_deg + sweep_deg * (i as f32 / steps as f32);
+                let rad = deg.to_radians();
+                let px = cx + r * rad.cos();
+                let py = cy + r * rad.sin();
+                if i == 0 {
+                    pb.move_to(px, py);
+                } else {
+                    pb.line_to(px, py);
+                }
+                end_x = px;
+                end_y = py;
+            }
+            // Arrowhead pointing clockwise at the arc end
+            pb.move_to(end_x - s * 0.04, end_y - s * 0.14);
+            pb.line_to(end_x + s * 0.02, end_y + s * 0.02);
+            pb.line_to(end_x + s * 0.15, end_y - s * 0.04);
             if let Some(p) = pb.finish() {
                 pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
             }
@@ -173,8 +181,7 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
             pb2.quad_to(cx, cy - s * 0.35, cx + s * 0.15, cy - s * 0.15);
             pb2.line_to(cx + s * 0.15, cy);
             if let Some(p) = pb2.finish() {
-                let fill_paint = Paint::default();
-                pixmap.stroke_path(&p, &fill_paint, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
             }
         }
         "search" => {

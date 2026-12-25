@@ -1,5 +1,5 @@
 /// Browser UI - winit + softbuffer ile pencere yönetimi
-use crate::browser::{Browser, NavigationTarget, DEFAULT_ZOOM_PERCENT};
+use crate::browser::{Browser, CookieItem, NavigationTarget, DEFAULT_ZOOM_PERCENT};
 use crate::icons;
 use crate::types::{Color, TextAlign};
 use serde::Deserialize;
@@ -34,7 +34,7 @@ enum ChromeHit {
     UrlBar,
     Bookmark,
     NewTab,
-    CloseTab,
+    CloseTab(usize),
     Profile,
     Menu,
 }
@@ -239,7 +239,7 @@ impl ApplicationHandler for BrowserApp {
 
                 // Update tab hover
                 let (tab_count, active_idx) = {
-                    let browser = self.ui.lock().unwrap();
+                    let browser = self.lock_browser();
                     (browser.tabs.len(), browser.active_tab)
                 };
                 self.hovered_tab_index = hit_test_tab(
@@ -255,6 +255,8 @@ impl ApplicationHandler for BrowserApp {
                     logical_mx,
                     logical_my,
                     logical_width,
+                    tab_count,
+                    active_idx,
                 );
                 self.hovered_toolbar_btn = hit;
 
@@ -287,13 +289,30 @@ impl ApplicationHandler for BrowserApp {
                 if pressed {
                     self.mouse_down = true;
 
-                    // Check chrome hits
-                    let width = self
+                    // Convert physical coordinates to logical coordinates for HiDPI accuracy
+                    let scale = self.scale_factor as f32;
+                    let logical_width = self
                         .window
                         .as_ref()
                         .map(|w| w.inner_size().width)
-                        .unwrap_or(1024) as f32;
-                    let hit = hit_test(self.cursor_pos.x as f32, self.cursor_pos.y as f32, width);
+                        .unwrap_or(1024) as f32
+                        / scale;
+                    let logical_mx = self.cursor_pos.x as f32 / scale;
+                    let logical_my = self.cursor_pos.y as f32 / scale;
+                    let (tab_count, active_idx) = {
+                        let browser = self.lock_browser();
+                        (browser.tabs.len(), browser.active_tab)
+                    };
+                    let hit = hit_test(logical_mx, logical_my, logical_width, tab_count, active_idx);
+                    log::debug!(
+                        "MouseInput logical=({:.1},{:.1}) width={:.1} tabs={} active={} hit={:?}",
+                        logical_mx,
+                        logical_my,
+                        logical_width,
+                        tab_count,
+                        active_idx,
+                        hit
+                    );
 
                     match hit {
                         Some(ChromeHit::Back) => {
@@ -307,48 +326,60 @@ impl ApplicationHandler for BrowserApp {
                         }
                         Some(ChromeHit::UrlBar) => {
                             {
-                                let mut b = self.ui.lock().unwrap();
+                                let mut b = self.lock_browser();
                                 b.focus_url_bar(true);
+                            }
+                            if let Some(w) = &self.window {
+                                w.focus_window();
                             }
                             self.request_redraw();
                         }
                         Some(ChromeHit::Bookmark) => {
-                            let mut b = self.ui.lock().unwrap();
-                            b.toggle_bookmark_active();
-                            drop(b);
+                            {
+                                let mut b = self.lock_browser();
+                                b.toggle_bookmark_active();
+                            }
                             self.request_redraw();
                         }
                         Some(ChromeHit::NewTab) => {
                             self.create_tab("about:welcome");
                         }
-                        Some(ChromeHit::CloseTab) => {
-                            let active_id = self.ui.lock().unwrap().active_tab_id();
-                            if let Some(id) = active_id {
+                        Some(ChromeHit::CloseTab(idx)) => {
+                            let target_id = {
+                                let browser = self.lock_browser();
+                                browser.tabs.get(idx).map(|t| t.id)
+                            };
+                            if let Some(id) = target_id {
                                 self.close_tab(id);
                             }
                         }
                         Some(ChromeHit::Profile) => {
-                            self.navigate_active("about:downloads");
+                            self.navigate_active("about:profile");
                         }
                         Some(ChromeHit::Menu) => {
                             self.navigate_active("about:settings");
                         }
                         _ => {
                             // Check if clicking on a tab for switching
-                            if let Some(tab_idx) = self.hovered_tab_index {
+                            let clicked_tab = hit_test_tab(
+                                logical_mx,
+                                logical_my,
+                                tab_count,
+                                active_idx,
+                                logical_width,
+                            );
+                            if let Some(tab_idx) = clicked_tab {
                                 let tab_id = {
-                                    let browser = self.ui.lock().unwrap();
+                                    let browser = self.lock_browser();
                                     browser.tabs.get(tab_idx).map(|t| t.id)
                                 };
                                 if let Some(id) = tab_id {
                                     self.switch_to_tab_by_id(id);
                                 }
                             } else {
-                                let logical_chrome_height = CHROME_HEIGHT;
-                                let logical_my = self.cursor_pos.y as f32 / self.scale_factor as f32;
-                                let page_click = logical_my >= logical_chrome_height;
+                                let page_click = logical_my >= CHROME_HEIGHT;
                                 {
-                                    let mut b = self.ui.lock().unwrap();
+                                    let mut b = self.lock_browser();
                                     if b.url_bar_focused {
                                         b.blur_url_bar();
                                     }
@@ -367,7 +398,7 @@ impl ApplicationHandler for BrowserApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
-                    let mut browser = self.ui.lock().unwrap();
+                    let mut browser = self.lock_browser();
                     let is_cmd = self
                         .modifiers
                         .contains(winit::keyboard::ModifiersState::SUPER);
@@ -384,12 +415,10 @@ impl ApplicationHandler for BrowserApp {
 
                     match event.physical_key {
                         PhysicalKey::Code(KeyCode::Escape) => {
-                            if browser.url_bar_focused {
+                            if browser.url_bar_focused || browser.find_bar_active {
                                 browser.blur_url_bar();
                                 drop(browser);
                                 self.request_redraw();
-                            } else {
-                                event_loop.exit();
                             }
                         }
                         PhysicalKey::Code(KeyCode::Enter)
@@ -424,8 +453,7 @@ impl ApplicationHandler for BrowserApp {
                                 self.request_redraw();
                             }
                         }
-                        PhysicalKey::Code(KeyCode::Tab) => {
-                            // Tab switching
+                        PhysicalKey::Code(KeyCode::Tab) if primary => {
                             drop(browser);
                             self.switch_to_next_tab();
                         }
@@ -446,8 +474,8 @@ impl ApplicationHandler for BrowserApp {
                             self.create_tab("about:welcome");
                         }
                         PhysicalKey::Code(KeyCode::KeyW) if primary => {
+                            let active_id = browser.active_tab_id();
                             drop(browser);
-                            let active_id = self.ui.lock().unwrap().active_tab_id();
                             if let Some(id) = active_id {
                                 self.close_tab(id);
                             }
@@ -544,11 +572,11 @@ impl ApplicationHandler for BrowserApp {
                             drop(browser);
                             self.smooth_scroll_by(40.0);
                         }
-                        PhysicalKey::Code(KeyCode::ArrowLeft) if is_alt || is_cmd => {
+                        PhysicalKey::Code(KeyCode::ArrowLeft) if primary || is_alt => {
                             drop(browser);
                             self.go_back_active();
                         }
-                        PhysicalKey::Code(KeyCode::ArrowRight) if is_alt || is_cmd => {
+                        PhysicalKey::Code(KeyCode::ArrowRight) if primary || is_alt => {
                             drop(browser);
                             self.go_forward_active();
                         }
@@ -556,6 +584,9 @@ impl ApplicationHandler for BrowserApp {
                             // Cmd+L / Ctrl+L → focus URL bar
                             browser.focus_url_bar(true);
                             drop(browser);
+                            if let Some(w) = &self.window {
+                                w.focus_window();
+                            }
                             self.request_redraw();
                         }
                         _ => {
@@ -585,6 +616,7 @@ impl ApplicationHandler for BrowserApp {
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         self.drain_pending_new_tabs();
+        self.drain_pending_internal_navs();
         self.apply_password_autofill();
         let browser_loading = self
             .ui
@@ -600,6 +632,9 @@ impl ApplicationHandler for BrowserApp {
 }
 
 impl BrowserApp {
+    fn lock_browser(&self) -> std::sync::MutexGuard<'_, Browser> {
+        self.ui.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
     fn webview_bounds_for(physical_width: u32, physical_height: u32, scale: f64) -> WryRect {
         let logical_chrome = CHROME_HEIGHT as f64;
         WryRect {
@@ -626,9 +661,9 @@ impl BrowserApp {
             return;
         };
 
-        let (tabs, active_id) = {
-            let browser = self.ui.lock().unwrap();
-            (browser.tabs.clone(), browser.active_tab_id())
+        let (tabs, active_id, url_bar_focused) = {
+            let browser = self.lock_browser();
+            (browser.tabs.clone(), browser.active_tab_id(), browser.url_bar_focused)
         };
 
         self.webviews
@@ -641,7 +676,7 @@ impl BrowserApp {
                         self.webviews.insert(tab.id, webview);
                     }
                     Err(err) => {
-                        let mut browser = self.ui.lock().unwrap();
+                        let mut browser = self.lock_browser();
                         browser.status_message = format!("WebView oluşturulamadı: {}", err);
                     }
                 }
@@ -655,7 +690,7 @@ impl BrowserApp {
                 let _ = webview.set_visible(visible);
                 let _ = webview.set_bounds(bounds);
                 let _ = webview.zoom(tab.zoom_percent as f64 / 100.0);
-                if visible {
+                if visible && !url_bar_focused {
                     let _ = webview.focus();
                 }
             }
@@ -663,12 +698,14 @@ impl BrowserApp {
     }
 
     fn create_webview_for_tab(&self, window: &Arc<Window>, tab_id: u32) -> Result<WebView, String> {
-        let target = {
-            let browser = self.ui.lock().unwrap();
-            browser
-                .tab(tab_id)
-                .map(|tab| browser.navigation_target_for_url(&tab.url))
-                .unwrap_or_else(|| NavigationTarget::Url("https://example.com".to_string()))
+        let (target, incognito) = {
+            let browser = self.lock_browser();
+            let tab = browser.tab(tab_id);
+            let incog = tab.map(|t| t.incognito).unwrap_or(false);
+            let tgt = tab
+                .map(|t| browser.navigation_target_for_url(&t.url))
+                .unwrap_or_else(|| NavigationTarget::Url("https://example.com".to_string()));
+            (tgt, incog)
         };
 
         let browser_for_nav = self.ui.clone();
@@ -683,24 +720,56 @@ impl BrowserApp {
             .with_bounds(self.current_webview_bounds())
             .with_background_color((255, 255, 255, 255))
             .with_devtools(true)
+            .with_incognito(incognito)
             .with_clipboard(true)
             .with_back_forward_navigation_gestures(true)
             .with_hotkeys_zoom(false)
             .with_initialization_script(password_capture_script())
             .with_ipc_handler(move |request| {
-                if let Ok(message) = serde_json::from_str::<BrowserIpcMessage>(request.body()) {
-                    if message.kind == "password-submit" {
-                        if let (Some(url), Some(username), Some(password)) =
-                            (message.url, message.username, message.password)
+                let source_url = request.uri().to_string();
+                let Ok(message) = serde_json::from_str::<BrowserIpcMessage>(request.body()) else {
+                    return;
+                };
+                match message.kind.as_str() {
+                    "password-submit" => {
+                        if let (Some(username), Some(password)) =
+                            (message.username, message.password)
                         {
+                            // Güvenilmeyen JS url alanı yerine WebView'in bildirdiği gerçek source URI kullanılır.
                             if let Ok(mut browser) = browser_for_ipc.lock() {
-                                browser.save_password_for_url(&url, &username, &password);
+                                browser.save_password_for_tab(
+                                    Some(tab_id),
+                                    &source_url,
+                                    &username,
+                                    &password,
+                                );
                             }
                         }
                     }
+                    "internal-nav" => {
+                        if is_internal_ipc_source(&source_url) {
+                            if let Some(target_url) = message.url {
+                                if target_url.starts_with("about:") && target_url != "about:blank" {
+                                    if let Ok(mut browser) = browser_for_ipc.lock() {
+                                        browser.queue_internal_nav(tab_id, target_url);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             })
             .with_navigation_handler(move |url| {
+                if url == "about:blank" || url.starts_with("data:") {
+                    return true;
+                }
+                if url.starts_with("about:") {
+                    if let Ok(mut browser) = browser_for_nav.lock() {
+                        browser.queue_internal_nav(tab_id, url);
+                    }
+                    return false;
+                }
                 if let Ok(mut browser) = browser_for_nav.lock() {
                     browser.mark_tab_loading(tab_id, &url);
                 }
@@ -712,6 +781,9 @@ impl BrowserApp {
                 }
             })
             .with_on_page_load_handler(move |event, url| {
+                if url == "about:blank" || url.starts_with("data:") {
+                    return;
+                }
                 if let Ok(mut browser) = browser_for_load.lock() {
                     match event {
                         PageLoadEvent::Started => browser.mark_tab_loading(tab_id, &url),
@@ -757,8 +829,34 @@ impl BrowserApp {
     }
 
     fn navigate_active(&mut self, input: &str) {
+        let mut maybe_cookies = None;
+        let normalized_preview = input.trim();
+        if matches!(normalized_preview, "about:cookies" | "about:clear-cookies") {
+            if let Some(wv) = self.active_webview() {
+                if normalized_preview == "about:clear-cookies" {
+                    let _ = wv.clear_all_browsing_data();
+                } else if let Ok(raw_cookies) = wv.cookies() {
+                    maybe_cookies = Some(
+                        raw_cookies
+                            .into_iter()
+                            .map(|c| CookieItem {
+                                name: c.name().to_string(),
+                                value: String::new(), // Cookie değeri bellekte/sayfada gereksiz açılmaz
+                                domain: c.domain().unwrap_or("").to_string(),
+                                path: c.path().unwrap_or("/").to_string(),
+                                created_at: 0,
+                                expires_at: None,
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
         let (tab_id, target) = {
-            let mut browser = self.ui.lock().unwrap();
+            let mut browser = self.lock_browser();
+            if let Some(cookies) = maybe_cookies {
+                browser.sync_cookies_from_webview(cookies);
+            }
             let target = browser.plan_navigation(input);
             (browser.active_tab_id(), target)
         };
@@ -766,16 +864,41 @@ impl BrowserApp {
         self.sync_webviews();
         if let Some(tab_id) = tab_id {
             if let Some(webview) = self.webviews.get(&tab_id) {
+                let is_html = matches!(target, NavigationTarget::Html { .. });
                 apply_navigation_target(webview, target);
-                let _ = webview.focus();
+                if !is_html {
+                    let _ = webview.focus();
+                }
             }
+        }
+        self.request_redraw();
+    }
+
+    fn navigate_tab(&mut self, tab_id: u32, input: &str) {
+        let is_active = self.lock_browser().active_tab_id() == Some(tab_id);
+        if is_active {
+            self.navigate_active(input);
+            return;
+        }
+        let target = {
+            let mut browser = self.lock_browser();
+            let prev_active = browser.active_tab_id();
+            browser.switch_to_tab_id(tab_id);
+            let target = browser.plan_navigation(input);
+            if let Some(prev) = prev_active {
+                browser.switch_to_tab_id(prev);
+            }
+            target
+        };
+        if let Some(webview) = self.webviews.get(&tab_id) {
+            apply_navigation_target(webview, target);
         }
         self.request_redraw();
     }
 
     fn create_tab(&mut self, url: &str) {
         {
-            let mut browser = self.ui.lock().unwrap();
+            let mut browser = self.lock_browser();
             browser.open_new_tab(Some(url));
             browser.persist_session();
         }
@@ -785,7 +908,7 @@ impl BrowserApp {
 
     fn create_incognito_tab(&mut self) {
         {
-            let mut browser = self.ui.lock().unwrap();
+            let mut browser = self.lock_browser();
             browser.new_incognito_tab("about:welcome");
             browser.persist_session();
         }
@@ -794,9 +917,18 @@ impl BrowserApp {
     }
 
     fn close_tab(&mut self, tab_id: u32) {
-        self.webviews.remove(&tab_id);
+        let was_incognito = self
+            .lock_browser()
+            .tab(tab_id)
+            .map(|t| t.incognito)
+            .unwrap_or(false);
+        if let Some(webview) = self.webviews.remove(&tab_id) {
+            if was_incognito {
+                let _ = webview.clear_all_browsing_data();
+            }
+        }
         {
-            let mut browser = self.ui.lock().unwrap();
+            let mut browser = self.lock_browser();
             browser.close_tab_by_id(tab_id);
         }
         self.sync_webviews();
@@ -805,7 +937,7 @@ impl BrowserApp {
 
     fn switch_to_next_tab(&mut self) {
         let next_id = {
-            let browser = self.ui.lock().unwrap();
+            let browser = self.lock_browser();
             if browser.tabs.is_empty() {
                 None
             } else {
@@ -814,7 +946,7 @@ impl BrowserApp {
             }
         };
         if let Some(id) = next_id {
-            let mut browser = self.ui.lock().unwrap();
+            let mut browser = self.lock_browser();
             browser.switch_to_tab_id(id);
             drop(browser);
             self.sync_webviews();
@@ -823,7 +955,7 @@ impl BrowserApp {
     }
 
     fn switch_to_tab_by_id(&mut self, tab_id: u32) {
-        let mut browser = self.ui.lock().unwrap();
+        let mut browser = self.lock_browser();
         if browser.switch_to_tab_id(tab_id) {
             drop(browser);
             self.sync_webviews();
@@ -843,14 +975,58 @@ impl BrowserApp {
     }
 
     fn go_back_active(&mut self) {
-        if let Some(webview) = self.active_webview() {
+        let target_opt = {
+            let mut browser = self.lock_browser();
+            if let Some(tab) = browser.active_tab_mut() {
+                if tab.history_pos > 0 {
+                    tab.history_pos -= 1;
+                    let url = tab.history[tab.history_pos].clone();
+                    tab.url = url.clone();
+                    let target = browser.navigation_target_for_url(&url);
+                    browser.current_url = url.clone();
+                    browser.url_bar_text = url;
+                    Some((browser.active_tab_id(), target))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((Some(tab_id), target)) = target_opt {
+            if let Some(webview) = self.webviews.get(&tab_id) {
+                apply_navigation_target(webview, target);
+            }
+        } else if let Some(webview) = self.active_webview() {
             let _ = webview.evaluate_script("history.back()");
         }
         self.request_redraw();
     }
 
     fn go_forward_active(&mut self) {
-        if let Some(webview) = self.active_webview() {
+        let target_opt = {
+            let mut browser = self.lock_browser();
+            if let Some(tab) = browser.active_tab_mut() {
+                if tab.history_pos + 1 < tab.history.len() {
+                    tab.history_pos += 1;
+                    let url = tab.history[tab.history_pos].clone();
+                    tab.url = url.clone();
+                    let target = browser.navigation_target_for_url(&url);
+                    browser.current_url = url.clone();
+                    browser.url_bar_text = url;
+                    Some((browser.active_tab_id(), target))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((Some(tab_id), target)) = target_opt {
+            if let Some(webview) = self.webviews.get(&tab_id) {
+                apply_navigation_target(webview, target);
+            }
+        } else if let Some(webview) = self.active_webview() {
             let _ = webview.evaluate_script("history.forward()");
         }
         self.request_redraw();
@@ -865,7 +1041,7 @@ impl BrowserApp {
 
     fn zoom_active(&mut self, change: ZoomChange) {
         let zoom = {
-            let mut browser = self.ui.lock().unwrap();
+            let mut browser = self.lock_browser();
             match change {
                 ZoomChange::In => browser.zoom_in(),
                 ZoomChange::Out => browser.zoom_out(),
@@ -913,11 +1089,21 @@ impl BrowserApp {
 
     fn drain_pending_new_tabs(&mut self) {
         let pending = {
-            let mut browser = self.ui.lock().unwrap();
+            let mut browser = self.lock_browser();
             browser.take_pending_new_tabs()
         };
         for url in pending {
             self.create_tab(&url);
+        }
+    }
+
+    fn drain_pending_internal_navs(&mut self) {
+        let pending = {
+            let mut browser = self.lock_browser();
+            browser.take_pending_internal_navs()
+        };
+        for (tab_id, url) in pending {
+            self.navigate_tab(tab_id, &url);
         }
     }
 
@@ -931,10 +1117,14 @@ impl BrowserApp {
             return;
         };
         let (url, credentials) = {
-            let browser = self.ui.lock().unwrap();
+            let browser = self.lock_browser();
             let Some(tab) = browser.tab(tab_id) else {
                 return;
             };
+            // Güvenlik: Gizli sekmede ve HTTPS olmayan sitelerde otomatik doldurma yapma.
+            if tab.incognito || !tab.url.starts_with("https://") {
+                return;
+            }
             (tab.url.clone(), browser.credentials_for_url(&tab.url))
         };
         let Some(credential) = credentials.last() else {
@@ -964,7 +1154,7 @@ impl BrowserApp {
 
     fn sync_scroll_target_to_browser(&mut self) {
         let offset = {
-            let mut browser = self.ui.lock().unwrap();
+            let mut browser = self.lock_browser();
             browser.clamp_scroll_offset();
             browser.scroll_offset
         };
@@ -976,7 +1166,7 @@ impl BrowserApp {
 
     fn smooth_scroll_by(&mut self, delta: f32) {
         let target = {
-            let mut browser = self.ui.lock().unwrap();
+            let mut browser = self.lock_browser();
             browser.clamp_scroll_offset();
             let max_scroll = browser.max_scroll_offset();
             let base = if self.scroll_animating {
@@ -991,7 +1181,8 @@ impl BrowserApp {
 
     fn smooth_scroll_to(&mut self, target: f32) {
         {
-            let mut browser = self.ui.lock().unwrap();
+            let ui = self.ui.clone();
+            let mut browser = ui.lock().unwrap_or_else(|p| p.into_inner());
             browser.clamp_scroll_offset();
             let max_scroll = browser.max_scroll_offset();
             self.scroll_target = target.clamp(0.0, max_scroll);
@@ -1044,13 +1235,18 @@ impl BrowserApp {
             None => return,
         };
 
-        // Browser'dan render et (tek lock)
+        // Browser'dan render et (tek lock; HiDPI ölçekli)
+        let scale = self.scale_factor as f32;
         let (page_pixmap, chrome, scroll_offset, max_scroll, page_background) = {
             let ui = self.ui.clone();
-            let mut browser = ui.lock().unwrap();
-            let chrome_y = CHROME_HEIGHT as u32;
-            let page_height = height.saturating_sub(chrome_y).max(1);
-            browser.relayout(width as f32, page_height as f32);
+            let mut browser = ui.lock().unwrap_or_else(|p| p.into_inner());
+            let chrome_px = (CHROME_HEIGHT * scale).round() as u32;
+            let page_height = height.saturating_sub(chrome_px).max(1);
+            if browser.layout_result.is_some() {
+                browser.relayout(width as f32, page_height as f32);
+            } else {
+                browser.viewport_height = page_height as f32;
+            }
             self.advance_scroll_animation(&mut browser);
             let chrome = ChromeSnapshot::from_browser(&browser);
             let scroll_offset = browser.scroll_offset;
@@ -1085,7 +1281,6 @@ impl BrowserApp {
         };
         pixmap.fill(page_background.to_tiny_skia());
 
-        let scale = self.scale_factor as f32;
         let logical_width = width as f32 / scale;
 
         // Page area background
@@ -1123,6 +1318,16 @@ impl BrowserApp {
             scale,
             logical_width,
         );
+
+        if let Some(ref mut window) = self.window {
+            let mode_tag = if chrome.incognito { " [Gizli]" } else { "" };
+            let zoom_tag = if chrome.zoom_percent != DEFAULT_ZOOM_PERCENT {
+                format!(" ({}%)", chrome.zoom_percent)
+            } else {
+                String::new()
+            };
+            window.set_title(&format!("{} — OxiBrowser{}{}", chrome.title, mode_tag, zoom_tag));
+        }
 
         // softbuffer: draw to screen
         if let Some(ref mut surface) = self.surface {
@@ -1273,11 +1478,23 @@ fn js_string(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             _ => out.push(ch),
         }
     }
     out.push('"');
     out
+}
+
+fn is_internal_ipc_source(source_url: &str) -> bool {
+    let trimmed = source_url.trim();
+    trimmed.is_empty()
+        || trimmed == "about:blank"
+        || trimmed.starts_with("about:")
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("file://")
 }
 
 fn password_capture_script() -> &'static str {
@@ -1534,7 +1751,7 @@ fn draw_tab_strip(
 
         // Tab title
         let title_max_w = tab_w - 52.0 * scale;
-        let tab_title = fit_text(&tab_info.title, title_max_w, 12.0);
+        let tab_title = fit_text(&tab_info.title, title_max_w / scale, 12.0);
         let title_color = if is_active {
             Color::new(32, 33, 36, 255)
         } else {
@@ -1700,7 +1917,7 @@ fn draw_toolbar(
     } else {
         Color::new(60, 64, 67, 255)
     };
-    let url_text = fit_text(url_display, address_w - 80.0 * scale, 13.0);
+    let url_text = fit_text(url_display, (address_w - 80.0 * scale) / scale, 13.0);
     crate::render::draw_ui_text(
         pixmap,
         &url_text,
@@ -1771,26 +1988,18 @@ fn draw_toolbar(
     let menu_hover = hovered_toolbar_btn == Some(ChromeHit::Menu);
     draw_nav_button(pixmap, width - 42.0 * scale, btn_y, "menu", true, menu_hover, scale);
 
-    // Status bar / link hover display
-    let status_display = if chrome.loading {
-        "Yükleniyor...".to_string()
-    } else if !chrome.status.trim().is_empty() {
-        chrome.status.clone()
-    } else {
-        String::new()
-    };
-    if !status_display.trim().is_empty() {
-        let status_with_zoom = format!("{} · {}%", status_display, chrome.zoom_percent);
-        let label = fit_text(&status_with_zoom, logical_width - 28.0, 10.0);
+    // Zoom pill inside URL bar (right side, left of bookmark star) when zoom != 100%
+    if chrome.zoom_percent != DEFAULT_ZOOM_PERCENT {
+        let zoom_label = format!("{}%", chrome.zoom_percent);
         crate::render::draw_ui_text(
             pixmap,
-            &label,
-            14.0 * scale,
-            (CHROME_HEIGHT - 14.0) * scale,
-            width - 28.0 * scale,
-            10.0 * scale,
-            Color::new(128, 134, 139, 255),
-            TextAlign::Left,
+            &zoom_label,
+            address_x + address_w - 78.0 * scale,
+            y + 20.0 * scale,
+            40.0 * scale,
+            11.0 * scale,
+            Color::new(15, 118, 110, 255),
+            TextAlign::Right,
         );
     }
 }
@@ -2064,8 +2273,14 @@ fn hit_test_tab(mx: f32, my: f32, tab_count: usize, active_tab: usize, logical_w
     None
 }
 
-/// Hit test for chrome UI elements
-fn hit_test(mx: f32, my: f32, logical_width: f32) -> Option<ChromeHit> {
+/// Hit test for chrome UI elements (logical coordinates)
+fn hit_test(
+    mx: f32,
+    my: f32,
+    logical_width: f32,
+    tab_count: usize,
+    active_tab: usize,
+) -> Option<ChromeHit> {
     let toolbar_y = TAB_STRIP_HEIGHT;
 
     // Back button: x=12..42, y=toolbar_y+10..toolbar_y+40
@@ -2097,38 +2312,48 @@ fn hit_test(mx: f32, my: f32, logical_width: f32) -> Option<ChromeHit> {
     }
 
     // Profile: x=width-78..width-50
-    if mx >= logical_width - 78.0 && mx < logical_width - 50.0 && my >= toolbar_y + 12.0 && my < toolbar_y + 40.0 {
+    if mx >= logical_width - 78.0
+        && mx < logical_width - 50.0
+        && my >= toolbar_y + 12.0
+        && my < toolbar_y + 40.0
+    {
         return Some(ChromeHit::Profile);
     }
     // Menu: x=width-42..width-12
-    if mx >= logical_width - 42.0 && mx < logical_width - 12.0 && my >= toolbar_y + 10.0 && my < toolbar_y + 40.0 {
+    if mx >= logical_width - 42.0
+        && mx < logical_width - 12.0
+        && my >= toolbar_y + 10.0
+        && my < toolbar_y + 40.0
+    {
         return Some(ChromeHit::Menu);
     }
 
-    // New tab (+) button in tab strip: x after tab, width=28
-    let tab_x = 12.0;
-    let tab_w = (logical_width * 0.25)
+    // Tab strip buttons computed with exact same geometry as draw_tab_strip
+    let tab_x_start = 12.0;
+    let tab_y = 6.0;
+    let tab_gap = 2.0;
+    let max_tab_w = (logical_width * 0.25)
         .clamp(120.0, 220.0)
         .min((logical_width - 86.0).max(80.0));
-    let tab_gap = 2.0;
-    let mut current_x = tab_x + tab_w + tab_gap;
     let max_x = logical_width - 56.0;
-    // Skip to end of tabs
-    for _ in 1..10 {
-        if current_x + tab_w > max_x {
-            break;
+    let mut current_x = tab_x_start;
+
+    for idx in 0..tab_count {
+        if current_x + max_tab_w > max_x && idx != active_tab {
+            continue;
+        }
+        let tab_w = max_tab_w.min(max_x - current_x).max(60.0);
+        let close_x = current_x + tab_w - 22.0;
+        let close_y = tab_y + 8.0;
+        if mx >= close_x && mx < close_x + 16.0 && my >= close_y && my < close_y + 16.0 {
+            return Some(ChromeHit::CloseTab(idx));
         }
         current_x += tab_w + tab_gap;
     }
+
     let plus_x = current_x.min(logical_width - 44.0);
     if mx >= plus_x && mx < plus_x + 28.0 && my >= 9.0 && my < 37.0 {
         return Some(ChromeHit::NewTab);
-    }
-
-    // Close tab (x) button on the tab
-    let close_x = tab_x + tab_w - 25.0;
-    if mx >= close_x && mx < close_x + 16.0 && my >= 12.0 && my < 34.0 {
-        return Some(ChromeHit::CloseTab);
     }
 
     None
@@ -2145,4 +2370,76 @@ fn fit_text(text: &str, max_width: f32, font_size: f32) -> String {
     let mut fitted: String = text.chars().take(keep).collect();
     fitted.push_str("...");
     fitted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_test_matches_toolbar_controls() {
+        let w = 1200.0;
+        assert_eq!(hit_test(25.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::Back));
+        assert_eq!(hit_test(60.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::Forward));
+        assert_eq!(hit_test(95.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::Refresh));
+        assert_eq!(hit_test(300.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::UrlBar));
+        assert_eq!(
+            hit_test(w - 130.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            Some(ChromeHit::Bookmark)
+        );
+        assert_eq!(
+            hit_test(w - 64.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            Some(ChromeHit::Profile)
+        );
+        assert_eq!(
+            hit_test(w - 28.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            Some(ChromeHit::Menu)
+        );
+    }
+
+    #[test]
+    fn hit_test_matches_multiple_tab_close_and_new_tab_buttons() {
+        let w = 1200.0;
+        // max_tab_w = clamp(300, 120, 220) = 220, tab 0: 12..232, tab 1: 234..454, plus: 456..484
+        assert_eq!(hit_test(218.0, 20.0, w, 2, 1), Some(ChromeHit::CloseTab(0)));
+        assert_eq!(hit_test(440.0, 20.0, w, 2, 1), Some(ChromeHit::CloseTab(1)));
+        assert_eq!(hit_test(470.0, 20.0, w, 2, 1), Some(ChromeHit::NewTab));
+        assert_eq!(hit_test_tab(80.0, 20.0, 2, 1, w), Some(0));
+        assert_eq!(hit_test_tab(300.0, 20.0, 2, 1, w), Some(1));
+    }
+
+    #[test]
+    fn webview_bounds_scale_properly_on_hidpi() {
+        let rect = BrowserApp::webview_bounds_for(2400, 1600, 2.0);
+        let pos: WryLogicalPosition<f64> = rect.position.to_logical(1.0);
+        let size: WryLogicalSize<f64> = rect.size.to_logical(1.0);
+        assert!((pos.x - 0.0).abs() < 0.01);
+        assert!((pos.y - CHROME_HEIGHT as f64).abs() < 0.01);
+        assert!((size.width - 1200.0).abs() < 0.01);
+        assert!((size.height - (800.0 - CHROME_HEIGHT as f64)).abs() < 0.01);
+    }
+
+    #[test]
+    fn internal_ipc_source_rejects_external_origins() {
+        assert!(is_internal_ipc_source(""));
+        assert!(is_internal_ipc_source("about:blank"));
+        assert!(is_internal_ipc_source("data:text/html,hi"));
+        assert!(!is_internal_ipc_source("https://example.com"));
+        assert!(!is_internal_ipc_source("http://evil.example/page"));
+    }
+
+    #[test]
+    fn js_string_escapes_script_and_line_separators() {
+        let escaped = js_string("a\"b\\c\n</script>\u{2028}\u{2029}");
+        assert!(!escaped.contains("</script>"));
+        assert!(escaped.contains("\\u003c/script>"));
+        assert!(escaped.contains("\\u2028"));
+        assert!(escaped.contains("\\u2029"));
+    }
+
+    #[test]
+    fn sanitize_filename_strips_windows_reserved_chars() {
+        assert_eq!(sanitize_filename("a/b\\c:d*e?f\"g<h>i|j.pdf"), "a_b_c_d_e_f_g_h_i_j.pdf");
+        assert_eq!(sanitize_filename("   "), "download");
+    }
 }

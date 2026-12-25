@@ -1,0 +1,72 @@
+# Third-Party Notices — OxiBrowser
+
+OxiBrowser is licensed under the **MIT License** (see [LICENSE](LICENSE)).
+Generated from `cargo metadata --format-version 1` after dependency cleanup.
+
+## Direct Dependencies (25 entries)
+
+| Crate | Version | SPDX License | Repository |
+|---|---|---|---|
+| `ab_glyph` | `0.2.33` | `Apache-2.0` | https://github.com/alexheretic/ab-glyph |
+| `base64` | `0.22.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
+| `base64` | `0.23.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
+| `dirs` | `6.0.0` | `MIT OR Apache-2.0` | https://github.com/soc/dirs-rs |
+| `env_logger` | `0.11.13` | `MIT OR Apache-2.0` | https://github.com/rust-cli/env_logger |
+| `fontdb` | `0.16.2` | `MIT` | https://github.com/RazrFalcon/fontdb |
+| `log` | `0.4.35` | `MIT OR Apache-2.0` | https://github.com/rust-lang/log |
+| `objc2` | `0.5.3` | `MIT` | https://github.com/madsmtm/objc2 |
+| `objc2` | `0.6.5` | `MIT` | https://github.com/madsmtm/objc2 |
+| `objc2-app-kit` | `0.2.2` | `MIT` | https://github.com/madsmtm/objc2 |
+| `objc2-app-kit` | `0.3.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/madsmtm/objc2 |
+| `objc2-foundation` | `0.2.2` | `MIT` | https://github.com/madsmtm/objc2 |
+| `objc2-foundation` | `0.3.2` | `MIT` | https://github.com/madsmtm/objc2 |
+| `reqwest` | `0.12.28` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/reqwest |
+| `ring` | `0.17.14` | `Apache-2.0 AND ISC` | https://github.com/briansmith/ring |
+| `serde` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
+| `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
+| `softbuffer` | `0.4.8` | `MIT OR Apache-2.0` | https://github.com/rust-windowing/softbuffer |
+| `tiny-skia` | `0.11.4` | `BSD-3-Clause` | https://github.com/RazrFalcon/tiny-skia |
+| `tokio` | `1.55.0` | `MIT` | https://github.com/tokio-rs/tokio |
+| `url` | `2.5.9` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
+| `windows` | `0.61.3` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
+| `winit` | `0.30.13` | `Apache-2.0` | https://github.com/rust-windowing/winit |
+| `wry` | `0.55.1` | `Apache-2.0 OR MIT` | https://github.com/tauri-apps/wry |
+| `zeroize` | `1.9.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
+
+## Transitive Dependency License Summary (453 external crates across all targets)
+
+| Count | SPDX License Expression |
+|---:|---|
+| 202 | `MIT OR Apache-2.0` |
+| 121 | `MIT` |
+| 24 | `Apache-2.0 OR MIT` |
+| 18 | `Unicode-3.0` |
+| 17 | `Zlib OR Apache-2.0 OR MIT` |
+| 13 | `MIT/Apache-2.0` |
+| 6 | `Apache-2.0` |
+| 6 | `Unlicense OR MIT` |
+| 6 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
+| 5 | `MPL-2.0` |
+| 5 | `MIT OR Apache-2.0 OR Zlib` |
+| 3 | `BSD-3-Clause` |
+| 3 | `Zlib` |
+| 3 | `ISC` |
+| 2 | `Unlicense/MIT` |
+| 2 | `MIT OR Zlib OR Apache-2.0` |
+| 2 | `BSD-3-Clause OR MIT OR Apache-2.0` |
+| 2 | `BSD-2-Clause OR Apache-2.0 OR MIT` |
+| 2 | `Apache-2.0 OR ISC OR MIT` |
+| 1 | `CC0-1.0 OR MIT-0 OR Apache-2.0` |
+| 1 | `BSD-2-Clause` |
+| 1 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` |
+| 1 | `Apache-2.0/MIT` |
+| 1 | `Apache-2.0 WITH LLVM-exception` |
+| 1 | `Apache-2.0 OR BSL-1.0` |
+| 1 | `Apache-2.0 AND MIT` |
+| 1 | `Apache-2.0 AND ISC` |
+| 1 | `0BSD OR MIT OR Apache-2.0` |
+| 1 | `CDLA-Permissive-2.0` |
+| 1 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
+
+> Note: Unused `cssparser` (MPL-2.0), `image`, `raw-window-handle`, and `unicode-linebreak` were removed from `Cargo.toml`.
+> Note: `ring` uses a permissive OpenSSL/ISC-style multi-license; inspect the crate's `LICENSE` file before commercial redistribution.

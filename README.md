@@ -15,14 +15,15 @@ Rust shell ve native WebView motoru ile geliştirilmiş Chrome-benzeri web taray
 - **Yer İmleri** - Sayfaları kaydet ve yönet (`Cmd/Ctrl + D`)
 - **Geçmiş** - Ziyaret edilen sayfalar (`Cmd/Ctrl + Y`)
 - **İndirilenler** - İndirme takibi (`Cmd/Ctrl + J`)
-- **Şifre Yöneticisi** - Form girişi otomatik kaydetme ve otomatik doldurma
-- **Cookie Yönetimi** - Cookie görüntüleme ve temizleme
-- **Sync** - Yerel JSON snapshot ile profil senkronizasyonu
+- **Şifre Yöneticisi** - `AES-256-GCM` (96-bit rastgele nonce + `origin:username` AAD) + Windows `DPAPI` (`dpapi:v1:`) / Unix `0600` anahtar korumalı parola kasası
+- **Cookie Yönetimi** - WebView cookie deposundan senkronize görüntüleme ve temizleme
+- **Sync** - `SHA-256` bütünlük doğrulamalı yerel JSON snapshot (taşınabilir snapshot'a parolalar düz metin eklenmez)
 - **DevTools** - Native WebView geliştirici araçları (`Cmd/Ctrl + Alt + I`)
+- **Güvenlik ve TLS Sayfası** - `about:security` üzerinden TLS 1.2/1.3, DPAPI, SHA-256 öz-testi ve lisans özeti
 
 ### Gizli Mod
-- **Gizli Sekme** - Geçmiş ve şifre kaydedilmez (`Cmd/Ctrl + Shift + N`)
-- Gizli sekmelerde otomatik cookie temizleme
+- **Gizli Sekme** - `wry .with_incognito(true)` (Windows WebView2 InPrivate) (`Cmd/Ctrl + Shift + N`)
+- Geçmiş, parola ve sekme oturumu diske yazılmaz; sekme kapatılırken tarama verisi temizlenir
 
 ### Sayfa Motoru
 - **Wry Native WebView** - macOS'ta WKWebView, Windows'ta WebView2, Linux'ta WebKitGTK
@@ -38,8 +39,8 @@ Rust shell ve native WebView motoru ile geliştirilmiş Chrome-benzeri web taray
 ## Kurulum
 
 ### Gereksinimler
-- **Rust** 1.70+ (Edition 2021)
-- **macOS** 10.15+ / **Windows** 10+ / **Linux** (GTK/WebKit)
+- **Rust** 1.75+ (Edition 2021)
+- **macOS** 11.0+ / **Windows** 10+ (WebView2 + VS 2022 `vcvars64.bat`) / **Linux** (GTK/WebKit)
 
 ### Derleme
 
@@ -81,12 +82,12 @@ cargo run -- https://example.com
 | `Cmd/Ctrl + -` | Uzaklaştır |
 | `Cmd/Ctrl + 0` | Zoom sıfırla |
 | `Cmd/Ctrl + F` | Sayfada bul |
-| `Tab` | Sonraki sekmeye geç |
+| `Cmd/Ctrl + Tab` | Sonraki sekmeye geç |
 | `Page Up/Down` | Sayfa kaydır |
 | `Home/End` | En üst/alt |
 | `Arrow Up/Down` | Satır kaydır |
-| `Cmd/Ctrl + ←/→` | Geri/İleri |
-| `Escape` | URL bar'dan çık / Uygulamayı kapat |
+| `Cmd/Ctrl/Alt + ←/→` | Geri/İleri |
+| `Escape` | URL / arama çubuğundan çık (uygulamayı kapatmaz) |
 
 ## İç Sayfalar
 
@@ -104,6 +105,10 @@ cargo run -- https://example.com
 | `about:sync` | Senkronizasyon |
 | `about:extensions` | Uzantılar |
 | `about:devtools` | Geliştirici araçları bilgisi |
+| `about:security` | TLS 1.2/1.3, AES-256-GCM, DPAPI, SHA-256 öz-testi ve lisans |
+| `about:profile` | Kullanıcı profili ve avatar rengi |
+| `about:search-engines` | Varsayılan arama motoru seçimi |
+| `about:import-bookmarks` | Chrome `Bookmarks` JSON içe aktarma |
 
 ## Mimari
 
@@ -148,20 +153,29 @@ cargo run -- https://example.com
 ## Proje Yapısı
 
 ```
+LICENSE                  # MIT lisansı
+THIRD_PARTY_NOTICES.md   # Doğrudan ve geçişli SPDX lisans dökümü
+build.rs                 # macOS/iOS derleme yapılandırması
+scripts/                 # macOS bundle, iOS build, Python ikon üreteci
+assets/                  # Info.plist, Info-iOS.plist, entitlements, ikonlar
 src/
-├── main.rs          # Giriş noktası
-├── browser.rs       # Browser durumu, sekmeler, profil, navigasyon
-├── ui.rs            # winit event loop, pencere yönetimi, chrome UI
-├── render.rs        # tiny-skia render engine, text rendering
-├── layout.rs        # Box model layout engine
-├── style.rs         # CSS style computation, inheritance
-├── css.rs           # CSS parser, selectors, specificity
-├── html.rs          # HTML parser
-├── dom.rs           # DOM tree veri yapıları
-├── types.rs         # Paylaşılan tipler: Color, Point, Size, Rect
-├── net.rs           # HTTP networking, URL normalization
-├── url_bar.rs       # URL parsing utilities
-└── js.rs            # JS runtime placeholder
+├── main.rs              # Binary giriş noktası (oxibrowser_lib tüketir)
+├── lib.rs               # Kütüphane kökü
+├── browser.rs           # Browser durumu, sekmeler, profil, sync, about:* sayfaları
+├── ui.rs                # winit event loop, HiDPI chrome UI, wry WebView, IPC
+├── crypto.rs            # SHA-256, PBKDF2-HMAC-SHA256, AES-256-GCM, Windows DPAPI
+├── icons.rs             # tiny-skia vektörel araç çubuğu ikonları
+├── net.rs               # reqwest + rustls (min TLS 1.2), URL/arama normalizasyonu
+├── platform/            # macOS ve iOS platform saplamaları
+├── render.rs            # Özel tiny-skia render engine (test/fallback)
+├── layout.rs            # Box model layout engine (test/fallback)
+├── style.rs             # CSS style computation (test/fallback)
+├── css.rs               # CSS parser, !important (test/fallback)
+├── html.rs              # Sınır-güvenli HTML parser (test/fallback)
+├── dom.rs               # DOM tree veri yapıları
+├── types.rs             # Paylaşılan tipler: Color, Point, Size, Rect
+├── url_bar.rs           # URL parsing utilities
+└── js.rs                # JS runtime placeholder
 ```
 
 ## Roadmap
@@ -178,7 +192,7 @@ src/
 
 ## Lisans
 
-MIT
+[MIT](LICENSE) — üçüncü parti bağımlılık lisansları için [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) dosyasına bakın.
 
 ## Katkıda Bulunma
 

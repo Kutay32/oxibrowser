@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod browser;
+pub mod crypto;
 pub mod css;
 pub mod dom;
 pub mod html;

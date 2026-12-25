@@ -1,33 +1,19 @@
-#![allow(dead_code)]
 #![cfg_attr(target_os = "ios", allow(unused_imports))]
 
-/// OxiBrowser - Rust shell + native WebView web tarayıcısı
-///
-/// # Mimarisi
-/// - Browser shell: winit + softbuffer + tiny-skia
-/// - Page engine: wry/native WebView (WKWebView/WebView2/WebKitGTK)
-/// - Profile persistence: JSON state
-/// - Window: winit + softbuffer
-/// - Legacy custom parser/layout modules remain for local tests and fallback pages.
-mod browser;
-mod css;
-mod dom;
-mod html;
-pub mod icons;
-mod js;
-mod layout;
-mod net;
-mod platform;
-mod render;
-mod style;
-mod types;
-mod ui;
-mod url_bar;
-
-use browser::Browser;
+//! OxiBrowser - Rust shell + native WebView web tarayıcısı
+//!
+//! # Mimarisi
+//! - Browser shell: `winit` + `softbuffer` + `tiny-skia`
+//! - Page engine: `wry` / native WebView (`WKWebView` / `WebView2` / `WebKitGTK`)
+//! - Security: `crypto` (`AES-256-GCM`, `SHA-256`, `PBKDF2-HMAC-SHA256`, Windows DPAPI)
+//! - Profile persistence: JSON state (`profile.json`, `vault.key`)
 
 #[cfg(not(target_os = "ios"))]
-use ui::BrowserUI;
+use oxibrowser_lib::browser::Browser;
+#[cfg(target_os = "macos")]
+use oxibrowser_lib::platform;
+#[cfg(not(target_os = "ios"))]
+use oxibrowser_lib::ui::BrowserUI;
 
 #[cfg(target_os = "macos")]
 fn setup_macos_app() {
@@ -40,9 +26,6 @@ fn setup_macos_app() {}
 
 #[cfg(target_os = "ios")]
 fn main() {
-    // iOS: This entry point is for reference only.
-    // iOS builds use a separate UIKit-based entry via wry.
-    // Build with: cargo build --target aarch64-apple-ios --features ios-app
     println!("OxiBrowser iOS - build with Xcode or cargo-xcode");
 }
 
@@ -50,10 +33,10 @@ fn main() {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    log::info!("OxiBrowser başlatılıyor...");
+    log::info!("OxiBrowser {} başlatılıyor...", env!("CARGO_PKG_VERSION"));
     log::info!(
-        "Rust versiyon: {}",
-        std::env::var("CARGO_PKG_RUST_VERSION").unwrap_or_else(|_| "bilinmiyor".to_string())
+        "Rust alt sürüm (MSRV): {}",
+        option_env!("CARGO_PKG_RUST_VERSION").unwrap_or("bilinmiyor")
     );
 
     setup_macos_app();

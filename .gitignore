@@ -1,6 +1,10 @@
 # Rust
 target/
-Cargo.lock
+
+# Local generated knowledge vault, worktrees & corrupt-profile backups
+obsidian-vault/
+.worktrees/
+*.bad-*
 
 # macOS
 .DS_Store
@@ -15,11 +19,15 @@ Pods/
 Build/
 *.app.dSYM
 
-# IDE
+# IDE & Python cache
 .idea/
 .vscode/
 *.iml
+__pycache__/
 
-# Env
+# Env & local secrets
 .env
 *.local
+vault.key
+profile.json
+profile-sync.json

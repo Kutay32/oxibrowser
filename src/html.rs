@@ -48,6 +48,13 @@ impl<'a> SimpleHtmlParser<'a> {
         self.remaining().starts_with(s)
     }
 
+    fn starts_with_ignore_ascii_case(&self, s: &str) -> bool {
+        let rem = self.remaining();
+        rem.len() >= s.len()
+            && rem.is_char_boundary(s.len())
+            && rem[..s.len()].eq_ignore_ascii_case(s)
+    }
+
     fn parse(&mut self) -> Node {
         let mut doc = Node::document();
         let mut html = Node::element("html");
@@ -101,34 +108,33 @@ impl<'a> SimpleHtmlParser<'a> {
     fn skip_comment(&mut self, parent: &mut Node) {
         if self.starts_with("<!--") {
             self.pos += 4;
-            let end = self
-                .remaining()
-                .find("-->")
-                .unwrap_or(self.input.len() - self.pos);
-            let comment = &self.input[self.pos..self.pos + end];
-            self.pos += end + 3;
-            parent
-                .children
-                .push(Node::new(NodeType::Comment(comment.to_string())));
+            let (comment, next_pos) = if let Some(end) = self.remaining().find("-->") {
+                (&self.input[self.pos..self.pos + end], self.pos + end + 3)
+            } else {
+                (&self.input[self.pos..], self.input.len())
+            };
+            let comment = comment.to_string();
+            self.pos = next_pos;
+            parent.children.push(Node::new(NodeType::Comment(comment)));
         }
     }
 
     fn skip_doctype(&mut self) {
         if self.starts_with("<!") {
-            let end = self
-                .remaining()
-                .find('>')
-                .unwrap_or(self.input.len() - self.pos);
-            self.pos += end + 1;
+            if let Some(end) = self.remaining().find('>') {
+                self.pos += end + 1;
+            } else {
+                self.pos = self.input.len();
+            }
         }
     }
 
     fn skip_tag(&mut self) {
-        let end = self
-            .remaining()
-            .find('>')
-            .unwrap_or(self.input.len() - self.pos);
-        self.pos += end + 1;
+        if let Some(end) = self.remaining().find('>') {
+            self.pos += end + 1;
+        } else {
+            self.pos = self.input.len();
+        }
     }
 
     fn parse_element(&mut self) -> Node {
@@ -150,11 +156,16 @@ impl<'a> SimpleHtmlParser<'a> {
                     break;
                 }
                 Some(c) if !c.is_ascii_whitespace() && c != '>' => {
+                    let prev_pos = self.pos;
                     let (name, value) = self.parse_attribute();
                     if !name.is_empty() {
                         element.attributes.insert(name, value);
+                    } else if self.pos == prev_pos {
+                        // İlerleme yoksa sonsuz döngüyü önlemek için karakteri atla
+                        self.advance();
                     }
                 }
+                None => break,
                 _ => {
                     self.advance();
                 }
@@ -177,21 +188,30 @@ impl<'a> SimpleHtmlParser<'a> {
             if self.pos >= self.input.len() {
                 break;
             }
-            if self.starts_with(&closing_tag) {
-                let end = self
-                    .remaining()
-                    .find('>')
-                    .unwrap_or(self.input.len() - self.pos);
-                self.pos += end + 1;
+            if self.starts_with_ignore_ascii_case(&closing_tag) {
+                if let Some(end) = self.remaining().find('>') {
+                    self.pos += end + 1;
+                } else {
+                    self.pos = self.input.len();
+                }
                 break;
             }
             if self.starts_with("<!--") {
                 self.skip_comment(&mut node);
                 continue;
             }
+            if self.starts_with("</") {
+                self.skip_tag();
+                continue;
+            }
             if self.starts_with("<") {
+                let prev_pos = self.pos;
                 let child = self.parse_element();
-                node.append_child_owned(child);
+                if self.pos == prev_pos {
+                    self.advance();
+                } else {
+                    node.append_child_owned(child);
+                }
                 continue;
             }
             let text = self.parse_text();
@@ -233,23 +253,27 @@ impl<'a> SimpleHtmlParser<'a> {
         let value = match self.peek() {
             Some('"') => {
                 self.pos += 1;
-                let end = self
-                    .remaining()
-                    .find('"')
-                    .unwrap_or(self.input.len() - self.pos);
-                let v = self.input[self.pos..self.pos + end].to_string();
-                self.pos += end + 1;
-                v
+                if let Some(end) = self.remaining().find('"') {
+                    let v = self.input[self.pos..self.pos + end].to_string();
+                    self.pos += end + 1;
+                    v
+                } else {
+                    let v = self.remaining().to_string();
+                    self.pos = self.input.len();
+                    v
+                }
             }
             Some('\'') => {
                 self.pos += 1;
-                let end = self
-                    .remaining()
-                    .find('\'')
-                    .unwrap_or(self.input.len() - self.pos);
-                let v = self.input[self.pos..self.pos + end].to_string();
-                self.pos += end + 1;
-                v
+                if let Some(end) = self.remaining().find('\'') {
+                    let v = self.input[self.pos..self.pos + end].to_string();
+                    self.pos += end + 1;
+                    v
+                } else {
+                    let v = self.remaining().to_string();
+                    self.pos = self.input.len();
+                    v
+                }
             }
             Some(_) => {
                 let mut v = String::new();
@@ -357,6 +381,21 @@ mod tests {
             .find(|child| matches!(child.node_type, NodeType::Text(_)))
             .unwrap();
         assert_eq!(text.parent, Some(anchor.id));
+    }
+
+    #[test]
+    fn unclosed_constructs_do_not_panic() {
+        for input in [
+            "<!-- kapanmayan yorum",
+            "<!DOCTYPE html",
+            "</div",
+            "<p>merhaba</p",
+            "<a href=\"https://example.com",
+            "<a href='https://example.com",
+        ] {
+            let dom = parse_html_simple(input);
+            assert!(dom.is_document());
+        }
     }
 }
 

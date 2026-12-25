@@ -12,10 +12,11 @@ pub struct HttpResponse {
     pub body: String,
 }
 
-/// Web sayfasını yükle
+/// Web sayfasını yükle (en az TLS 1.2 zorunlu; rustls + ring ile TLS 1.3 destekli)
 pub async fn fetch_url(url_str: &str) -> Result<HttpResponse, String> {
     let client = reqwest::Client::builder()
-        .user_agent("OxiBrowser/0.1.0 (Rust)")
+        .user_agent(concat!("OxiBrowser/", env!("CARGO_PKG_VERSION"), " (Rust)"))
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .redirect(reqwest::redirect::Policy::limited(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -74,8 +75,13 @@ pub fn load_file_url(url_str: &str) -> Result<HttpResponse, String> {
     })
 }
 
-/// URL'yi normalize et (varsayılan protokol, düzeltmeler)
+/// URL'yi normalize et (varsayılan Google arama şablonu ile)
 pub fn normalize_url(input: &str) -> String {
+    normalize_url_with_search(input, "https://www.google.com/search?q={query}")
+}
+
+/// URL'yi yapılandırılabilir arama motoru şablonuyla normalize et.
+pub fn normalize_url_with_search(input: &str, search_template: &str) -> String {
     let input = input.trim();
 
     if input.is_empty() {
@@ -104,9 +110,18 @@ pub fn normalize_url(input: &str) -> String {
         return format!("https://{}", input);
     }
 
-    // Arama sorgusu olabilir → varsayılan arama motoruna yönlendir
+    // Arama sorgusu → seçili arama motoru şablonunu kullan
     let encoded: String = form_urlencoded::byte_serialize(input.as_bytes()).collect();
-    format!("https://www.google.com/search?q={}", encoded)
+    let template = if search_template.trim().is_empty() {
+        "https://www.google.com/search?q={query}"
+    } else {
+        search_template.trim()
+    };
+    if template.contains("{query}") {
+        template.replace("{query}", &encoded)
+    } else {
+        format!("{template}{encoded}")
+    }
 }
 
 /// Göreli linkleri aktif sayfaya göre mutlak URL'ye çevir.
@@ -196,5 +211,43 @@ mod tests {
             resolve_url("https://example.com/a/b/index.html", "../next"),
             "https://example.com/a/next"
         );
+    }
+
+    #[test]
+    fn normalizes_search_query_with_custom_engine() {
+        assert_eq!(
+            normalize_url_with_search("rust tls", "https://duckduckgo.com/?q={query}"),
+            "https://duckduckgo.com/?q=rust+tls"
+        );
+        assert_eq!(
+            normalize_url_with_search("hello", "https://www.bing.com/search?q="),
+            "https://www.bing.com/search?q=hello"
+        );
+        assert_eq!(
+            normalize_url_with_search("example.com", "https://duckduckgo.com/?q={query}"),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    #[ignore = "canlı internet/TLS testi (cargo test -- --ignored ile çalıştır)"]
+    fn live_https_tls_and_sha256_verification() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let ok_resp = fetch_url("https://example.com").await.expect("HTTPS isteği başarısız");
+            assert_eq!(ok_resp.status, 200);
+            assert!(ok_resp.url.starts_with("https://"));
+            let digest = crate::crypto::sha256_hex(ok_resp.body.as_bytes());
+            assert_eq!(digest.len(), 64);
+            println!("example.com status={} body_len={} sha256={}", ok_resp.status, ok_resp.body.len(), digest);
+
+            let expired = fetch_url("https://expired.badssl.com/").await;
+            assert!(expired.is_err(), "Süresi dolmuş sertifika reddedilmeli!");
+            println!("expired.badssl.com reddedildi: {}", expired.unwrap_err());
+
+            let self_signed = fetch_url("https://self-signed.badssl.com/").await;
+            assert!(self_signed.is_err(), "Self-signed sertifika reddedilmeli!");
+            println!("self-signed.badssl.com reddedildi: {}", self_signed.unwrap_err());
+        });
     }
 }

@@ -1,4 +1,5 @@
 /// Browser - ana browser durumu ve işlemleri
+use crate::crypto::{self, VaultCipher};
 use crate::css;
 use crate::dom::Node;
 use crate::html;
@@ -163,10 +164,19 @@ pub struct ProfileData {
     pub active_tab: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncSnapshotEnvelope {
+    pub version: u32,
+    pub exported_at: u64,
+    pub sha256: String,
+    pub data: ProfileData,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProfileStore {
     pub path: PathBuf,
     pub data: ProfileData,
+    pub vault: VaultCipher,
 }
 
 impl ProfileStore {
@@ -187,13 +197,36 @@ impl ProfileStore {
             },
             Err(_) => ProfileData::default(),
         };
-        Self { path, data }
+        let vault = VaultCipher::load_or_create_for_profile(&path).unwrap_or_else(|err| {
+            log::warn!("Kasa anahtarı yüklenemedi, geçici bellek anahtarı kullanılıyor: {err}");
+            VaultCipher::from_raw_key(
+                VaultCipher::generate_random_key().unwrap_or([0x5A; 32]),
+            )
+        });
+        let mut store = Self { path, data, vault };
+        // Eski düz metin parolaları otomatik olarak AES-256-GCM biçimine yükselt.
+        let mut migrated = false;
+        for cred in &mut store.data.passwords {
+            if !VaultCipher::is_encrypted(&cred.password) {
+                let aad = VaultCipher::credential_aad(&cred.origin, &cred.username);
+                if let Ok(enc) = store.vault.encrypt(&cred.password, &aad) {
+                    cred.password = enc;
+                    migrated = true;
+                }
+            }
+        }
+        if migrated {
+            let _ = store.save();
+        }
+        store
     }
 
     pub fn save(&self) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Profil klasörü oluşturulamadı: {}", e))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Profil klasörü oluşturulamadı: {}", e))?;
+            }
         }
 
         let json = serde_json::to_string_pretty(&self.data)
@@ -203,6 +236,12 @@ impl ProfileStore {
 }
 
 fn default_profile_path() -> PathBuf {
+    if let Ok(custom_dir) = std::env::var("OXIBROWSER_PROFILE_DIR") {
+        let trimmed = custom_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("profile.json");
+        }
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
         .join("OxiBrowser")
@@ -243,6 +282,7 @@ fn title_for_url(url: &str) -> String {
         "about:profile" => "Profil".to_string(),
         "about:search-engines" => "Arama Motorları".to_string(),
         "about:import-bookmarks" => "İçe Aktar".to_string(),
+        "about:security" => "Güvenlik ve TLS".to_string(),
         _ => url.to_string(),
     }
 }
@@ -282,12 +322,17 @@ pub struct Browser {
     pub viewport_height: f32,
     pub profile: ProfileStore,
     pub pending_new_tabs: Vec<String>,
+    pub pending_internal_navs: Vec<(u32, String)>,
     pub last_find_query: String,
     pub find_bar_active: bool,
 }
 
 impl Browser {
     pub fn new() -> Self {
+        Self::with_profile(ProfileStore::load_default())
+    }
+
+    pub fn with_profile(profile: ProfileStore) -> Self {
         Self {
             tabs: Vec::new(),
             active_tab: 0,
@@ -305,8 +350,9 @@ impl Browser {
             url_bar_text: String::new(),
             url_bar_select_all: false,
             viewport_height: 600.0,
-            profile: ProfileStore::load_default(),
+            profile,
             pending_new_tabs: Vec::new(),
+            pending_internal_navs: Vec::new(),
             last_find_query: String::new(),
             find_bar_active: false,
         }
@@ -348,6 +394,7 @@ impl Browser {
 
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
+        self.sync_active_tab_to_globals();
         id
     }
 
@@ -437,7 +484,8 @@ impl Browser {
     }
 
     pub fn plan_navigation(&mut self, input: &str) -> NavigationTarget {
-        let url = net::normalize_url(input);
+        let search_template = self.profile.data.settings.default_search_url.clone();
+        let url = net::normalize_url_with_search(input, &search_template);
         if matches!(url.as_str(), "about:sync-export" | "about:sync-import") {
             let result = if url == "about:sync-export" {
                 self.export_sync_snapshot()
@@ -522,7 +570,12 @@ impl Browser {
         }
 
         if url.starts_with("about:set-avatar-") {
-            let color_str = url.trim_start_matches("about:set-avatar-");
+            let color_str = url
+                .trim_start_matches("about:set-avatar-")
+                .trim()
+                .trim_start_matches("0x")
+                .trim_start_matches("0X")
+                .trim_start_matches('#');
             let avatar_color = u32::from_str_radix(color_str, 16).unwrap_or(0x4285F4);
             let current_name = self.user_profile().display_name.clone();
             self.update_user_profile(&current_name, avatar_color);
@@ -540,6 +593,28 @@ impl Browser {
             return NavigationTarget::Html {
                 html: self.about_page_html("about:profile"),
                 url: "about:profile".to_string(),
+            };
+        }
+
+        if url == "about:import-trigger" {
+            self.status_message = match self.import_chrome_bookmarks_default() {
+                Ok(count) => format!("Chrome'dan {count} yeni yer imi içe aktarıldı."),
+                Err(err) => err,
+            };
+            self.current_url = "about:import-bookmarks".to_string();
+            self.url_bar_text = self.current_url.clone();
+            self.url_bar_focused = false;
+            self.url_bar_select_all = false;
+            self.find_bar_active = false;
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = false;
+                tab.url = "about:import-bookmarks".to_string();
+                tab.title = title_for_url("about:import-bookmarks");
+            }
+            self.persist_session();
+            return NavigationTarget::Html {
+                html: self.about_page_html("about:import-bookmarks"),
+                url: "about:import-bookmarks".to_string(),
             };
         }
 
@@ -564,8 +639,13 @@ impl Browser {
             };
         }
 
-        self.loading = true;
-        self.status_message = format!("{} yükleniyor...", url);
+        let is_about = url.starts_with("about:");
+        self.loading = !is_about;
+        self.status_message = if is_about {
+            "Hazır".to_string()
+        } else {
+            format!("{} yükleniyor...", url)
+        };
         self.current_url = url.clone();
         self.url_bar_text = url.clone();
         self.url_bar_focused = false;
@@ -575,7 +655,7 @@ impl Browser {
 
         let title = title_for_url(&url);
         if let Some(tab) = self.active_tab_mut() {
-            tab.loading = true;
+            tab.loading = !is_about;
             tab.url = url.clone();
             tab.title = title;
             let already_current = tab
@@ -591,7 +671,7 @@ impl Browser {
         }
         self.persist_session();
 
-        if url.starts_with("about:") {
+        if is_about {
             NavigationTarget::Html {
                 html: self.about_page_html(&url),
                 url,
@@ -664,7 +744,7 @@ impl Browser {
         }
 
         if !url.starts_with("about:") && !url.trim().is_empty() {
-            self.push_history_entry(title_for_history, url.to_string());
+            self.push_history_entry_for_tab(tab_id, title_for_history, url.to_string());
         }
         self.persist_session();
     }
@@ -689,6 +769,24 @@ impl Browser {
 
     pub fn take_pending_new_tabs(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_new_tabs)
+    }
+
+    pub fn queue_internal_nav(&mut self, tab_id: u32, url: String) {
+        if url.starts_with("about:") && url != "about:blank" {
+            self.pending_internal_navs.push((tab_id, url));
+        }
+    }
+
+    pub fn take_pending_internal_navs(&mut self) -> Vec<(u32, String)> {
+        std::mem::take(&mut self.pending_internal_navs)
+    }
+
+    pub fn sync_cookies_from_webview(&mut self, cookies: Vec<CookieItem>) {
+        self.profile.data.cookies = cookies;
+        self.status_message = format!(
+            "{} cookie WebView deposundan yenilendi",
+            self.profile.data.cookies.len()
+        );
     }
 
     pub fn zoom_in(&mut self) -> u16 {
@@ -895,21 +993,47 @@ impl Browser {
         let _ = self.profile.save();
     }
 
-    pub fn save_password_for_url(&mut self, url: &str, username: &str, password: &str) -> bool {
-        // Don't save passwords in incognito mode
-        if let Some(tab) = self.active_tab() {
-            if tab.incognito {
+    pub fn is_secure_credential_origin(origin: &str) -> bool {
+        origin.starts_with("https://")
+            || origin.starts_with("http://localhost")
+            || origin.starts_with("http://127.0.0.1")
+            || origin.starts_with("http://[::1]")
+    }
+
+    pub fn save_password_for_tab(
+        &mut self,
+        tab_id: Option<u32>,
+        url: &str,
+        username: &str,
+        password: &str,
+    ) -> bool {
+        // Gizli sekme kontrolü aktif sekme yerine gerçek kaynak sekme üzerinden yapılır.
+        if let Some(tid) = tab_id {
+            if self.tab(tid).map(|t| t.incognito).unwrap_or(false) {
                 return false;
             }
+        } else if self.active_tab().map(|t| t.incognito).unwrap_or(false) {
+            return false;
         }
 
         let Some(origin) = Self::origin_for_url(url) else {
             return false;
         };
+        if !Self::is_secure_credential_origin(&origin) {
+            self.status_message = "Güvenli olmayan HTTP sayfasında şifre kaydedilmedi".to_string();
+            return false;
+        }
+
         let username = username.trim();
         if username.is_empty() || password.is_empty() {
             return false;
         }
+
+        let aad = VaultCipher::credential_aad(&origin, username);
+        let Ok(encrypted) = self.profile.vault.encrypt(password, &aad) else {
+            self.status_message = "Şifre şifrelenemedi; kayıt yapılmadı".to_string();
+            return false;
+        };
 
         if let Some(existing) = self
             .profile
@@ -918,19 +1042,24 @@ impl Browser {
             .iter_mut()
             .find(|item| item.origin == origin && item.username == username)
         {
-            existing.password = password.to_string();
+            existing.password = encrypted;
             existing.updated_at = now_secs();
         } else {
             self.profile.data.passwords.push(PasswordCredential {
                 origin,
                 username: username.to_string(),
-                password: password.to_string(),
+                password: encrypted,
                 updated_at: now_secs(),
             });
         }
-        self.status_message = "Şifre kasasına kaydedildi".to_string();
+        self.status_message = "Şifre AES-256-GCM ile kasaya kaydedildi".to_string();
         let _ = self.profile.save();
         true
+    }
+
+    pub fn save_password_for_url(&mut self, url: &str, username: &str, password: &str) -> bool {
+        let active_id = self.active_tab_id();
+        self.save_password_for_tab(active_id, url, username, password)
     }
 
     pub fn credentials_for_url(&self, url: &str) -> Vec<PasswordCredential> {
@@ -942,7 +1071,16 @@ impl Browser {
             .passwords
             .iter()
             .filter(|item| item.origin == origin)
-            .cloned()
+            .filter_map(|item| {
+                let aad = VaultCipher::credential_aad(&item.origin, &item.username);
+                let (plain, _) = self.profile.vault.decrypt_or_legacy(&item.password, &aad).ok()?;
+                Some(PasswordCredential {
+                    origin: item.origin.clone(),
+                    username: item.username.clone(),
+                    password: plain,
+                    updated_at: item.updated_at,
+                })
+            })
             .collect()
     }
 
@@ -961,15 +1099,36 @@ impl Browser {
             .clone()
             .unwrap_or_else(default_sync_snapshot_path);
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Sync klasörü oluşturulamadı: {}", e))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Sync klasörü oluşturulamadı: {}", e))?;
+            }
         }
-        let json = serde_json::to_string_pretty(&self.profile.data)
+        // Taşınabilir sync snapshot'ına cihaz anahtarına bağlı/hassas parolalar eklenmez.
+        let mut export_data = self.profile.data.clone();
+        export_data.passwords.clear();
+        export_data.session_tabs.retain(|t| !t.incognito);
+
+        let canonical_data = serde_json::to_vec(&export_data)
+            .map_err(|e| format!("Sync verisi serileştirilemedi: {}", e))?;
+        let digest = crypto::sha256_hex(&canonical_data);
+
+        let envelope = SyncSnapshotEnvelope {
+            version: 1,
+            exported_at: now_secs(),
+            sha256: digest.clone(),
+            data: export_data,
+        };
+        let json = serde_json::to_string_pretty(&envelope)
             .map_err(|e| format!("Sync JSON hazırlanamadı: {}", e))?;
         std::fs::write(&path, json).map_err(|e| format!("Sync yazılamadı: {}", e))?;
         self.profile.data.settings.sync_snapshot_path = Some(path.clone());
         let _ = self.profile.save();
-        Ok(format!("Sync snapshot yazıldı: {}", path.display()))
+        Ok(format!(
+            "Sync snapshot yazıldı (SHA-256: {}…, parolalar dışlandı): {}",
+            &digest[..12],
+            path.display()
+        ))
     }
 
     pub fn import_sync_snapshot(&mut self) -> Result<String, String> {
@@ -982,12 +1141,130 @@ impl Browser {
             .unwrap_or_else(default_sync_snapshot_path);
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("Sync snapshot okunamadı: {}", e))?;
-        let imported: ProfileData =
+        let envelope: SyncSnapshotEnvelope =
             serde_json::from_str(&text).map_err(|e| format!("Sync JSON bozuk: {}", e))?;
-        self.merge_profile_data(imported);
+        let canonical_data = serde_json::to_vec(&envelope.data)
+            .map_err(|e| format!("Sync verisi doğrulanamadı: {}", e))?;
+        let actual_digest = crypto::sha256_hex(&canonical_data);
+        if actual_digest != envelope.sha256 {
+            return Err("Sync snapshot SHA-256 bütünlük doğrulaması başarısız!".to_string());
+        }
+        self.merge_profile_data(envelope.data);
         self.profile.data.settings.sync_snapshot_path = Some(path.clone());
         let _ = self.profile.save();
-        Ok(format!("Sync snapshot içe aktarıldı: {}", path.display()))
+        Ok(format!(
+            "Sync snapshot doğrulandı ve içe aktarıldı (SHA-256: {}…): {}",
+            &actual_digest[..12],
+            path.display()
+        ))
+    }
+
+    pub fn import_chrome_bookmarks_default(&mut self) -> Result<usize, String> {
+        let Some(path) = Self::chrome_bookmarks_path() else {
+            return Err("Chrome yer imi dosya yolu bulunamadı.".to_string());
+        };
+        if !path.exists() {
+            return Err(format!("Chrome Bookmarks dosyası bulunamadı: {}", path.display()));
+        }
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Chrome Bookmarks okunamadı: {e}"))?;
+        self.import_bookmarks_from_chrome_json(&content)
+    }
+
+    pub fn chrome_bookmarks_path() -> Option<PathBuf> {
+        #[cfg(target_os = "windows")]
+        {
+            return dirs::data_local_dir()
+                .map(|d| d.join("Google").join("Chrome").join("User Data").join("Default").join("Bookmarks"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return dirs::home_dir().map(|h| {
+                h.join("Library")
+                    .join("Application Support")
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Default")
+                    .join("Bookmarks")
+            });
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            return dirs::config_dir().map(|c| c.join("google-chrome").join("Default").join("Bookmarks"));
+        }
+    }
+
+    pub fn import_bookmarks_from_chrome_json(&mut self, json: &str) -> Result<usize, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("Chrome Bookmarks JSON bozuk: {e}"))?;
+        let mut collected = Vec::new();
+        if let Some(roots) = value.get("roots").and_then(|r| r.as_object()) {
+            for root in roots.values() {
+                Self::collect_chrome_bookmark_nodes(root, &mut collected);
+            }
+        }
+        let added = self.add_imported_bookmarks(collected);
+        Ok(added)
+    }
+
+    fn collect_chrome_bookmark_nodes(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+        if node.get("type").and_then(|t| t.as_str()) == Some("url") {
+            if let Some(url) = node.get("url").and_then(|u| u.as_str()) {
+                let title = node
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or(url)
+                    .to_string();
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    out.push((title, url.to_string()));
+                }
+            }
+        }
+        if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+            for child in children {
+                Self::collect_chrome_bookmark_nodes(child, out);
+            }
+        }
+    }
+
+    pub fn import_bookmarks_from_chrome_html(&mut self, html_text: &str) -> usize {
+        let dom = html::parse_html_simple(html_text);
+        let mut collected = Vec::new();
+        for anchor in dom.elements_by_tag("a") {
+            if let Some(el) = anchor.as_element() {
+                if let Some(href) = el.get_attr("href") {
+                    if href.starts_with("http://") || href.starts_with("https://") {
+                        let title = anchor.text_content().trim().to_string();
+                        let title = if title.is_empty() {
+                            href.to_string()
+                        } else {
+                            title
+                        };
+                        collected.push((title, href.to_string()));
+                    }
+                }
+            }
+        }
+        self.add_imported_bookmarks(collected)
+    }
+
+    fn add_imported_bookmarks(&mut self, items: Vec<(String, String)>) -> usize {
+        let mut added = 0;
+        let ts = now_secs();
+        for (title, url) in items {
+            if !self.profile.data.bookmarks.iter().any(|b| b.url == url) {
+                self.profile.data.bookmarks.push(Bookmark {
+                    title,
+                    url,
+                    created_at: ts,
+                });
+                added += 1;
+            }
+        }
+        if added > 0 {
+            let _ = self.profile.save();
+        }
+        added
     }
 
     pub fn set_find_query(&mut self, query: String) {
@@ -995,8 +1272,23 @@ impl Browser {
     }
 
     pub fn persist_session(&mut self) {
-        self.profile.data.session_tabs = self.tabs.clone();
-        self.profile.data.active_tab = self.active_tab;
+        // Gizli sekmelerin URL ve geçmişleri asla diske yazılmaz.
+        let normal_tabs: Vec<Tab> = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.incognito)
+            .cloned()
+            .collect();
+        let active_normal = if normal_tabs.is_empty() {
+            0
+        } else {
+            let active_id = self.active_tab_id();
+            active_id
+                .and_then(|id| normal_tabs.iter().position(|tab| tab.id == id))
+                .unwrap_or_else(|| self.active_tab.min(normal_tabs.len().saturating_sub(1)))
+        };
+        self.profile.data.session_tabs = normal_tabs;
+        self.profile.data.active_tab = active_normal;
         let _ = self.profile.save();
     }
 
@@ -1024,16 +1316,14 @@ impl Browser {
         }
     }
 
-    fn push_history_entry(&mut self, title: String, url: String) {
+    fn push_history_entry_for_tab(&mut self, tab_id: u32, title: String, url: String) {
         if url.trim().is_empty() {
             return;
         }
 
-        // Don't save history for incognito tabs
-        if let Some(tab) = self.active_tab() {
-            if tab.incognito {
-                return;
-            }
+        // Gizli sekmenin kendi incognito bayrağını kontrol et
+        if self.tab(tab_id).map(|tab| tab.incognito).unwrap_or(false) {
+            return;
         }
 
         if self
@@ -1063,7 +1353,9 @@ impl Browser {
     }
 
     fn merge_profile_data(&mut self, imported: ProfileData) {
-        self.profile.data.settings = imported.settings;
+        if self.profile.data.settings.user_profile.is_none() {
+            self.profile.data.settings.user_profile = imported.settings.user_profile;
+        }
         for bookmark in imported.bookmarks {
             if !self
                 .profile
@@ -1082,17 +1374,20 @@ impl Browser {
                 self.profile.data.history.push(history);
             }
         }
-        for password in imported.passwords {
-            if let Some(existing) =
-                self.profile.data.passwords.iter_mut().find(|item| {
-                    item.origin == password.origin && item.username == password.username
-                })
-            {
-                if password.updated_at >= existing.updated_at {
-                    *existing = password;
-                }
-            } else {
-                self.profile.data.passwords.push(password);
+        for download in imported.downloads {
+            if !self.profile.data.downloads.iter().any(|existing| {
+                existing.url == download.url && existing.started_at == download.started_at
+            }) {
+                self.profile.data.downloads.push(download);
+            }
+        }
+        for cookie in imported.cookies {
+            if !self.profile.data.cookies.iter().any(|existing| {
+                existing.name == cookie.name
+                    && existing.domain == cookie.domain
+                    && existing.path == cookie.path
+            }) {
+                self.profile.data.cookies.push(cookie);
             }
         }
         for extension in imported.extensions {
@@ -1107,8 +1402,14 @@ impl Browser {
             }
         }
         if !imported.session_tabs.is_empty() {
-            self.profile.data.session_tabs = imported.session_tabs;
-            self.profile.data.active_tab = imported.active_tab;
+            self.profile.data.session_tabs = imported
+                .session_tabs
+                .into_iter()
+                .filter(|t| !t.incognito)
+                .collect();
+            self.profile.data.active_tab = imported
+                .active_tab
+                .min(self.profile.data.session_tabs.len().saturating_sub(1));
         }
     }
 
@@ -1131,6 +1432,7 @@ impl Browser {
             "about:profile" => self.profile_html(),
             "about:search-engines" => self.search_engines_html(),
             "about:import-bookmarks" => self.import_bookmarks_html(),
+            "about:security" => self.security_html(),
             _ => self.error_page_html("Bilinmeyen about sayfası", url, "Bu iç sayfa bulunamadı."),
         }
     }
@@ -1589,38 +1891,55 @@ impl Browser {
         None
     }
 
+    fn internal_nav_script() -> &'static str {
+        r#"<script>
+document.addEventListener('click', function (e) {
+  var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+  if (!a) return;
+  var href = a.getAttribute('href') || '';
+  if (href.indexOf('about:') === 0 && window.ipc && window.ipc.postMessage) {
+    e.preventDefault();
+    window.ipc.postMessage(JSON.stringify({ kind: 'internal-nav', url: href }));
+  }
+}, true);
+</script>"#
+    }
+
     fn welcome_html(&self) -> String {
-        r#"
+        format!(
+            r#"
 <!DOCTYPE html>
 <html>
 <head>
     <title>OxiBrowser</title>
     <style>
-        body { font-family: Helvetica, Arial, sans-serif; margin: 36px; background: #f8fafc; color: #1f2937; }
-        .container { max-width: 760px; margin: 0 auto; background: white; padding: 28px; border: 1px solid #d7dee8; }
-        h1 { margin: 0 0 8px 0; color: #0f766e; font-size: 34px; }
-        p { font-size: 16px; line-height: 1.55; color: #334155; }
-        a { color: #2563eb; }
-        .feature { margin: 12px 0; padding: 12px 14px; border-left: 4px solid #0f766e; background: #f0fdfa; }
-        .feature h3 { margin: 0 0 5px 0; color: #115e59; font-size: 17px; }
-        code { color: #7c2d12; }
-        .shortcut { display: inline-block; background: #f1f3f4; padding: 2px 8px; border-radius: 4px; font-size: 13px; font-family: monospace; }
+        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 22px 28px; background: #f8fafc; color: #1f2937; }}
+        .container {{ max-width: 780px; margin: 0 auto; background: white; padding: 22px 26px; border: 1px solid #d7dee8; border-radius: 10px; }}
+        h1 {{ margin: 0 0 6px 0; color: #0f766e; font-size: 32px; }}
+        p {{ font-size: 15px; line-height: 1.55; color: #334155; }}
+        a {{ color: #0f766e; font-weight: 600; text-decoration: none; }}
+        a:hover {{ text-decoration: underline; }}
+        .feature {{ margin: 12px 0; padding: 12px 14px; border-left: 4px solid #0f766e; background: #f0fdfa; border-radius: 4px; }}
+        .feature h3 {{ margin: 0 0 5px 0; color: #115e59; font-size: 16px; }}
+        .shortcut {{ display: inline-block; background: #f1f5f9; border: 1px solid #cbd5e1; padding: 2px 7px; border-radius: 4px; font-size: 12px; font-family: monospace; }}
     </style>
 </head>
 <body>
     <div class="container">
         <h1>OxiBrowser</h1>
-        <p>Rust shell ve native WebView motoru ile Chrome-benzeri web tarayıcısı.</p>
-        <div class="feature"><h3>Gezinme</h3><p>URL bar, geri/ileri, yenileme, sekme, zoom, history ve session restore çalışır.</p></div>
-        <div class="feature"><h3>Sayfa motoru</h3><p>Modern web, JavaScript, formlar, cookies ve medya desteği Wry native WebView üzerinden gelir.</p></div>
-        <div class="feature"><h3>Gizli Mod</h3><p><span class="shortcut">Cmd/Ctrl + Shift + N</span> ile gizli sekme açın. Gizli sekmelerde geçmiş ve şifre kaydedilmez.</p></div>
-        <div class="feature"><h3>Chrome araçları</h3><p><a href="about:bookmarks">Yer imleri</a>, <a href="about:downloads">indirilenler</a>, <a href="about:passwords">şifreler</a>, <a href="about:sync">sync</a>, <a href="about:extensions">uzantılar</a> ve <a href="about:devtools">DevTools</a>.</p></div>
-        <p><a href="about:version">Sürüm bilgisi</a> · <a href="about:settings">Ayarlar</a></p>
+        <p>Rust kabuğu ve native WebView motoru ile geliştirilen Chrome-benzeri web tarayıcısı (MIT Lisansı).</p>
+        <div class="feature"><h3>Gezinme</h3><p>URL çubuğu, geri/ileri, yenileme, çoklu sekme, zoom, geçmiş ve oturum geri yükleme aktiftir.</p></div>
+        <div class="feature"><h3>Güvenlik ve Şifreleme</h3><p>TLS 1.2/1.3 (rustls + ring / WebView2), AES-256-GCM parola kasası (Windows DPAPI), SHA-256 bütünlük doğrulaması. <a href="about:security">Güvenlik ve TLS raporu</a></p></div>
+        <div class="feature"><h3>Gizli Mod</h3><p><span class="shortcut">Cmd/Ctrl + Shift + N</span> ile WebView InPrivate/gizli sekme açın. Gizli sekmelerde geçmiş, parola ve oturum diske yazılmaz.</p></div>
+        <div class="feature"><h3>Araçlar</h3><p><a href="about:bookmarks">Yer imleri</a> · <a href="about:downloads">İndirilenler</a> · <a href="about:passwords">Şifreler</a> · <a href="about:cookies">Cookie'ler</a> · <a href="about:sync">Sync</a> · <a href="about:extensions">Uzantılar</a> · <a href="about:devtools">DevTools</a></p></div>
+        <p><a href="about:profile">Profil</a> · <a href="about:settings">Ayarlar</a> · <a href="about:version">Sürüm bilgisi</a> · <a href="https://example.com">İnternet testi (example.com)</a></p>
     </div>
+    {script}
 </body>
 </html>
-"#
-        .to_string()
+"#,
+            script = Self::internal_nav_script()
+        )
     }
 
     fn history_html(&self) -> String {
@@ -1695,11 +2014,12 @@ impl Browser {
             <li><strong>Arama motoru</strong><small>{search}</small></li>
             <li><a href="about:search-engines">Arama motorunu değiştir</a><small>Google, Bing, DuckDuckGo, Yahoo</small></li>
             <li><strong>Session restore</strong><small>{restore}</small></li>
+            <li><a href="about:security">Güvenlik, TLS ve Şifreleme</a><small>TLS 1.2/1.3, AES-256-GCM, SHA-256 ve DPAPI öz-testi</small></li>
             <li><a href="about:bookmarks">Yer imleri</a><small>{bookmark_count} kayıtlı yer imi</small></li>
-            <li><a href="about:import-bookmarks">Chrome'dan yer imi içe aktar</a><small>Chrome bookmark JSON dosyasını yükle</small></li>
-            <li><a href="about:passwords">Şifre yöneticisi</a><small>{password_count} kayıtlı giriş</small></li>
-            <li><a href="about:cookies">Cookie yönetimi</a><small>{cookie_count} kayıtlı cookie</small></li>
-            <li><a href="about:sync">Sync snapshot</a><small>{sync_path}</small></li>
+            <li><a href="about:import-bookmarks">Chrome'dan yer imi içe aktar</a><small>Yerel Chrome Bookmarks JSON dosyasını oku</small></li>
+            <li><a href="about:passwords">Şifre yöneticisi</a><small>{password_count} AES-256-GCM şifreli giriş</small></li>
+            <li><a href="about:cookies">Cookie yönetimi</a><small>{cookie_count} WebView cookie kaydı</small></li>
+            <li><a href="about:sync">Sync snapshot</a><small>{sync_path} (SHA-256 doğrulamalı)</small></li>
             <li><a href="about:extensions">Uzantılar</a><small>Chrome Web Store linki ve yerel uzantı klasörü</small></li>
             <li><a href="about:devtools">DevTools</a><small>Cmd/Ctrl + Alt + I ile açılır</small></li>
             <li><strong>Profil dosyası</strong><small>{profile}</small></li>
@@ -1741,7 +2061,7 @@ impl Browser {
         );
         self.list_page_html(
             "Şifreler",
-            "Yerel profil kasasına kaydedilen giriş bilgileri",
+            "AES-256-GCM ile şifrelenip işletim sistemi anahtar korumasıyla (DPAPI / 0600) saklanan girişler",
             &items,
         )
     }
@@ -1856,9 +2176,10 @@ impl Browser {
         let mut color_buttons = String::new();
         for (color, name) in &colors {
             let hex = format!("#{}", &color[2..]);
+            let selected = hex.eq_ignore_ascii_case(&avatar_color);
             color_buttons.push_str(&format!(
-                r#"<a href="about:set-avatar-{}" style="display:inline-block;width:32px;height:32px;border-radius:50%;background:{};margin:4px;border:2px solid {};" title="{}"></a>"#,
-                color, hex, if *color == avatar_color { "#000" } else { "transparent" }, name
+                r#"<a href="about:set-avatar-{}" style="display:inline-block;width:32px;height:32px;border-radius:50%;background:{};margin:4px;border:3px solid {};" title="{}"></a>"#,
+                &color[2..], hex, if selected { "#0f172a" } else { "transparent" }, name
             ));
         }
         let items = format!(
@@ -1903,16 +2224,70 @@ impl Browser {
     }
 
     fn import_bookmarks_html(&self) -> String {
-        let items = r#"
-            <li><strong>Chrome'dan içe aktarma</strong><small>Chrome'da Yer İmleri Yöneticisi'ni açın → Yer imlerini dışa aktar → HTML dosyasını kaydedin.</small></li>
-            <li><strong>Desteklenen format</strong><small>Chrome bookmark HTML dosyası (bookmarks_*.html)</small></li>
-            <li><a href="about:import-trigger">İçe aktarmayı başlat</a><small>Dosya seçici açılır (macOS Finder)</small></li>
-            <li><strong>Not</strong><small>OxiBrowser şu an için yerel JSON sync dosyasından da içe aktarabilir. about:sync-import sayfasını kullanın.</small></li>
-        "#;
+        let path_hint = Self::chrome_bookmarks_path()
+            .map(|p| Self::escape_html(&p.display().to_string()))
+            .unwrap_or_else(|| "Bulunamadı".to_string());
+        let items = format!(
+            r#"
+            <li><strong>Kaynak dosya</strong><small>{path_hint}</small></li>
+            <li><a href="about:import-trigger">Chrome yer imlerini şimdi içe aktar</a><small>Yerel Chrome Bookmarks JSON dosyası salt-okunur okunur ve mevcut yer imleriyle birleştirilir.</small></li>
+            <li><strong>Durum</strong><small>{status}</small></li>
+            <li><strong>Not</strong><small>Taşınabilir profil yedekleri için <a href="about:sync">about:sync</a> sayfasını kullanabilirsiniz.</small></li>
+            "#,
+            path_hint = path_hint,
+            status = Self::escape_html(&self.status_message)
+        );
         self.list_page_html(
             "Chrome'dan İçe Aktar",
             "Chrome yer imlerini OxiBrowser'a aktarın",
-            items,
+            &items,
+        )
+    }
+
+    fn security_html(&self) -> String {
+        let caps = crypto::security_capabilities();
+        let sha_badge = if caps.sha256_self_test_ok {
+            "BAŞARILI"
+        } else {
+            "BAŞARISIZ"
+        };
+        let key_backend = Self::escape_html(self.profile.vault.key_backend());
+        let encrypted_count = self
+            .profile
+            .data
+            .passwords
+            .iter()
+            .filter(|c| VaultCipher::is_encrypted(&c.password))
+            .count();
+        let items = format!(
+            r#"
+            <li><strong>Rust ağ / TLS yığını</strong><small>{rust_tls}</small></li>
+            <li><strong>WebView TLS motoru</strong><small>{webview_tls}</small></li>
+            <li><strong>Parola şifreleme</strong><small>{vault_cipher} · Anahtar koruması: {key_backend} · Şifreli kayıt: {encrypted_count}/{total_pw}</small></li>
+            <li><strong>Özet / KDF algoritmaları</strong><small>{hash_alg}</small></li>
+            <li><strong>SHA-256 öz-testi (NIST &quot;{vec_in}&quot;)</strong><small>{sha_badge} · {digest}</small></li>
+            <li><strong>Gizli Mod izolasyonu</strong><small>wry .with_incognito(true) (Windows WebView2 InPrivate), geçmiş/parola/oturum diske yazılmaz.</small></li>
+            <li><strong>Sync bütünlüğü</strong><small>SHA-256 zarf doğrulamalı JSON snapshot; parolalar taşınabilir snapshot'a düz metin olarak eklenmez.</small></li>
+            <li><strong>Lisans</strong><small>{license} (LICENSE + THIRD_PARTY_NOTICES.md)</small></li>
+            <li><a href="https://example.com">Canlı HTTPS testi aç (example.com)</a><small>Yeşil kilit ikonu ve WebView2 TLS el sıkışmasını doğrulayın.</small></li>
+            <li><a href="about:welcome">Başlangıç sayfasına dön</a></li>
+            "#,
+            rust_tls = Self::escape_html(caps.rust_tls_stack),
+            webview_tls = Self::escape_html(caps.webview_tls_stack),
+            vault_cipher = Self::escape_html(caps.vault_cipher),
+            key_backend = key_backend,
+            encrypted_count = encrypted_count,
+            total_pw = self.profile.data.passwords.len(),
+            hash_alg = Self::escape_html(caps.hash_algorithms),
+            vec_in = Self::escape_html(caps.sha256_self_test_input),
+            sha_badge = sha_badge,
+            digest = Self::escape_html(&caps.sha256_self_test_digest),
+            license = Self::escape_html(caps.license)
+        );
+        self.list_page_html(
+            "Güvenlik, TLS ve Şifreleme",
+            "OxiBrowser kriptografik ve taşıma katmanı güvenlik özeti",
+            &items,
         )
     }
 
@@ -1928,10 +2303,11 @@ impl Browser {
         main {{ max-width: 920px; margin: 0 auto; padding: 36px 28px; }}
         h1 {{ margin: 0 0 6px; color: #111827; font-size: 32px; }}
         p {{ margin: 0 0 22px; color: #64748b; }}
-        ul {{ list-style: none; margin: 0; padding: 0; background: white; border: 1px solid #d7dee8; }}
+        ul {{ list-style: none; margin: 0; padding: 0; background: white; border: 1px solid #d7dee8; border-radius: 8px; overflow: hidden; }}
         li {{ padding: 14px 16px; border-bottom: 1px solid #e5e7eb; }}
         li:last-child {{ border-bottom: 0; }}
         a, strong {{ display: block; color: #0f766e; text-decoration: none; font-size: 15px; }}
+        a:hover {{ text-decoration: underline; }}
         small {{ display: block; margin-top: 5px; color: #64748b; word-break: break-all; }}
     </style>
 </head>
@@ -1941,12 +2317,14 @@ impl Browser {
         <p>{subtitle}</p>
         <ul>{items}</ul>
     </main>
+    {script}
 </body>
 </html>
 "#,
             title = Self::escape_html(title),
             subtitle = Self::escape_html(subtitle),
-            items = items
+            items = items,
+            script = Self::internal_nav_script()
         )
     }
 
@@ -1957,22 +2335,25 @@ impl Browser {
 <head>
     <title>OxiBrowser Sürüm</title>
     <style>
-        body {{ font-family: Helvetica, Arial, sans-serif; margin: 32px; color: #1f2937; }}
-        .box {{ max-width: 680px; border: 1px solid #d7dee8; padding: 24px; }}
+        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 32px; color: #1f2937; background: #f8fafc; }}
+        .box {{ max-width: 680px; border: 1px solid #d7dee8; padding: 24px; background: white; border-radius: 8px; }}
         h1 {{ margin-top: 0; color: #0f766e; }}
         p {{ line-height: 1.55; }}
+        a {{ color: #0f766e; font-weight: 600; text-decoration: none; }}
     </style>
 </head>
 <body>
     <div class="box">
         <h1>OxiBrowser {}</h1>
-        <p>Rust, winit, softbuffer, tiny-skia shell ve Wry native WebView ile çalışan Chrome-benzeri tarayıcı.</p>
-        <p><a href="about:welcome">Başlangıç sayfasına dön</a></p>
+        <p>Lisans: MIT · Rust, winit, softbuffer, tiny-skia kabuğu ve Wry native WebView motoru.</p>
+        <p><a href="about:security">Güvenlik, TLS ve SHA-256 durumu</a> · <a href="about:welcome">Başlangıç sayfasına dön</a></p>
     </div>
+    {}
 </body>
 </html>
 "#,
-            env!("CARGO_PKG_VERSION")
+            env!("CARGO_PKG_VERSION"),
+            Self::internal_nav_script()
         )
     }
 
@@ -1984,7 +2365,7 @@ impl Browser {
     <title>{title}</title>
     <style>
         body {{ font-family: Helvetica, Arial, sans-serif; margin: 32px; background: #fff7ed; color: #1f2937; }}
-        .box {{ max-width: 760px; background: white; border: 1px solid #fed7aa; padding: 24px; }}
+        .box {{ max-width: 760px; background: white; border: 1px solid #fed7aa; padding: 24px; border-radius: 8px; }}
         h1 {{ margin-top: 0; color: #c2410c; }}
         code {{ color: #7c2d12; }}
     </style>
@@ -1994,13 +2375,16 @@ impl Browser {
         <h1>{title}</h1>
         <p><code>{url}</code></p>
         <p>{message}</p>
+        <p><a href="about:welcome">Başlangıç sayfasına dön</a></p>
     </div>
+    {script}
 </body>
 </html>
 "#,
             title = Self::escape_html(title),
             url = Self::escape_html(url),
-            message = Self::escape_html(message)
+            message = Self::escape_html(message),
+            script = Self::internal_nav_script()
         )
     }
 
@@ -2023,10 +2407,46 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempProfileGuard {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempProfileGuard {
+        fn new(name: &str) -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "oxibrowser-test-{name}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("profile.json");
+            Self { dir, path }
+        }
+
+        fn browser(&self) -> Browser {
+            Browser::with_profile(ProfileStore::load_from_path(self.path.clone()))
+        }
+
+        fn sync_path(&self) -> PathBuf {
+            self.dir.join("profile-sync.json")
+        }
+    }
+
+    impl Drop for TempProfileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 
     #[test]
     fn about_navigation_updates_history() {
-        let mut browser = Browser::new();
+        let g = TempProfileGuard::new("about_nav");
+        let mut browser = g.browser();
         browser.new_tab("");
 
         browser.load_url_sync("about:welcome");
@@ -2041,7 +2461,8 @@ mod tests {
 
     #[test]
     fn link_hit_testing_resolves_relative_href() {
-        let mut browser = Browser::new();
+        let g = TempProfileGuard::new("link_hit");
+        let mut browser = g.browser();
         browser.new_tab("");
         browser.parse_and_render(
             r#"<html><body><p><a href="/docs">Docs</a></p></body></html>"#,
@@ -2066,7 +2487,8 @@ mod tests {
 
     #[test]
     fn stylesheet_is_reset_between_pages() {
-        let mut browser = Browser::new();
+        let g = TempProfileGuard::new("css_reset");
+        let mut browser = g.browser();
         browser.new_tab("");
         browser.parse_and_render(
             "<html><head><style>body { background: red; }</style></head><body>One</body></html>",
@@ -2080,7 +2502,8 @@ mod tests {
 
     #[test]
     fn canvas_background_prefers_body_over_html() {
-        let mut browser = Browser::new();
+        let g = TempProfileGuard::new("bg_body");
+        let mut browser = g.browser();
         browser.new_tab("");
         browser.parse_and_render(
             r#"
@@ -2100,7 +2523,8 @@ mod tests {
 
     #[test]
     fn canvas_background_uses_html_when_body_is_transparent() {
-        let mut browser = Browser::new();
+        let g = TempProfileGuard::new("bg_html");
+        let mut browser = g.browser();
         browser.new_tab("");
         browser.parse_and_render(
             r#"
@@ -2120,7 +2544,8 @@ mod tests {
 
     #[test]
     fn canvas_background_falls_back_to_white() {
-        let mut browser = Browser::new();
+        let g = TempProfileGuard::new("bg_white");
+        let mut browser = g.browser();
         browser.new_tab("");
         browser.parse_and_render("<html><body>Welcome</body></html>", "about:test");
 
@@ -2129,7 +2554,8 @@ mod tests {
 
     #[test]
     fn relayout_clamps_scroll_offset_to_new_viewport() {
-        let mut browser = Browser::new();
+        let g = TempProfileGuard::new("relayout");
+        let mut browser = g.browser();
         browser.new_tab("");
         browser.parse_and_render(
             r#"<html><body style="height: 1000px;">Tall page</body></html>"#,
@@ -2146,7 +2572,8 @@ mod tests {
 
     #[test]
     fn zoom_presets_step_like_chrome() {
-        let mut browser = Browser::new();
+        let g = TempProfileGuard::new("zoom");
+        let mut browser = g.browser();
         browser.new_tab("about:welcome");
 
         assert_eq!(browser.zoom_in(), 110);
@@ -2157,8 +2584,8 @@ mod tests {
 
     #[test]
     fn bookmark_toggle_dedupes_by_url() {
-        let mut browser = Browser::new();
-        browser.profile = temp_profile_store("bookmark_toggle");
+        let g = TempProfileGuard::new("bookmark");
+        let mut browser = g.browser();
         browser.new_tab("https://example.com");
 
         assert!(browser.toggle_bookmark_active());
@@ -2169,9 +2596,9 @@ mod tests {
 
     #[test]
     fn profile_store_loads_saved_json_and_falls_back_on_bad_json() {
-        let path = temp_profile_path("profile_store");
+        let g = TempProfileGuard::new("profile_store");
         let store = ProfileStore {
-            path: path.clone(),
+            path: g.path.clone(),
             data: ProfileData {
                 bookmarks: vec![Bookmark {
                     title: "Example".to_string(),
@@ -2180,21 +2607,22 @@ mod tests {
                 }],
                 ..ProfileData::default()
             },
+            vault: VaultCipher::load_or_create_for_profile(&g.path).unwrap(),
         };
         store.save().unwrap();
 
-        let loaded = ProfileStore::load_from_path(path.clone());
+        let loaded = ProfileStore::load_from_path(g.path.clone());
         assert_eq!(loaded.data.bookmarks.len(), 1);
 
-        std::fs::write(&path, "{not json").unwrap();
-        let fallback = ProfileStore::load_from_path(path);
+        std::fs::write(&g.path, "{not json").unwrap();
+        let fallback = ProfileStore::load_from_path(g.path.clone());
         assert!(fallback.data.bookmarks.is_empty());
     }
 
     #[test]
     fn restore_session_rehydrates_tabs_and_active_index() {
-        let mut browser = Browser::new();
-        browser.profile = temp_profile_store("session_restore");
+        let g = TempProfileGuard::new("session_restore");
+        let mut browser = g.browser();
         browser.profile.data.session_tabs = vec![
             test_tab(7, "https://one.example"),
             test_tab(8, "https://two.example"),
@@ -2210,85 +2638,160 @@ mod tests {
     }
 
     #[test]
-    fn password_manager_dedupes_by_origin_and_username() {
-        let mut browser = Browser::new();
-        browser.profile = temp_profile_store("password_manager");
+    fn password_manager_encrypts_at_rest_and_dedupes() {
+        let g = TempProfileGuard::new("password_enc");
+        let mut browser = g.browser();
 
         assert!(browser.save_password_for_url(
             "https://example.com/login",
             "kutay@example.com",
-            "one"
+            "SuperSecretOne"
         ));
         assert!(browser.save_password_for_url(
             "https://example.com/account",
             "kutay@example.com",
-            "two"
+            "SuperSecretTwo"
         ));
+
+        let raw_json = std::fs::read_to_string(&g.path).unwrap();
+        assert!(!raw_json.contains("SuperSecretTwo"));
+        assert!(raw_json.contains(crypto::ENC_PREFIX));
 
         let credentials = browser.credentials_for_url("https://example.com/dashboard");
         assert_eq!(credentials.len(), 1);
         assert_eq!(credentials[0].origin, "https://example.com");
-        assert_eq!(credentials[0].password, "two");
+        assert_eq!(credentials[0].password, "SuperSecretTwo");
         assert!(browser
             .credentials_for_url("https://other.example")
             .is_empty());
     }
 
     #[test]
-    fn sync_snapshot_round_trips_profile_data() {
-        let sync_path = temp_profile_path("sync_snapshot");
-        let mut source = Browser::new();
-        source.profile = temp_profile_store("sync_source");
+    fn password_manager_rejects_insecure_http_and_background_incognito() {
+        let g = TempProfileGuard::new("password_sec");
+        let mut browser = g.browser();
+        let normal_id = browser.new_tab("https://normal.example");
+        let incog_id = browser.new_incognito_tab("https://secret.example");
+
+        // İstemci HTTP (localhost dışı) reddedilmeli
+        assert!(!browser.save_password_for_tab(Some(normal_id), "http://insecure.example/login", "u", "p"));
+        // Gizli sekmeden gelen kayıt aktif sekme normal olsa bile reddedilmeli
+        browser.switch_to_tab_id(normal_id);
+        assert!(!browser.save_password_for_tab(Some(incog_id), "https://secret.example/login", "u", "p"));
+        // Localhost HTTP geliştirme amaçlı izinli
+        assert!(browser.save_password_for_tab(Some(normal_id), "http://localhost:3000/login", "dev", "pw"));
+    }
+
+    #[test]
+    fn incognito_tabs_are_excluded_from_persisted_session_and_history() {
+        let g = TempProfileGuard::new("incog_persist");
+        let mut browser = g.browser();
+        browser.new_tab("https://normal.example");
+        let incog_id = browser.new_incognito_tab("https://private.example");
+
+        browser.finish_tab_load(incog_id, "https://private.example/secret");
+        assert!(browser.profile.data.history.is_empty());
+
+        browser.persist_session();
+        let disk = std::fs::read_to_string(&g.path).unwrap();
+        assert!(!disk.contains("private.example"));
+        assert!(disk.contains("normal.example"));
+    }
+
+    #[test]
+    fn sync_snapshot_verifies_sha256_and_omits_passwords() {
+        let g = TempProfileGuard::new("sync_snapshot");
+        let sync_path = g.sync_path();
+        let mut source = g.browser();
         source.profile.data.settings.sync_snapshot_path = Some(sync_path.clone());
         source.profile.data.bookmarks.push(Bookmark {
             title: "Example".to_string(),
             url: "https://example.com".to_string(),
             created_at: 1,
         });
-        source.save_password_for_url("https://example.com/login", "user", "secret");
+        source.save_password_for_url("https://example.com/login", "user", "NeverExportMe");
 
         source.export_sync_snapshot().unwrap();
+        let exported_text = std::fs::read_to_string(&sync_path).unwrap();
+        assert!(!exported_text.contains("NeverExportMe"));
+        assert!(exported_text.contains("\"sha256\""));
 
-        let mut target = Browser::new();
-        target.profile = temp_profile_store("sync_target");
-        target.profile.data.settings.sync_snapshot_path = Some(sync_path);
+        let g2 = TempProfileGuard::new("sync_target");
+        let mut target = g2.browser();
+        target.profile.data.settings.sync_snapshot_path = Some(sync_path.clone());
         target.import_sync_snapshot().unwrap();
-
         assert_eq!(target.profile.data.bookmarks.len(), 1);
-        assert_eq!(target.credentials_for_url("https://example.com").len(), 1);
+        assert!(target.credentials_for_url("https://example.com").is_empty());
+
+        // Kurcalanmış snapshot SHA-256 doğrulamasında reddedilmeli
+        let tampered = exported_text.replace("https://example.com", "https://evil.example");
+        std::fs::write(&sync_path, tampered).unwrap();
+        assert!(target.import_sync_snapshot().is_err());
     }
 
     #[test]
-    fn chrome_tools_about_pages_are_available() {
-        let browser = Browser::new();
+    fn avatar_color_and_search_engine_navigation_work() {
+        let g = TempProfileGuard::new("avatar_search");
+        let mut browser = g.browser();
+        browser.new_tab("about:profile");
+
+        let _ = browser.plan_navigation("about:set-avatar-0xEA4335");
+        assert_eq!(browser.user_profile().avatar_color, 0xEA4335);
+
+        let _ = browser.plan_navigation("about:set-search-duckduckgo");
+        match browser.plan_navigation("rust webview") {
+            NavigationTarget::Url(u) => assert!(u.starts_with("https://duckduckgo.com/?q=")),
+            NavigationTarget::Html { .. } => panic!("Arama sorgusu URL'ye yönlenmeli"),
+        }
+    }
+
+    #[test]
+    fn chrome_bookmark_json_and_html_importers_work() {
+        let g = TempProfileGuard::new("bm_import");
+        let mut browser = g.browser();
+        let json = r#"{
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "children": [
+                        {"type": "url", "name": "Rust", "url": "https://www.rust-lang.org/"},
+                        {"type": "url", "name": "JS", "url": "javascript:alert(1)"}
+                    ]
+                }
+            }
+        }"#;
+        assert_eq!(browser.import_bookmarks_from_chrome_json(json).unwrap(), 1);
+        assert_eq!(
+            browser.import_bookmarks_from_chrome_html(
+                r#"<DL><DT><A HREF="https://example.org">Example</A></DT><DT><A HREF="https://www.rust-lang.org/">Dup</A></DT></DL>"#
+            ),
+            1
+        );
+        assert_eq!(browser.profile.data.bookmarks.len(), 2);
+    }
+
+    #[test]
+    fn chrome_tools_and_security_about_pages_are_available() {
+        let g = TempProfileGuard::new("about_pages");
+        let browser = g.browser();
 
         for url in [
             "about:passwords",
             "about:sync",
             "about:extensions",
             "about:devtools",
+            "about:security",
+            "about:profile",
+            "about:import-bookmarks",
         ] {
             match browser.navigation_target_for_url(url) {
                 NavigationTarget::Html { html, .. } => {
                     assert!(html.contains("<html>") || html.contains("<!DOCTYPE html>"));
+                    assert!(html.contains("internal-nav"));
                 }
                 NavigationTarget::Url(_) => panic!("{url} should be an internal page"),
             }
         }
-    }
-
-    fn temp_profile_store(name: &str) -> ProfileStore {
-        ProfileStore {
-            path: temp_profile_path(name),
-            data: ProfileData::default(),
-        }
-    }
-
-    fn temp_profile_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "oxibrowser-{name}-{}-profile.json",
-            std::process::id()
-        ))
     }
 
     fn test_tab(id: u32, url: &str) -> Tab {

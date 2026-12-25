@@ -166,6 +166,8 @@ impl<'a> CssParser<'a> {
         if self.remaining().starts_with("/*") {
             if let Some(end) = self.remaining().find("*/") {
                 self.pos += end + 2;
+            } else {
+                self.pos = self.input.len();
             }
         }
     }
@@ -305,6 +307,7 @@ impl<'a> CssParser<'a> {
 
         // Değeri oku
         let mut value_text = String::new();
+        let mut important = false;
         let mut depth = 0;
         loop {
             if self.pos >= self.input.len() {
@@ -321,13 +324,12 @@ impl<'a> CssParser<'a> {
             }
 
             if self.starts_with("!important") || self.starts_with("! important") {
-                // !important işaretini geç
+                important = true;
                 if self.starts_with("!important") {
                     self.pos += 10;
                 } else {
                     self.pos += 11;
                 }
-                // TODO: important flag'ini bildirime ekle
                 continue;
             }
 
@@ -352,7 +354,7 @@ impl<'a> CssParser<'a> {
         Some(Declaration {
             property,
             value,
-            important: false,
+            important,
         })
     }
 }
@@ -788,5 +790,18 @@ mod tests {
             declarations[1].value,
             CssDeclarationValue::Multiple(ref values) if values.len() == 2
         ));
+    }
+
+    #[test]
+    fn unclosed_comment_terminates_without_infinite_loop() {
+        let stylesheet = parse_css("body { color: black; } /* kapanmayan yorum");
+        assert_eq!(stylesheet.rules.len(), 1);
+    }
+
+    #[test]
+    fn parses_important_flag() {
+        let stylesheet = parse_css("p { color: red !important; font-size: 14px; }");
+        assert!(stylesheet.rules[0].declarations[0].important);
+        assert!(!stylesheet.rules[0].declarations[1].important);
     }
 }
