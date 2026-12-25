@@ -193,6 +193,7 @@ pub struct VaultLocker {
     active_cipher: Option<VaultCipher>,
     last_activity: Option<Instant>,
     failed_attempts: u32,
+    locked_until: Option<Instant>,
     kdf_iterations_override: Option<u32>,
 }
 
@@ -219,6 +220,7 @@ impl VaultLocker {
             active_cipher: None,
             last_activity: None,
             failed_attempts: 0,
+            locked_until: None,
             kdf_iterations_override,
         }
     }
@@ -298,18 +300,37 @@ impl VaultLocker {
         self.active_cipher = Some(VaultCipher::from_raw_key(*vault_key));
         self.last_activity = Some(Instant::now());
         self.failed_attempts = 0;
+        self.locked_until = None;
         Ok(())
     }
 
-    /// Ana parola ile kilitli kasayı açar.
+    /// Ana parola ile kilitli kasayı açar (5+ hatalı denemede artan soğuma süresi uygular).
     pub fn unlock(&mut self, master_password: &str) -> Result<(), String> {
         let Some(disk) = self.disk.as_ref() else {
             return Err("Kasa henüz oluşturulmamış".to_string());
         };
+        if let Some(until) = self.locked_until {
+            let now = Instant::now();
+            if now < until {
+                let remaining = until.duration_since(now).as_secs().max(1);
+                return Err(format!(
+                    "Çok fazla hatalı deneme — lütfen {remaining} sn bekleyin"
+                ));
+            }
+            self.locked_until = None;
+        }
         let vault_key = match unwrap_vault_key(disk, master_password) {
             Ok(vk) => vk,
             Err(_) => {
                 self.failed_attempts = self.failed_attempts.saturating_add(1);
+                if self.failed_attempts >= 5 {
+                    let backoff_secs = match self.failed_attempts {
+                        5 => 5,
+                        6 => 15,
+                        _ => 30,
+                    };
+                    self.locked_until = Some(Instant::now() + Duration::from_secs(backoff_secs));
+                }
                 return Err("Ana parola hatalı".to_string());
             }
         };
@@ -317,7 +338,16 @@ impl VaultLocker {
         self.active_cipher = Some(VaultCipher::from_raw_key(*vault_key));
         self.last_activity = Some(Instant::now());
         self.failed_attempts = 0;
+        self.locked_until = None;
         Ok(())
+    }
+
+    /// Testlerde soğuma süresini kontrol etmek için kalan saniyeyi döndürür.
+    pub fn lockout_remaining_secs(&self) -> u64 {
+        self.locked_until
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
     }
 
     /// Kasayı kilitler ve aktif anahtarı bellekte sıfırlar.
@@ -1229,5 +1259,29 @@ mod tests {
         assert_eq!(creds.len(), 1);
         assert_eq!(creds[0].username, "u1");
         assert!(locker.credentials_for_origin("http://insecure.example/login").is_empty());
+    }
+
+    #[test]
+    fn brute_force_backoff_blocks_unlock_after_five_failures() {
+        let guard = TempVaultGuard::new("backoff");
+        let mut locker = VaultLocker::load_from_path_with_kdf(guard.vault_path(), TEST_KDF_ITERS);
+        locker.initialize("DogruParola!2026", "DogruParola!2026").unwrap();
+        locker.lock();
+
+        for i in 1..=4 {
+            assert_eq!(locker.unlock("yanlis").unwrap_err(), "Ana parola hatalı");
+            assert_eq!(locker.failed_attempts(), i);
+            assert_eq!(locker.lockout_remaining_secs(), 0);
+        }
+
+        // 5. hatalı denemeden sonra soğuma süresi devreye girer.
+        assert_eq!(locker.unlock("yanlis").unwrap_err(), "Ana parola hatalı");
+        assert_eq!(locker.failed_attempts(), 5);
+        assert!(locker.locked_until.is_some());
+
+        // Doğru parola bile soğuma süresi dolmadan reddedilir.
+        let err = locker.unlock("DogruParola!2026").unwrap_err();
+        assert!(err.contains("Çok fazla hatalı deneme"));
+        assert!(!locker.is_unlocked());
     }
 }

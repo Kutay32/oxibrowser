@@ -1287,25 +1287,42 @@ impl Browser {
                 if !self.vault_locker.is_unlocked() {
                     Err("Aktarım için önce OxiVault kilidini açın.".to_string())
                 } else {
+                    let mut existing_keys: std::collections::HashSet<(String, String)> = self
+                        .vault_locker
+                        .list_entries("")
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|e| e.category == VaultCategory::Login)
+                        .map(|e| (e.origin.clone(), e.username.clone()))
+                        .collect();
                     let legacy_items = self.profile.data.passwords.clone();
                     let mut migrated = 0usize;
+                    let mut skipped = 0usize;
                     for item in legacy_items {
+                        let norm_origin =
+                            Self::origin_for_url(&item.origin).unwrap_or_else(|| item.origin.trim().to_string());
+                        let norm_user = item.username.trim().to_string();
+                        let dedupe_key = (norm_origin.clone(), norm_user.clone());
+                        if existing_keys.contains(&dedupe_key) {
+                            skipped += 1;
+                            continue;
+                        }
                         let aad = VaultCipher::credential_aad(&item.origin, &item.username);
                         let Ok((plain, _)) = self.profile.vault.decrypt_or_legacy(&item.password, &aad) else {
                             continue;
                         };
-                        let title = if item.origin.trim().is_empty() {
+                        let title = if norm_origin.is_empty() {
                             "Eski Giriş".to_string()
                         } else {
-                            item.origin.clone()
+                            norm_origin.clone()
                         };
                         if self
                             .vault_locker
                             .add_entry(
                                 &title,
                                 VaultCategory::Login,
-                                &item.origin,
-                                &item.username,
+                                &norm_origin,
+                                &norm_user,
                                 &plain,
                                 "Eski parola kasasından aktarıldı",
                                 vec!["aktarildi".to_string()],
@@ -1313,10 +1330,17 @@ impl Browser {
                             )
                             .is_ok()
                         {
+                            existing_keys.insert(dedupe_key);
                             migrated += 1;
                         }
                     }
-                    Ok(format!("{migrated} eski şifre OxiVault kasasına aktarıldı."))
+                    if skipped > 0 {
+                        Ok(format!(
+                            "{migrated} eski şifre aktarıldı ({skipped} mükerrer atlandı)."
+                        ))
+                    } else {
+                        Ok(format!("{migrated} eski şifre OxiVault kasasına aktarıldı."))
+                    }
                 }
             }
             "change-master" => {
@@ -3573,6 +3597,15 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        assert_eq!(browser.vault_locker.entry_count(), 1);
+
+        let msg_second = browser
+            .handle_vault_action(&crate::vault_locker::VaultActionPayload {
+                action: "migrate-legacy".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(msg_second.contains("mükerrer atlandı"));
         assert_eq!(browser.vault_locker.entry_count(), 1);
 
         let gen_msg = browser

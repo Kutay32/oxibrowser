@@ -24,6 +24,7 @@ const TOOLBAR_HEIGHT: f32 = 50.0;
 const CHROME_HEIGHT: f32 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + 1.0;
 const SCROLLBAR_WIDTH: f32 = 8.0;
 const SCROLL_EASE_SECONDS: f32 = 0.10;
+const MAX_VAULT_COPY_BYTES: usize = 8192;
 
 // Chrome hit region IDs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,6 +86,7 @@ impl BrowserUI {
             url_input: crate::url_input::UrlInputState::new(),
             pending_shortcuts: Arc::new(Mutex::new(Vec::new())),
             pending_vault_actions: Arc::new(Mutex::new(Vec::new())),
+            pending_copy_texts: Arc::new(Mutex::new(Vec::new())),
         };
 
         event_loop
@@ -118,7 +120,8 @@ struct BrowserApp {
     scale_factor: f64,
     url_input: crate::url_input::UrlInputState,
     pending_shortcuts: Arc<Mutex<Vec<String>>>,
-    pending_vault_actions: Arc<Mutex<Vec<(u32, serde_json::Value)>>>,
+    pending_vault_actions: Arc<Mutex<Vec<(u32, String, serde_json::Value)>>>,
+    pending_copy_texts: Arc<Mutex<Vec<(u32, String, String)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -717,6 +720,7 @@ impl ApplicationHandler for BrowserApp {
         self.drain_pending_internal_navs();
         self.drain_pending_shortcuts();
         self.drain_pending_vault_actions();
+        self.drain_pending_copy_texts();
         let auto_locked = {
             let mut browser = self.lock_browser();
             browser.vault_locker.check_auto_lock()
@@ -826,6 +830,7 @@ impl BrowserApp {
         let browser_for_ipc = self.ui.clone();
         let shortcuts_for_ipc = self.pending_shortcuts.clone();
         let vault_actions_for_ipc = self.pending_vault_actions.clone();
+        let copy_texts_for_ipc = self.pending_copy_texts.clone();
 
         let init_script = format!(
             "{}\n{}",
@@ -884,18 +889,26 @@ impl BrowserApp {
                         }
                     }
                     "vault-action" => {
-                        if is_internal_ipc_source(&source_url) {
+                        if is_internal_ipc_source(&source_url)
+                            && !source_url.trim().starts_with("file://")
+                        {
                             if let Some(payload) = message.payload {
                                 if let Ok(mut queue) = vault_actions_for_ipc.lock() {
-                                    queue.push((tab_id, payload));
+                                    queue.push((tab_id, source_url, payload));
                                 }
                             }
                         }
                     }
                     "copy-text" => {
-                        if is_internal_ipc_source(&source_url) {
+                        if is_internal_ipc_source(&source_url)
+                            && !source_url.trim().starts_with("file://")
+                        {
                             if let Some(text) = message.text {
-                                crate::win_focus::clipboard_set_text(&text);
+                                if text.len() <= MAX_VAULT_COPY_BYTES {
+                                    if let Ok(mut queue) = copy_texts_for_ipc.lock() {
+                                        queue.push((tab_id, source_url, text));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1329,7 +1342,7 @@ impl BrowserApp {
     }
 
     fn drain_pending_vault_actions(&mut self) {
-        let actions: Vec<(u32, serde_json::Value)> = match self.pending_vault_actions.lock() {
+        let actions: Vec<(u32, String, serde_json::Value)> = match self.pending_vault_actions.lock() {
             Ok(mut queue) => queue.drain(..).collect(),
             Err(_) => return,
         };
@@ -1340,7 +1353,14 @@ impl BrowserApp {
         let mut affected_tabs: Vec<u32> = Vec::new();
         {
             let mut browser = self.lock_browser();
-            for (tab_id, raw_payload) in actions {
+            for (tab_id, source_url, raw_payload) in actions {
+                let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                if !is_authorized_vault_ipc(&source_url, tab_url) {
+                    log::warn!(
+                        "Yetkisiz vault-action IPC reddedildi (tab={tab_id}, source={source_url}, tab_url={tab_url:?})"
+                    );
+                    continue;
+                }
                 if let Ok(payload) =
                     serde_json::from_value::<crate::vault_locker::VaultActionPayload>(raw_payload)
                 {
@@ -1377,6 +1397,31 @@ impl BrowserApp {
             }
         }
         self.request_redraw();
+    }
+
+    fn drain_pending_copy_texts(&mut self) {
+        let items: Vec<(u32, String, String)> = match self.pending_copy_texts.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        if items.is_empty() {
+            return;
+        }
+        for (tab_id, source_url, text) in items {
+            if text.len() > MAX_VAULT_COPY_BYTES {
+                continue;
+            }
+            let authorized = {
+                let browser = self.lock_browser();
+                let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                is_authorized_vault_ipc(&source_url, tab_url)
+            };
+            if authorized {
+                crate::win_focus::clipboard_set_text(&text);
+            } else {
+                log::warn!("Yetkisiz copy-text IPC reddedildi (tab={tab_id}, source={source_url})");
+            }
+        }
     }
 
     fn drain_pending_new_tabs(&mut self) {
@@ -1817,6 +1862,15 @@ fn is_internal_ipc_source(source_url: &str) -> bool {
         || trimmed.starts_with("about:")
         || trimmed.starts_with("data:")
         || trimmed.starts_with("file://")
+}
+
+/// `vault-action` ve `copy-text` IPC mesajları için katı yetki doğrulaması.
+/// `file://` ve dış kaynaklar reddedilir; aktif sekmenin gerçek URL'i `about:vault` olmalıdır.
+fn is_authorized_vault_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
+    let trimmed = source_url.trim();
+    tab_url == Some("about:vault")
+        && is_internal_ipc_source(trimmed)
+        && !trimmed.starts_with("file://")
 }
 
 fn parse_shortcut_action(action: &str) -> Option<&'static str> {
@@ -2882,6 +2936,18 @@ mod tests {
         assert!(is_internal_ipc_source("data:text/html,hi"));
         assert!(!is_internal_ipc_source("https://example.com"));
         assert!(!is_internal_ipc_source("http://evil.example/page"));
+    }
+
+    #[test]
+    fn authorized_vault_ipc_requires_about_vault_tab_and_blocks_file_origin() {
+        assert!(is_authorized_vault_ipc("", Some("about:vault")));
+        assert!(is_authorized_vault_ipc("about:blank", Some("about:vault")));
+        assert!(is_authorized_vault_ipc("data:text/html,ok", Some("about:vault")));
+        assert!(!is_authorized_vault_ipc("file:///C:/evil.html", Some("about:vault")));
+        assert!(!is_authorized_vault_ipc("https://evil.example", Some("about:vault")));
+        assert!(!is_authorized_vault_ipc("data:text/html,evil", Some("about:welcome")));
+        assert!(!is_authorized_vault_ipc("about:blank", Some("https://example.com")));
+        assert!(!is_authorized_vault_ipc("", None));
     }
 
     #[test]
