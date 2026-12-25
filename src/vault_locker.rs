@@ -713,22 +713,9 @@ impl VaultLocker {
     }
 
     fn save_disk(&self, disk: &VaultDiskData) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Kasa dizini oluşturulamadı: {e}"))?;
-            }
-        }
         let json = serde_json::to_string_pretty(disk)
             .map_err(|e| format!("Kasa JSON oluşturulamadı: {e}"))?;
-        std::fs::write(&self.path, json).map_err(|e| format!("Kasa kaydedilemedi: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            let _ = std::fs::set_permissions(&self.path, perms);
-        }
-        Ok(())
+        crate::crypto::write_file_atomic(&self.path, json.as_bytes(), true)
     }
 }
 

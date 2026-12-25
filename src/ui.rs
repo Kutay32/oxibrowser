@@ -5,6 +5,8 @@ use crate::icons;
 use crate::input::{
     extract_printable_text, sanitize_pasted_text, FocusTarget, ModifierFlags, ShortcutRateLimiter,
 };
+use crate::render::{fill_rounded_rect, fill_rounded_rect_top, fit_text_exact};
+use crate::shield::NavigationDecision;
 use crate::types::{Color, TextAlign};
 use serde::Deserialize;
 use softbuffer::Surface;
@@ -109,6 +111,8 @@ impl BrowserUI {
             pending_copy_texts: Arc::new(Mutex::new(Vec::new())),
             pending_webview_focus: Arc::new(Mutex::new(false)),
             pending_find_results: Arc::new(Mutex::new(None)),
+            pending_https_upgrades: Arc::new(Mutex::new(Vec::new())),
+            last_window_title: String::new(),
         };
 
         event_loop
@@ -153,6 +157,8 @@ struct BrowserApp {
     pending_copy_texts: Arc<Mutex<Vec<(u32, String, String)>>>,
     pending_webview_focus: Arc<Mutex<bool>>,
     pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
+    pending_https_upgrades: Arc<Mutex<Vec<(u32, String)>>>,
+    last_window_title: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -644,13 +650,25 @@ impl ApplicationHandler for BrowserApp {
 
                     // Find Bar odaklıyken tuş yönlendirmesi
                     if self.focus_target == FocusTarget::FindBar {
-                        match event.physical_key {
-                            PhysicalKey::Code(KeyCode::Escape) => {
+                        if primary && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyL)) {
+                            self.focus_url_bar_and_select_all();
+                            return;
+                        }
+                        if primary && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyF)) {
+                            self.open_find_bar();
+                            return;
+                        }
+                        match apply_text_edit_key(
+                            &mut self.find_bar.input,
+                            event.physical_key,
+                            mods,
+                            printable.as_deref(),
+                        ) {
+                            TextEditOutcome::Cancel => {
                                 self.close_find_bar();
                                 return;
                             }
-                            PhysicalKey::Code(KeyCode::Enter)
-                            | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+                            TextEditOutcome::Submit => {
                                 if is_shift {
                                     self.find_prev();
                                 } else {
@@ -658,103 +676,30 @@ impl ApplicationHandler for BrowserApp {
                                 }
                                 return;
                             }
-                            PhysicalKey::Code(KeyCode::Backspace) => {
-                                self.find_bar.input.backspace();
+                            TextEditOutcome::Modified => {
                                 let q = self.find_bar.query().to_string();
                                 self.lock_browser().set_find_query(q.clone());
                                 self.find_in_active_page(&q, false);
                                 return;
                             }
-                            PhysicalKey::Code(KeyCode::Delete) if !(primary && is_alt) => {
-                                self.find_bar.input.delete();
-                                let q = self.find_bar.query().to_string();
-                                self.lock_browser().set_find_query(q.clone());
-                                self.find_in_active_page(&q, false);
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::Space) if !primary => {
-                                self.find_bar.input.insert_str(" ");
-                                let q = self.find_bar.query().to_string();
-                                self.lock_browser().set_find_query(q.clone());
-                                self.find_in_active_page(&q, false);
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::Home) => {
-                                self.find_bar.input.move_home(is_shift);
+                            TextEditOutcome::CursorChanged => {
                                 self.request_redraw();
                                 return;
                             }
-                            PhysicalKey::Code(KeyCode::End) => {
-                                self.find_bar.input.move_end(is_shift);
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::ArrowLeft) if !primary && !is_alt => {
-                                self.find_bar.input.move_left(is_shift);
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::ArrowRight) if !primary && !is_alt => {
-                                self.find_bar.input.move_right(is_shift);
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyA) if primary => {
-                                self.find_bar.input.select_all();
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyC) if primary => {
-                                if let Some(sel) = self.find_bar.input.selected_text() {
-                                    crate::win_focus::clipboard_set_text(&sel);
-                                }
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyX) if primary => {
-                                if let Some(sel) = self.find_bar.input.selected_text() {
-                                    crate::win_focus::clipboard_set_text(&sel);
-                                    self.find_bar.input.delete_selection();
-                                    let q = self.find_bar.query().to_string();
-                                    self.lock_browser().set_find_query(q.clone());
-                                    self.find_in_active_page(&q, false);
-                                }
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyV) if primary => {
-                                if let Some(clip) = crate::win_focus::clipboard_get_text() {
-                                    let clean = sanitize_pasted_text(&clip);
-                                    self.find_bar.input.insert_str(&clean);
-                                    let q = self.find_bar.query().to_string();
-                                    self.lock_browser().set_find_query(q.clone());
-                                    self.find_in_active_page(&q, false);
-                                }
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyL) if primary => {
-                                self.focus_url_bar_and_select_all();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyF) if primary => {
-                                self.open_find_bar();
-                                return;
-                            }
-                            _ if !primary => {
-                                if let Some(text) = printable {
-                                    self.find_bar.input.insert_str(&text);
-                                    let q = self.find_bar.query().to_string();
-                                    self.lock_browser().set_find_query(q.clone());
-                                    self.find_in_active_page(&q, false);
-                                    return;
-                                }
-                            }
-                            _ => {}
+                            TextEditOutcome::Handled => return,
+                            TextEditOutcome::Unchanged => {}
                         }
                     }
 
                     // URL Bar odaklıyken düzenleme tuşları
                     if self.focus_target == FocusTarget::UrlBar {
-                        match event.physical_key {
-                            PhysicalKey::Code(KeyCode::Escape) => {
+                        match apply_text_edit_key(
+                            &mut self.url_input,
+                            event.physical_key,
+                            mods,
+                            printable.as_deref(),
+                        ) {
+                            TextEditOutcome::Cancel => {
                                 {
                                     let mut b = self.lock_browser();
                                     b.blur_url_bar();
@@ -765,8 +710,7 @@ impl ApplicationHandler for BrowserApp {
                                 self.request_redraw();
                                 return;
                             }
-                            PhysicalKey::Code(KeyCode::Enter)
-                            | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+                            TextEditOutcome::Submit => {
                                 let text = self.url_input.text.clone();
                                 {
                                     let mut b = self.lock_browser();
@@ -780,8 +724,7 @@ impl ApplicationHandler for BrowserApp {
                                 self.focus_active_webview();
                                 return;
                             }
-                            PhysicalKey::Code(KeyCode::Backspace) => {
-                                self.url_input.backspace();
+                            TextEditOutcome::Modified => {
                                 {
                                     let mut b = self.lock_browser();
                                     b.url_bar_text = self.url_input.text.clone();
@@ -790,96 +733,13 @@ impl ApplicationHandler for BrowserApp {
                                 self.request_redraw();
                                 return;
                             }
-                            PhysicalKey::Code(KeyCode::Delete) if !(primary && is_alt) => {
-                                self.url_input.delete();
-                                {
-                                    let mut b = self.lock_browser();
-                                    b.url_bar_text = self.url_input.text.clone();
-                                    b.url_bar_select_all = false;
-                                }
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::Space) if !primary => {
-                                self.url_input.insert_str(" ");
-                                {
-                                    let mut b = self.lock_browser();
-                                    b.url_bar_text = self.url_input.text.clone();
-                                    b.url_bar_select_all = false;
-                                }
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::Home) => {
-                                self.url_input.move_home(is_shift);
+                            TextEditOutcome::CursorChanged => {
                                 self.lock_browser().url_bar_select_all = false;
                                 self.request_redraw();
                                 return;
                             }
-                            PhysicalKey::Code(KeyCode::End) => {
-                                self.url_input.move_end(is_shift);
-                                self.lock_browser().url_bar_select_all = false;
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::ArrowLeft) if !primary && !is_alt => {
-                                self.url_input.move_left(is_shift);
-                                self.lock_browser().url_bar_select_all = false;
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::ArrowRight) if !primary && !is_alt => {
-                                self.url_input.move_right(is_shift);
-                                self.lock_browser().url_bar_select_all = false;
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyA) if primary => {
-                                self.url_input.select_all();
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyC) if primary => {
-                                if let Some(sel) = self.url_input.selected_text() {
-                                    crate::win_focus::clipboard_set_text(&sel);
-                                }
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyX) if primary => {
-                                if let Some(sel) = self.url_input.selected_text() {
-                                    crate::win_focus::clipboard_set_text(&sel);
-                                    self.url_input.delete_selection();
-                                    let mut b = self.lock_browser();
-                                    b.url_bar_text = self.url_input.text.clone();
-                                    b.url_bar_select_all = false;
-                                }
-                                self.request_redraw();
-                                return;
-                            }
-                            PhysicalKey::Code(KeyCode::KeyV) if primary => {
-                                if let Some(clip) = crate::win_focus::clipboard_get_text() {
-                                    let clean = sanitize_pasted_text(&clip);
-                                    self.url_input.insert_str(&clean);
-                                    let mut b = self.lock_browser();
-                                    b.url_bar_text = self.url_input.text.clone();
-                                    b.url_bar_select_all = false;
-                                }
-                                self.request_redraw();
-                                return;
-                            }
-                            _ if !primary => {
-                                if let Some(text) = printable {
-                                    self.url_input.insert_str(&text);
-                                    {
-                                        let mut b = self.lock_browser();
-                                        b.url_bar_text = self.url_input.text.clone();
-                                        b.url_bar_select_all = false;
-                                    }
-                                    self.request_redraw();
-                                    return;
-                                }
-                            }
-                            _ => {}
+                            TextEditOutcome::Handled => return,
+                            TextEditOutcome::Unchanged => {}
                         }
                     }
 
@@ -1034,6 +894,7 @@ impl ApplicationHandler for BrowserApp {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
+        self.drain_pending_https_upgrades();
         self.drain_pending_shortcuts();
         self.drain_pending_vault_actions();
         self.drain_pending_copy_texts();
@@ -1184,6 +1045,7 @@ impl BrowserApp {
         };
 
         let browser_for_nav = self.ui.clone();
+        let upgrades_for_nav = self.pending_https_upgrades.clone();
         let browser_for_title = self.ui.clone();
         let browser_for_load = self.ui.clone();
         let browser_for_new_window = self.ui.clone();
@@ -1310,7 +1172,24 @@ impl BrowserApp {
                     return false;
                 }
                 if let Ok(mut browser) = browser_for_nav.lock() {
-                    browser.mark_tab_loading(tab_id, &url);
+                    match browser.shield.evaluate_navigation(tab_id, &url) {
+                        NavigationDecision::Block { reason, host } => {
+                            browser.status_message = format!("OxiShield: {reason} ({host})");
+                            return false;
+                        }
+                        NavigationDecision::UpgradeHttps(https_url) => {
+                            browser.status_message =
+                                format!("OxiShield: HTTPS yükseltildi ({https_url})");
+                            browser.mark_tab_loading(tab_id, &https_url);
+                            if let Ok(mut queue) = upgrades_for_nav.lock() {
+                                queue.push((tab_id, https_url));
+                            }
+                            return false;
+                        }
+                        NavigationDecision::Allow => {
+                            browser.mark_tab_loading(tab_id, &url);
+                        }
+                    }
                 }
                 true
             })
@@ -1814,6 +1693,20 @@ impl BrowserApp {
         }
     }
 
+    fn drain_pending_https_upgrades(&mut self) {
+        let upgrades: Vec<(u32, String)> = match self.pending_https_upgrades.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        for (tab_id, https_url) in upgrades {
+            if https_url.starts_with("https://") {
+                if let Some(webview) = self.webviews.get(&tab_id) {
+                    let _ = webview.load_url(&https_url);
+                }
+            }
+        }
+    }
+
     fn drain_pending_find_results(&mut self) {
         let result = match self.pending_find_results.lock() {
             Ok(mut slot) => slot.take(),
@@ -1863,11 +1756,19 @@ impl BrowserApp {
     fn lock_vault_now(&mut self) {
         {
             let mut browser = self.lock_browser();
-            browser.vault_locker.lock();
-            browser.vault_generated_password.clear();
-            browser.vault_search_query.clear();
-            browser.vault_ui_feedback = Some((true, "OxiVault kilitlendi.".to_string()));
-            browser.status_message = "OxiVault kilitlendi.".to_string();
+            let was_unlocked = browser.vault_locker.is_unlocked();
+            let is_uninitialized = !browser.vault_locker.is_initialized();
+            if was_unlocked {
+                browser.vault_locker.lock();
+                browser.vault_generated_password.clear();
+                browser.vault_search_query.clear();
+                browser.vault_ui_feedback = Some((true, "OxiVault kilitlendi.".to_string()));
+                browser.status_message = "OxiVault kilitlendi.".to_string();
+            } else if is_uninitialized {
+                browser.status_message = "OxiVault henüz kurulmadı.".to_string();
+            } else {
+                browser.status_message = "OxiVault zaten kilitli.".to_string();
+            }
         }
         self.last_autofill_keys.clear();
         self.refresh_active_if_vault_page();
@@ -2010,9 +1911,8 @@ impl BrowserApp {
         else {
             return;
         };
-        let mut hinted = false;
         let (url, credentials) = {
-            let mut browser = self.lock_browser();
+            let browser = self.lock_browser();
             let Some(tab) = browser.tab(tab_id).cloned() else {
                 return;
             };
@@ -2020,26 +1920,14 @@ impl BrowserApp {
             if tab.incognito || !tab.url.starts_with("https://") {
                 return;
             }
-            let credentials = browser.credentials_for_url(&tab.url);
+            // Performans: Kullanıcı onayı yoksa AES-256-GCM decrypt çağırma.
+            // Kayıt ipucu zaten `refresh_autofill_banner` ile görsel banner'da gösteriliyor.
             if !browser.autofill.can_autofill(tab_id, &tab.url, tab.incognito) {
-                if !credentials.is_empty()
-                    && !browser.autofill.is_denied(tab_id, &tab.url)
-                    && browser.autofill.mark_hinted(tab_id, &tab.url)
-                {
-                    browser.status_message = format!(
-                        "Kayıtlı şifre var ({}) — doldurmak için Ctrl+Shift+A",
-                        credentials.len()
-                    );
-                    hinted = true;
-                }
-                (String::new(), Vec::new())
-            } else {
-                (tab.url, credentials)
+                return;
             }
+            let credentials = browser.credentials_for_url(&tab.url);
+            (tab.url, credentials)
         };
-        if hinted {
-            self.needs_redraw = true;
-        }
         if url.is_empty() {
             return;
         }
@@ -2199,26 +2087,19 @@ impl BrowserApp {
             )
         };
 
+        let has_active_webview = self.active_webview().is_some();
+        let has_page_pixmap = page_pixmap.is_some();
+        let chrome_px = (top_chrome * scale).ceil() as usize;
+
         let Some(pixmap) = &mut self.pixmap else {
             return;
         };
-        pixmap.fill(page_background.to_tiny_skia());
 
         let logical_width = width as f32 / scale;
-
-        // Page area background
         let page_area_top = (top_chrome * scale) as u32;
-        let page_area_h = (height as f32 - page_area_top as f32).max(0.0);
-        crate::render::fill_solid_rect(
-            pixmap,
-            0.0,
-            page_area_top as f32,
-            width as f32,
-            page_area_h,
-            page_background,
-        );
 
         if let Some(page_pixmap) = page_pixmap {
+            pixmap.fill(page_background.to_tiny_skia());
             blit_scrolled(
                 pixmap,
                 &page_pixmap,
@@ -2236,7 +2117,8 @@ impl BrowserApp {
                 max_scroll * scale,
                 scale,
             );
-        } else {
+        } else if !has_active_webview {
+            pixmap.fill(page_background.to_tiny_skia());
             draw_empty_page(pixmap, width, height, top_chrome, page_background, scale);
         }
         draw_chrome_shell(
@@ -2280,14 +2162,18 @@ impl BrowserApp {
             );
         }
 
-        if let Some(ref mut window) = self.window {
-            let mode_tag = if chrome.incognito { " [Gizli]" } else { "" };
-            let zoom_tag = if chrome.zoom_percent != DEFAULT_ZOOM_PERCENT {
-                format!(" ({}%)", chrome.zoom_percent)
-            } else {
-                String::new()
-            };
-            window.set_title(&format!("{} — OxiBrowser{}{}", chrome.title, mode_tag, zoom_tag));
+        let mode_tag = if chrome.incognito { " [Gizli]" } else { "" };
+        let zoom_tag = if chrome.zoom_percent != DEFAULT_ZOOM_PERCENT {
+            format!(" ({}%)", chrome.zoom_percent)
+        } else {
+            String::new()
+        };
+        let next_title = format!("{} — OxiBrowser{}{}", chrome.title, mode_tag, zoom_tag);
+        if next_title != self.last_window_title {
+            if let Some(ref mut window) = self.window {
+                window.set_title(&next_title);
+                self.last_window_title = next_title;
+            }
         }
 
         // softbuffer: draw to screen
@@ -2295,16 +2181,13 @@ impl BrowserApp {
             if let Ok(mut buffer) = surface.buffer_mut() {
                 let buf_w = buffer.width().get() as usize;
                 let buf_h = buffer.height().get() as usize;
-                for y in 0..buf_h.min(height as usize) {
-                    for x in 0..buf_w.min(width as usize) {
-                        if let Some(p) = pixmap.pixel(x as u32, y as u32) {
-                            let idx = y * buf_w + x;
-                            buffer[idx] = (p.blue() as u32)
-                                | ((p.green() as u32) << 8)
-                                | ((p.red() as u32) << 16);
-                        }
-                    }
-                }
+                let max_rows = buf_h.min(height as usize);
+                let rows_to_blit = if has_active_webview && !has_page_pixmap {
+                    max_rows.min(chrome_px)
+                } else {
+                    max_rows
+                };
+                blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, buf_w, rows_to_blit);
                 let _ = buffer.present();
             }
         }
@@ -2418,22 +2301,170 @@ fn download_target_for_url(url: &str, suggested: &Path) -> PathBuf {
     downloads_dir.join(sanitize_filename(&name))
 }
 
-fn sanitize_filename(name: &str) -> String {
-    let clean: String = name
-        .chars()
-        .map(|ch| match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            _ => ch,
-        })
-        .collect();
-    if clean.trim().is_empty() {
-        "download".to_string()
-    } else {
-        clean
+pub(crate) fn blit_pixmap_rows_to_xrgb(src: &Pixmap, dst: &mut [u32], dst_w: usize, rows: usize) {
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    if dst_w == 0 || src_w == 0 || src_h == 0 || rows == 0 {
+        return;
+    }
+    let copy_w = src_w.min(dst_w);
+    let copy_h = src_h.min(rows);
+    let src_data = src.data();
+    let src_stride = src_w * 4;
+    for y in 0..copy_h {
+        let src_row_start = y * src_stride;
+        let dst_row_start = y * dst_w;
+        if dst_row_start + copy_w > dst.len() {
+            break;
+        }
+        let src_row = &src_data[src_row_start..src_row_start + copy_w * 4];
+        let dst_row = &mut dst[dst_row_start..dst_row_start + copy_w];
+        for (px, out) in src_row.chunks_exact(4).zip(dst_row.iter_mut()) {
+            *out = u32::from(px[2]) | (u32::from(px[1]) << 8) | (u32::from(px[0]) << 16);
+        }
     }
 }
 
-fn js_string(text: &str) -> String {
+enum TextEditOutcome {
+    Unchanged,
+    Handled,
+    CursorChanged,
+    Modified,
+    Submit,
+    Cancel,
+}
+
+fn apply_text_edit_key(
+    input: &mut crate::url_input::UrlInputState,
+    physical_key: PhysicalKey,
+    mods: ModifierFlags,
+    printable: Option<&str>,
+) -> TextEditOutcome {
+    let primary = mods.is_shortcut_primary();
+    let is_alt = mods.alt;
+    let is_shift = mods.shift;
+    match physical_key {
+        PhysicalKey::Code(KeyCode::Escape) => TextEditOutcome::Cancel,
+        PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+            TextEditOutcome::Submit
+        }
+        PhysicalKey::Code(KeyCode::Backspace) => {
+            input.backspace();
+            TextEditOutcome::Modified
+        }
+        PhysicalKey::Code(KeyCode::Delete) if !(primary && is_alt) => {
+            input.delete();
+            TextEditOutcome::Modified
+        }
+        PhysicalKey::Code(KeyCode::Space) if !primary => {
+            input.insert_str(" ");
+            TextEditOutcome::Modified
+        }
+        PhysicalKey::Code(KeyCode::Home) => {
+            input.move_home(is_shift);
+            TextEditOutcome::CursorChanged
+        }
+        PhysicalKey::Code(KeyCode::End) => {
+            input.move_end(is_shift);
+            TextEditOutcome::CursorChanged
+        }
+        PhysicalKey::Code(KeyCode::ArrowLeft) if !primary && !is_alt => {
+            input.move_left(is_shift);
+            TextEditOutcome::CursorChanged
+        }
+        PhysicalKey::Code(KeyCode::ArrowRight) if !primary && !is_alt => {
+            input.move_right(is_shift);
+            TextEditOutcome::CursorChanged
+        }
+        PhysicalKey::Code(KeyCode::KeyA) if primary => {
+            input.select_all();
+            TextEditOutcome::CursorChanged
+        }
+        PhysicalKey::Code(KeyCode::KeyC) if primary => {
+            if let Some(sel) = input.selected_text() {
+                crate::win_focus::clipboard_set_text(&sel);
+            }
+            TextEditOutcome::Handled
+        }
+        PhysicalKey::Code(KeyCode::KeyX) if primary => {
+            if let Some(sel) = input.selected_text() {
+                crate::win_focus::clipboard_set_text(&sel);
+                input.delete_selection();
+                TextEditOutcome::Modified
+            } else {
+                TextEditOutcome::Handled
+            }
+        }
+        PhysicalKey::Code(KeyCode::KeyV) if primary => {
+            if let Some(clip) = crate::win_focus::clipboard_get_text() {
+                let clean = sanitize_pasted_text(&clip);
+                input.insert_str(&clean);
+                TextEditOutcome::Modified
+            } else {
+                TextEditOutcome::Handled
+            }
+        }
+        _ if !primary => {
+            if let Some(text) = printable {
+                input.insert_str(text);
+                TextEditOutcome::Modified
+            } else {
+                TextEditOutcome::Unchanged
+            }
+        }
+        _ => TextEditOutcome::Unchanged,
+    }
+}
+
+pub fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_ascii_control() => '_',
+            _ => ch,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "download".to_string();
+    }
+    let truncated: String = trimmed.chars().take(180).collect();
+    let stem = truncated.split('.').next().unwrap_or("").trim_end();
+    let stem_upper = stem.to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_windows_reserved {
+        format!("_{truncated}")
+    } else {
+        truncated
+    }
+}
+
+pub fn js_string(text: &str) -> String {
     let mut out = String::from("\"");
     for ch in text.chars() {
         match ch {
@@ -2452,7 +2483,7 @@ fn js_string(text: &str) -> String {
     out
 }
 
-fn is_internal_ipc_source(source_url: &str) -> bool {
+pub fn is_internal_ipc_source(source_url: &str) -> bool {
     let trimmed = source_url.trim();
     trimmed.is_empty()
         || trimmed == "about:blank"
@@ -2463,14 +2494,14 @@ fn is_internal_ipc_source(source_url: &str) -> bool {
 
 /// `vault-action` ve `copy-text` IPC mesajları için katı yetki doğrulaması.
 /// `file://` ve dış kaynaklar reddedilir; aktif sekmenin gerçek URL'i `about:vault` olmalıdır.
-fn is_authorized_vault_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
+pub fn is_authorized_vault_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
     let trimmed = source_url.trim();
     tab_url == Some("about:vault")
         && is_internal_ipc_source(trimmed)
         && !trimmed.starts_with("file://")
 }
 
-fn parse_shortcut_action(action: &str) -> Option<&'static str> {
+pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
     match action {
         "incognito-tab" => Some("incognito-tab"),
         "focus-url" => Some("focus-url"),
@@ -2584,7 +2615,7 @@ fn password_capture_script() -> &'static str {
 "#
 }
 
-fn password_autofill_script(username: &str, password: &str) -> String {
+pub fn password_autofill_script(username: &str, password: &str) -> String {
     format!(
         r#"
 (function () {{
@@ -2706,7 +2737,7 @@ fn draw_chrome_shell(
     // Show hovered link URL at bottom
     if let Some(link_url) = hovered_link_url {
         if !link_url.is_empty() {
-            let label = fit_text(link_url, logical_width - 28.0, 10.0);
+            let label = fit_text_exact(link_url, 10.0, logical_width - 28.0);
             crate::render::draw_ui_text(
                 pixmap,
                 &label,
@@ -2807,7 +2838,7 @@ fn draw_tab_strip(
 
         // Tab title
         let title_max_w = tab_w - 52.0 * scale;
-        let tab_title = fit_text(&tab_info.title, title_max_w / scale, 12.0);
+        let tab_title = fit_text_exact(&tab_info.title, 12.0, title_max_w / scale);
         let title_color = if is_active {
             Color::new(32, 33, 36, 255)
         } else {
@@ -2988,7 +3019,7 @@ fn draw_toolbar(
     let text_y = y + 18.0 * scale;
     let max_text_w = (address_w - 110.0 * scale).max(0.0);
     let font_px = 13.0 * scale;
-    let url_text = fit_text(url_display, max_text_w / scale, 13.0);
+    let url_text = fit_text_exact(url_display, 13.0, max_text_w / scale);
 
     // Selection highlight behind text when focused
     if chrome.url_bar_focused {
@@ -3239,104 +3270,6 @@ fn draw_nav_button(pixmap: &mut Pixmap, x: f32, y: f32, icon: &str, enabled: boo
     icons::draw_icon(pixmap, icon, x + 7.0 * scale, y + 7.0 * scale, 16.0 * scale, fg);
 }
 
-fn fill_rounded_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    radius: f32,
-    color: Color,
-) {
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-
-    let radius = radius.min(width / 2.0).min(height / 2.0).max(0.0);
-    if radius <= 0.0 {
-        crate::render::fill_solid_rect(pixmap, x, y, width, height, color);
-        return;
-    }
-
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(
-        (color.r * 255.0) as u8,
-        (color.g * 255.0) as u8,
-        (color.b * 255.0) as u8,
-        (color.a * 255.0) as u8,
-    );
-
-    let mut path = PathBuilder::new();
-    path.move_to(x + radius, y);
-    path.line_to(x + width - radius, y);
-    path.quad_to(x + width, y, x + width, y + radius);
-    path.line_to(x + width, y + height - radius);
-    path.quad_to(x + width, y + height, x + width - radius, y + height);
-    path.line_to(x + radius, y + height);
-    path.quad_to(x, y + height, x, y + height - radius);
-    path.line_to(x, y + radius);
-    path.quad_to(x, y, x + radius, y);
-    path.close();
-
-    if let Some(path) = path.finish() {
-        pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
-fn fill_rounded_rect_top(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    radius: f32,
-    color: Color,
-) {
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-
-    let radius = radius.min(width / 2.0).min(height).max(0.0);
-    if radius <= 0.0 {
-        crate::render::fill_solid_rect(pixmap, x, y, width, height, color);
-        return;
-    }
-
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(
-        (color.r * 255.0) as u8,
-        (color.g * 255.0) as u8,
-        (color.b * 255.0) as u8,
-        (color.a * 255.0) as u8,
-    );
-
-    let mut path = PathBuilder::new();
-    path.move_to(x + radius, y);
-    path.line_to(x + width - radius, y);
-    path.quad_to(x + width, y, x + width, y + radius);
-    path.line_to(x + width, y + height);
-    path.line_to(x, y + height);
-    path.line_to(x, y + radius);
-    path.quad_to(x, y, x + radius, y);
-    path.close();
-
-    if let Some(path) = path.finish() {
-        pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
 fn draw_rounded_rect_border(
     pixmap: &mut Pixmap,
     x: f32,
@@ -3557,19 +3490,6 @@ fn hit_test(
     None
 }
 
-fn fit_text(text: &str, max_width: f32, font_size: f32) -> String {
-    let max_chars = (max_width / (font_size * 0.55).max(1.0)).floor().max(4.0) as usize;
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-
-    let keep = max_chars.saturating_sub(3).max(1);
-    let mut fitted: String = text.chars().take(keep).collect();
-    fitted.push_str("...");
-    fitted
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3720,6 +3640,48 @@ mod tests {
     fn sanitize_filename_strips_windows_reserved_chars() {
         assert_eq!(sanitize_filename("a/b\\c:d*e?f\"g<h>i|j.pdf"), "a_b_c_d_e_f_g_h_i_j.pdf");
         assert_eq!(sanitize_filename("   "), "download");
+        assert_eq!(sanitize_filename("."), "download");
+        assert_eq!(sanitize_filename(".."), "download");
+        assert_eq!(sanitize_filename("..."), "download");
+        assert_eq!(sanitize_filename("CON"), "_CON");
+        assert_eq!(sanitize_filename("con.txt"), "_con.txt");
+        assert_eq!(sanitize_filename("CON .txt"), "_CON .txt");
+        assert_eq!(sanitize_filename("nul .doc"), "_nul .doc");
+        assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_filename("LPT9.log"), "_LPT9.log");
+        assert_eq!(sanitize_filename("file\x00\x1f\x7fname.bin"), "file___name.bin");
+        assert_eq!(sanitize_filename("../../etc/passwd"), "_.._etc_passwd");
+    }
+
+    #[test]
+    fn sanitize_filename_truncates_utf8_safely() {
+        let long = "ş".repeat(250);
+        let out = sanitize_filename(&long);
+        assert_eq!(out.chars().count(), 180);
+    }
+
+    #[test]
+    fn blit_pixmap_rows_to_xrgb_packs_rgb_and_respects_row_limit() {
+        let mut src = Pixmap::new(3, 3).unwrap();
+        // Set pixel (0,0) = (R=0x11, G=0x22, B=0x33, A=0xFF)
+        let data = src.data_mut();
+        data[0] = 0x11;
+        data[1] = 0x22;
+        data[2] = 0x33;
+        data[3] = 0xFF;
+        // Set pixel (0,2) = (R=0xAA, G=0xBB, B=0xCC, A=0xFF)
+        let row2 = 2 * 3 * 4;
+        data[row2] = 0xAA;
+        data[row2 + 1] = 0xBB;
+        data[row2 + 2] = 0xCC;
+        data[row2 + 3] = 0xFF;
+
+        let mut dst = vec![0xDEADBEEFu32; 4 * 3];
+        blit_pixmap_rows_to_xrgb(&src, &mut dst, 4, 2);
+
+        assert_eq!(dst[0], 0x00112233);
+        // Row 2 was excluded by `rows = 2`
+        assert_eq!(dst[2 * 4], 0xDEADBEEF);
     }
 
     #[test]

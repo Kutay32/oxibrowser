@@ -17,6 +17,7 @@ pub mod net;
 pub mod page_styles;
 pub mod platform;
 pub mod render;
+pub mod shield;
 pub mod style;
 pub mod types;
 pub mod ui;

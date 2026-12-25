@@ -13,7 +13,10 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const ENC_PREFIX: &str = "enc:v1:";
 pub const DPAPI_KEY_PREFIX: &str = "dpapi:v1:";
@@ -195,15 +198,89 @@ pub fn key_path_for_profile(profile_path: &Path) -> PathBuf {
     profile_path.with_file_name(VAULT_KEY_FILENAME)
 }
 
-fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|e| format!("Kasa anahtarı yazılamadı: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o600);
-        let _ = std::fs::set_permissions(path, perms);
+/// Dosyayı kardeş geçici dosyaya yazıp atomik olarak hedef konuma taşır.
+/// `secret == true` ve Unix platformlarında izinler `0o600` olarak ayarlanır.
+pub fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Hedef dizin oluşturulamadı: {e}"))?;
+        }
     }
-    Ok(())
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("Geçici dosya oluşturulamadı: {e}"))?;
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        let _ = secret;
+        file.write_all(bytes)
+            .map_err(|e| format!("Geçici dosyaya yazılamadı: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Geçici dosya diske eşzamanlanamadı: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            #[cfg(windows)]
+            {
+                // Windows'ta hedef dosya zaten varsa bazı FS'lerde rename hata verebilir.
+                // Hedefi yedekleyip taşı; başarısız olursa yedeği geri koy.
+                let backup_path =
+                    path.with_file_name(format!(".{file_name}.bak-{}-{seq}", std::process::id()));
+                let had_existing = path.exists();
+                if had_existing {
+                    let _ = std::fs::remove_file(&backup_path);
+                    if std::fs::rename(path, &backup_path).is_err() {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(format!("Atomik dosya değişimi başarısız: {rename_err}"));
+                    }
+                }
+                match std::fs::rename(&tmp_path, path) {
+                    Ok(()) => {
+                        if had_existing {
+                            let _ = std::fs::remove_file(&backup_path);
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        if had_existing {
+                            let _ = std::fs::rename(&backup_path, path);
+                        }
+                        let _ = std::fs::remove_file(&tmp_path);
+                        Err(format!("Atomik dosya değişimi başarısız: {e}"))
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(format!("Atomik dosya değişimi başarısız: {rename_err}"))
+            }
+        }
+    }
+}
+
+fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file_atomic(path, bytes, true)
 }
 
 #[cfg(windows)]
@@ -474,6 +551,34 @@ mod tests {
 
         let c2 = VaultCipher::load_or_create_for_profile(&profile_path).unwrap();
         assert_eq!(c2.decrypt(&enc, &aad).unwrap(), "dpapi-secret");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_atomic_creates_and_replaces_without_leftover_tmp() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-atomic-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = dir.join("data.json");
+
+        write_file_atomic(&target, b"first-version", true).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first-version");
+
+        write_file_atomic(&target, b"second-version", false).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-version");
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["data.json"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
