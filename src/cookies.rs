@@ -468,13 +468,23 @@ pub fn domain_summary(cookies: &[CookieItem]) -> Vec<(String, usize)> {
     summary
 }
 
+pub fn same_cookie_domain(cookie_domain: &str, domain: &str) -> bool {
+    !domain.trim().is_empty() && cookie_domain.trim().eq_ignore_ascii_case(domain.trim())
+}
+
+pub fn verified_removals(attempted: &[CookieItem], remaining: &[CookieItem]) -> usize {
+    attempted.iter().filter(|old| !remaining.iter().any(|c| {
+        same_cookie_domain(&old.domain, &c.domain) && old.name == c.name && old.path == c.path
+    })).count()
+}
+
 pub fn remove_by_domain(cookies: &mut Vec<CookieItem>, domain: &str) -> usize {
     let target = domain.trim().to_ascii_lowercase();
     if target.is_empty() {
         return 0;
     }
     let before = cookies.len();
-    cookies.retain(|c| c.domain.trim().to_ascii_lowercase() != target);
+    cookies.retain(|c| !same_cookie_domain(&c.domain, &target));
     before - cookies.len()
 }
 
@@ -615,6 +625,15 @@ mod tests {
                 ("beta.org".to_string(), 1),
             ]
         );
+    }
+
+    #[test]
+    fn deletion_counts_only_confirmed_cookie_keys() {
+        let a = cookie("a", "", "site.test", None);
+        let b = cookie("b", "", "SITE.test", None);
+        let other = cookie("a", "", "sub.site.test", None);
+        assert_eq!(verified_removals(&[a,b.clone()], &[b,other]), 1);
+        assert!(!same_cookie_domain("sub.site.test", "site.test"));
     }
 
     #[test]

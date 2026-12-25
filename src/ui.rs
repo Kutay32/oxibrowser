@@ -15,7 +15,7 @@ use crate::render::{fill_rounded_rect, fill_rounded_rect_top, fit_text_exact, st
 use crate::shield::NavigationDecision;
 use crate::tab_drag::{self, TabDragState};
 use crate::tab_groups::{
-    self, EaseAnim, SplitViewState, TabGroupColor, TabGroupRegistry, VERTICAL_SIDEBAR_WIDTH,
+    EaseAnim, SplitViewState, TabGroupColor, TabGroupRegistry, VERTICAL_SIDEBAR_WIDTH,
 };
 use crate::theme::ThemePalette;
 use crate::types::{Color, TextAlign};
@@ -94,9 +94,10 @@ impl BrowserUI {
 
     pub fn run(&mut self) -> Result<(), String> {
         let event_loop =
-            EventLoop::new().map_err(|e| format!("Event loop oluşturulamadı: {}", e))?;
+            EventLoop::<accesskit::ActionRequest>::with_user_event().build()
+                .map_err(|e| format!("Event loop oluşturulamadı: {}", e))?;
 
-        let (profile_dir, hw_profile, dns_provider, ubol_enabled, cookie_policy) = self
+        let (profile_dir, hw_profile, dns_provider, ubol_enabled, cookie_policy, initial_exts) = self
             .browser
             .lock()
             .map(|b| {
@@ -106,6 +107,7 @@ impl BrowserUI {
                     b.profile.data.settings.dns_provider,
                     b.profile.data.settings.adblock_ubol_enabled,
                     b.profile.data.settings.cookie_policy,
+                    b.profile.data.extensions.clone(),
                 )
             })
             .unwrap_or_else(|_| {
@@ -115,6 +117,7 @@ impl BrowserUI {
                     crate::dns::DnsProvider::Cloudflare,
                     true,
                     crate::cookies::CookiePolicyMode::StandardBlockTrackers,
+                    Vec::new(),
                 )
             });
 
@@ -125,16 +128,22 @@ impl BrowserUI {
             cookie_policy != crate::cookies::CookiePolicyMode::AllowAll,
         );
         let launch_hw_args = crate::hw_accel::build_browser_launch_args(hw_profile, dns_provider);
-        let active_extensions_dir =
-            crate::adblock::sync_active_extensions_dir(&profile_dir, ubol_enabled);
+        let active_extensions_dir = crate::extensions::sync_all_active_extensions(
+            &profile_dir,
+            ubol_enabled,
+            &initial_exts,
+        );
         let web_context = wry::WebContext::new(Some(webview_data_dir));
         let pending_ubol_result: Arc<
             Mutex<Option<Result<crate::adblock::UbolMetadata, String>>>,
         > = Arc::new(Mutex::new(None));
+        let pending_cws_install_results: Arc<
+            Mutex<Vec<(String, Result<crate::extensions::InstalledExtension, String>)>>,
+        > = Arc::new(Mutex::new(Vec::new()));
         let mut ubol_install_running = false;
 
         if ubol_enabled
-            && active_extensions_dir.is_none()
+            && crate::adblock::detect_installed_ubol(&profile_dir).is_none()
             && std::env::var_os("OXIBROWSER_OFFLINE").is_none()
         {
             if let Ok(mut b) = self.browser.lock() {
@@ -169,6 +178,8 @@ impl BrowserUI {
             active_extensions_dir,
             ubol_install_running,
             pending_ubol_result,
+            cws_installs_in_flight: HashSet::new(),
+            pending_cws_install_results,
             tab_last_active: HashMap::new(),
             last_sleep_sweep: Instant::now(),
             scroll_target: 0.0,
@@ -224,7 +235,7 @@ impl BrowserUI {
             pending_shortcuts: Arc::new(Mutex::new(Vec::new())),
             pending_vault_actions: Arc::new(Mutex::new(Vec::new())),
             pending_copy_texts: Arc::new(Mutex::new(Vec::new())),
-            pending_webview_focus: Arc::new(Mutex::new(false)),
+            pending_webview_focus: Arc::new(Mutex::new(None)),
             pending_find_results: Arc::new(Mutex::new(None)),
             pending_https_upgrades: Arc::new(Mutex::new(Vec::new())),
             pending_cookie_sweeps: Arc::new(Mutex::new(Vec::new())),
@@ -246,6 +257,7 @@ impl BrowserUI {
             hovered_vertical_close: None,
             hovered_mute_tab: None,
             last_window_title: String::new(),
+            profile_error_shown: false,
             last_titlebar_click: None,
             anim_last_frame: None,
             loading_phase: 0.0,
@@ -254,7 +266,11 @@ impl BrowserUI {
             fullscreen: FullscreenState::default(),
             tab_drag: None,
             a11y_adapter: None,
+            a11y_proxy: event_loop.create_proxy(),
+            menu_focused: false,
             a11y_snapshot: Arc::new(Mutex::new(crate::a11y::ChromeA11ySnapshot {
+                scale: 1.0,
+                menu_focused: false,
                 window_title: "OxiBrowser".to_string(),
                 url_value: String::new(),
                 url_focused: false,
@@ -295,6 +311,9 @@ struct BrowserApp {
     active_extensions_dir: Option<PathBuf>,
     ubol_install_running: bool,
     pending_ubol_result: Arc<Mutex<Option<Result<crate::adblock::UbolMetadata, String>>>>,
+    cws_installs_in_flight: HashSet<String>,
+    pending_cws_install_results:
+        Arc<Mutex<Vec<(String, Result<crate::extensions::InstalledExtension, String>)>>>,
     tab_last_active: HashMap<u32, Instant>,
     last_sleep_sweep: Instant,
     scroll_target: f32,
@@ -350,11 +369,11 @@ struct BrowserApp {
     pending_shortcuts: Arc<Mutex<Vec<String>>>,
     pending_vault_actions: Arc<Mutex<Vec<(u32, String, serde_json::Value)>>>,
     pending_copy_texts: Arc<Mutex<Vec<(u32, String, String)>>>,
-    pending_webview_focus: Arc<Mutex<bool>>,
+    pending_webview_focus: Arc<Mutex<Option<u32>>>,
     pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
     pending_https_upgrades: Arc<Mutex<Vec<(u32, String)>>>,
     pending_cookie_sweeps: Arc<Mutex<Vec<(u32, String)>>>,
-    pending_start_searches: Arc<Mutex<Vec<String>>>,
+    pending_start_searches: Arc<Mutex<Vec<(u32, String)>>>,
     pending_pick_download_dir: Arc<Mutex<bool>>,
     pending_html_fullscreen: Arc<Mutex<Option<(u32, bool)>>>,
     pending_favicon_requests: Arc<Mutex<Vec<(u32, String, String)>>>,
@@ -372,6 +391,7 @@ struct BrowserApp {
     hovered_vertical_close: Option<usize>,
     hovered_mute_tab: Option<usize>,
     last_window_title: String,
+    profile_error_shown: bool,
     last_titlebar_click: Option<(Instant, f32, f32)>,
     anim_last_frame: Option<Instant>,
     loading_phase: f32,
@@ -380,6 +400,8 @@ struct BrowserApp {
     fullscreen: FullscreenState,
     tab_drag: Option<TabDragState>,
     a11y_adapter: Option<accesskit_winit::Adapter>,
+    a11y_proxy: winit::event_loop::EventLoopProxy<accesskit::ActionRequest>,
+    menu_focused: bool,
     a11y_snapshot: Arc<Mutex<crate::a11y::ChromeA11ySnapshot>>,
 }
 
@@ -394,10 +416,12 @@ impl accesskit::ActivationHandler for OxiA11yActivationHandler {
     }
 }
 
-struct OxiA11yActionHandler;
+struct OxiA11yActionHandler(winit::event_loop::EventLoopProxy<accesskit::ActionRequest>);
 
 impl accesskit::ActionHandler for OxiA11yActionHandler {
-    fn do_action(&mut self, _request: accesskit::ActionRequest) {}
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        let _ = self.0.send_event(request);
+    }
 }
 
 struct OxiA11yDeactivationHandler;
@@ -623,7 +647,52 @@ impl ChromeLayerLayout {
     }
 }
 
-impl ApplicationHandler for BrowserApp {
+impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
+    fn user_event(&mut self, _: &ActiveEventLoop, request: accesskit::ActionRequest) {
+        use crate::a11y::*;
+        use accesskit::{Action, ActionData};
+        if request.target_tree != accesskit::TreeId::ROOT || self.fullscreen.is_active() { return; }
+        let id = request.target_node.0;
+        self.menu_focused = false;
+        match (id, request.action) {
+            (BTN_BACK_ID, Action::Click) => self.go_back_active(),
+            (BTN_FORWARD_ID, Action::Click) => self.go_forward_active(),
+            (BTN_RELOAD_ID, Action::Click) => self.reload_active(),
+            (BTN_HOME_ID, Action::Click) => {
+                let home = self.lock_browser().profile.data.settings.home_url.clone();
+                self.navigate_active(&home);
+            }
+            (BTN_NEW_TAB_ID, Action::Click) => {
+                let url = self.lock_browser().new_tab_target_url();
+                self.create_tab(&url);
+            }
+            (BTN_MENU_ID, Action::Click) => self.toggle_menu(),
+            (URL_BAR_ID, Action::Focus) => self.focus_url_bar_and_select_all(),
+            (URL_BAR_ID, Action::SetValue) => {
+                let Some(ActionData::Value(value)) = request.data else { return; };
+                if value.len() > 65536 || value.chars().any(char::is_control) { return; }
+                self.focus_url_bar_and_select_all();
+                self.url_input.set_text(value.into_string(), false);
+                let mut b = self.lock_browser();
+                b.url_bar_text = self.url_input.text.clone();
+                b.url_bar_select_all = false;
+            }
+            (_, Action::Click | Action::Focus) if id >= TAB_ID_BASE => {
+                let found = self.a11y_snapshot.lock().ok().and_then(|snap| snap.tabs.iter().find(|t| {
+                    let base = if t.is_group { GROUP_ID_BASE } else { TAB_ID_BASE };
+                    base + u64::from(t.id) == id
+                }).map(|t| (t.id, t.is_group)));
+                match found {
+                    Some((gid, true)) if request.action == Action::Click => self.toggle_group(gid),
+                    Some((tid, false)) => self.switch_to_tab_by_id(tid),
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        self.request_redraw();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -653,7 +722,7 @@ impl ApplicationHandler for BrowserApp {
             OxiA11yActivationHandler {
                 last_snapshot: Arc::clone(&self.a11y_snapshot),
             },
-            OxiA11yActionHandler,
+            OxiA11yActionHandler(self.a11y_proxy.clone()),
             OxiA11yDeactivationHandler,
         );
         self.a11y_adapter = Some(a11y_adapter);
@@ -717,13 +786,7 @@ impl ApplicationHandler for BrowserApp {
                 self.close_menu_popup(false);
                 self.close_omnibox_popup();
                 self.close_palette_popup(false);
-                if let Ok(mut browser) = self.ui.lock() {
-                    browser.persist_session();
-                    if let Err(err) = browser.profile.flush() {
-                        log::warn!("Çıkışta profil diske yazılamadı: {err}");
-                    }
-                }
-                event_loop.exit();
+                self.request_exit(event_loop);
             }
             WindowEvent::Focused(false) => {
                 self.mouse_down = false;
@@ -939,29 +1002,12 @@ impl ApplicationHandler for BrowserApp {
                 self.hovered_vertical_tab = None;
                 self.hovered_vertical_close = None;
                 if vertical_tabs && sidebar_w > 40.0 && logical_mx < sidebar_w && logical_my >= layout.top_chrome_height {
-                    let visible = self.tab_groups.visible_tab_indices(&tab_ids, active_tab_id);
-                    let list_top = layout.top_chrome_height + 42.0;
-                    let list_h = (logical_height - list_top).max(0.0);
-                    let vslots = tab_groups::compute_vertical_tab_slots(
-                        visible.len(),
-                        sidebar_w,
-                        list_top,
-                        list_h,
-                        self.sidebar_scroll_y,
-                    );
-                    if let Some(vis_idx) = tab_groups::hit_test_vertical_close(logical_mx, logical_my, &vslots) {
-                        self.hovered_vertical_close = visible.get(vis_idx).copied();
-                    }
-                    if let Some(vis_idx) = tab_groups::hit_test_vertical_tab(logical_mx, logical_my, &vslots) {
-                        self.hovered_vertical_tab = visible.get(vis_idx).copied();
-                        if let (Some(&tab_idx), Some(slot)) = (visible.get(vis_idx), vslots.get(vis_idx)) {
-                            let has_audio = tab_audio_flags.get(tab_idx).copied().unwrap_or(false);
-                            if has_audio
-                                && logical_mx >= slot.close_x - 24.0
-                                && logical_mx < slot.close_x - 6.0
-                            {
-                                self.hovered_mute_tab = Some(tab_idx);
-                            }
+                    let list = self.tab_groups.sidebar(&tab_ids, active_tab_id, sidebar_w, layout.top_chrome_height, logical_height, self.sidebar_scroll_y);
+                    if let Some(row) = list.hit(logical_mx, logical_my) {
+                        self.hovered_vertical_tab = row.index;
+                        if row.close_hit(logical_mx, logical_my) { self.hovered_vertical_close = row.index; }
+                        if row.mute_hit(logical_mx, logical_my) {
+                            self.hovered_mute_tab = row.index.filter(|&i| tab_audio_flags[i]);
                         }
                     }
                 }
@@ -1145,18 +1191,8 @@ impl ApplicationHandler for BrowserApp {
                             && logical_my >= top_chrome
                         {
                             let tab_ids: Vec<u32> = browser.tabs.iter().map(|t| t.id).collect();
-                            let visible = self.tab_groups.visible_tab_indices(&tab_ids, browser.active_tab_id());
-                            let list_top = top_chrome + 42.0;
-                            let vslots = tab_groups::compute_vertical_tab_slots(
-                                visible.len(),
-                                sidebar_w,
-                                list_top,
-                                (logical_height - list_top).max(0.0),
-                                self.sidebar_scroll_y,
-                            );
-                            tab_groups::hit_test_vertical_tab(logical_mx, logical_my, &vslots)
-                                .and_then(|vis| visible.get(vis).copied())
-                                .and_then(|idx| browser.tabs.get(idx).map(|t| t.id))
+                            self.tab_groups.sidebar(&tab_ids, browser.active_tab_id(), sidebar_w, top_chrome, logical_height, self.sidebar_scroll_y)
+                                .hit(logical_mx, logical_my).and_then(|row| row.tab_id)
                         } else if !browser.profile.data.settings.vertical_tabs {
                             hit_test_tab(
                                 logical_mx,
@@ -1266,41 +1302,17 @@ impl ApplicationHandler for BrowserApp {
                             self.create_tab(&url);
                             return;
                         }
-                        let visible = self.tab_groups.visible_tab_indices(&tab_ids, active_tab_id);
-                        let list_top = layout.top_chrome_height + 42.0;
-                        let list_h = (logical_height - list_top).max(0.0);
-                        let vslots = tab_groups::compute_vertical_tab_slots(
-                            visible.len(),
-                            sidebar_w,
-                            list_top,
-                            list_h,
-                            self.sidebar_scroll_y,
-                        );
-                        if let Some(vis_idx) = tab_groups::hit_test_vertical_close(logical_mx, logical_my, &vslots) {
-                            if let Some(&tab_id) = visible.get(vis_idx).and_then(|&ti| tab_ids.get(ti)) {
-                                self.close_tab(tab_id);
-                                return;
-                            }
-                        }
-                        if let Some(vis_idx) = tab_groups::hit_test_vertical_tab(logical_mx, logical_my, &vslots) {
-                            if let (Some(&tab_idx), Some(slot)) = (visible.get(vis_idx), vslots.get(vis_idx)) {
-                                if let Some(&tab_id) = tab_ids.get(tab_idx) {
-                                    // Group pill click toggles group collapse
-                                    if logical_mx < slot.x + 12.0 {
-                                        if let Some(gid) = self.tab_groups.group_for_tab(tab_id).map(|g| g.id) {
-                                            self.tab_groups.toggle_collapse(gid);
-                                            self.request_redraw();
-                                            return;
-                                        }
-                                    }
-                                    // Mute icon click toggles tab mute
-                                    let has_audio = tab_audio_flags.get(tab_idx).copied().unwrap_or(false);
-                                    if has_audio && logical_mx >= slot.close_x - 24.0 && logical_mx < slot.close_x - 6.0 {
-                                        self.toggle_tab_mute(tab_id);
-                                        return;
-                                    }
-                                    self.switch_to_tab_by_id(tab_id);
-                                    return;
+                        let list = self.tab_groups.sidebar(&tab_ids, active_tab_id, sidebar_w, layout.top_chrome_height, logical_height, self.sidebar_scroll_y);
+                        if let Some(row) = list.hit(logical_mx, logical_my) {
+                            if let Some(gid) = row.header {
+                                self.toggle_group(gid);
+                            } else if let (Some(id), Some(index)) = (row.tab_id, row.index) {
+                                if row.close_hit(logical_mx, logical_my) {
+                                    self.close_tab(id);
+                                } else if tab_audio_flags[index] && row.mute_hit(logical_mx, logical_my) {
+                                    self.toggle_tab_mute(id);
+                                } else {
+                                    self.switch_to_tab_by_id(id);
                                 }
                             }
                         }
@@ -1473,13 +1485,7 @@ impl ApplicationHandler for BrowserApp {
                             self.request_redraw();
                         }
                         Some(ChromeHit::WinClose) => {
-                            if let Ok(mut browser) = self.ui.lock() {
-                                browser.persist_session();
-                                if let Err(err) = browser.profile.flush() {
-                        log::warn!("Çıkışta profil diske yazılamadı: {err}");
-                    }
-                            }
-                            event_loop.exit();
+                            self.request_exit(event_loop);
                         }
                         Some(ChromeHit::AutofillApprove) => {
                             let active_info = self
@@ -1685,6 +1691,18 @@ impl ApplicationHandler for BrowserApp {
                     let primary = mods.is_shortcut_primary();
                     let is_alt = mods.alt;
                     let is_shift = mods.shift;
+                    if event.physical_key == PhysicalKey::Code(KeyCode::F10)
+                        || (self.menu_focused && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Enter | KeyCode::Space))) {
+                        self.toggle_menu();
+                        return;
+                    }
+                    if self.menu_focused && event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                        self.menu_focused = false;
+                        self.focus_active_webview();
+                        self.request_redraw();
+                        return;
+                    }
+                    self.menu_focused = false;
                     let printable =
                         extract_printable_text(event.text.as_deref(), &event.logical_key);
 
@@ -2073,6 +2091,11 @@ impl ApplicationHandler for BrowserApp {
         self.drain_pending_favicon_events();
         self.drain_pending_media_audio();
         self.poll_ubol_background_tasks();
+        let write_failed = self.lock_browser().profile.last_write_error().is_some();
+        if write_failed && !self.profile_error_shown {
+            self.show_profile_error();
+        }
+        self.profile_error_shown = write_failed;
         let auto_locked = {
             let mut browser = self.lock_browser();
             browser.vault_locker.check_auto_lock()
@@ -2144,6 +2167,39 @@ impl ApplicationHandler for BrowserApp {
 }
 
 impl BrowserApp {
+    fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
+        let result = {
+            let mut browser = self.lock_browser();
+            browser.persist_session();
+            browser.profile.flush()
+        };
+        if result.is_ok() {
+            event_loop.exit();
+        } else {
+            self.show_profile_error();
+        }
+    }
+
+    fn show_profile_error(&mut self) {
+        self.profile_error_shown = true;
+        self.close_menu_popup(false);
+        self.close_omnibox_popup();
+        self.close_palette_popup(false);
+        let (id, target) = {
+            let mut browser = self.lock_browser();
+            let existing = browser.tabs.iter().find(|tab| tab.url == "about:profile-save")
+                .map(|tab| tab.id);
+            let id = existing.unwrap_or_else(|| browser.new_tab("about:profile-save"));
+            browser.switch_to_tab_id(id);
+            (id, browser.navigation_target_for_url("about:profile-save"))
+        };
+        self.sync_webviews();
+        if let Some(view) = self.webviews.get(&id) {
+            apply_navigation_target(view, target);
+        }
+        self.request_redraw();
+    }
+
     fn lock_browser(&self) -> std::sync::MutexGuard<'_, Browser> {
         self.ui.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -2180,37 +2236,48 @@ impl BrowserApp {
         self.sidebar_anim.value().clamp(0.0, VERTICAL_SIDEBAR_WIDTH)
     }
 
-    fn sync_a11y_tree(&mut self, chrome: &ChromeSnapshot, logical_width: f32) {
+    fn sync_a11y_tree(&mut self, chrome: &ChromeSnapshot, logical_width: f32, logical_height: f32) {
         let toolbar_y = TAB_STRIP_HEIGHT as f64;
         let lw = logical_width as f64;
         let url_x = 194.0_f64;
         let url_right = (lw - 126.0).max(url_x + 100.0);
         let (slots, plus_x) =
             tab_drag::compute_tab_slots(chrome.tabs.len(), logical_width, CAPTION_AREA_WIDTH + 44.0);
-        let tabs: Vec<crate::a11y::A11yTabSnapshot> = chrome
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(idx, tab)| {
-                let bounds = slots
-                    .get(idx)
-                    .map(|s| (s.x as f64, s.y as f64, s.w as f64, s.h as f64))
-                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                crate::a11y::A11yTabSnapshot {
-                    id: tab.id,
-                    title: tab.title.clone(),
-                    selected: idx == chrome.active_tab_index,
-                    bounds,
+        let mut tabs = Vec::new();
+        let top = self.top_chrome_height();
+        let width = self.current_sidebar_width();
+        if chrome.vertical_tabs {
+            let ids: Vec<_> = chrome.tabs.iter().map(|t| t.id).collect();
+            let list = self.tab_groups.sidebar(&ids, ids.get(chrome.active_tab_index).copied(), width, top, logical_height, self.sidebar_scroll_y);
+            for row in list.rows {
+                let s = row.slot;
+                let y = s.y.max(top + 42.0);
+                let bounds = (s.x as f64, y as f64, s.w as f64, ((s.y + s.h).min(logical_height) - y).max(0.0) as f64);
+                if let Some(g) = row.header.and_then(|id| self.tab_groups.group(id)) {
+                    tabs.push(crate::a11y::A11yTabSnapshot { id: g.id, is_group: true, title: g.title.clone(), selected: !g.collapsed, bounds });
+                } else if let Some(i) = row.index {
+                    let t = &chrome.tabs[i];
+                    tabs.push(crate::a11y::A11yTabSnapshot { id: t.id, is_group: false, title: t.title.clone(), selected: i == chrome.active_tab_index, bounds });
                 }
-            })
-            .collect();
+            }
+        } else {
+            for s in slots {
+                let t = &chrome.tabs[s.index];
+                tabs.push(crate::a11y::A11yTabSnapshot {
+                    id: t.id, title: t.title.clone(), is_group: false, selected: s.index == chrome.active_tab_index,
+                    bounds: (s.x as f64, s.y as f64, s.w as f64, s.h as f64),
+                });
+            }
+        }
         let snapshot = crate::a11y::ChromeA11ySnapshot {
+            scale: self.scale_factor,
+            menu_focused: self.menu_focused,
             window_title: if self.last_window_title.is_empty() {
                 "OxiBrowser".to_string()
             } else {
                 self.last_window_title.clone()
             },
-            url_value: chrome.url_bar_text.clone(),
+            url_value: if chrome.url_bar_focused { chrome.url_bar_text.clone() } else { chrome.url.clone() },
             url_focused: chrome.url_bar_focused,
             url_bounds: (url_x, toolbar_y + 7.0, url_right - url_x, 32.0),
             tabs,
@@ -2218,14 +2285,16 @@ impl BrowserApp {
             forward_bounds: (48.0, toolbar_y + 8.0, 30.0, 30.0),
             reload_bounds: (84.0, toolbar_y + 8.0, 30.0, 30.0),
             home_bounds: (120.0, toolbar_y + 8.0, 30.0, 30.0),
-            new_tab_bounds: (
+            new_tab_bounds: if chrome.vertical_tabs { (6.0, (top + 6.0) as f64, (width - 12.0) as f64, 30.0) } else { (
                 plus_x as f64,
                 8.0,
                 tab_drag::NEW_TAB_BTN_SIZE as f64,
                 tab_drag::NEW_TAB_BTN_SIZE as f64,
-            ),
+            ) },
             menu_bounds: (lw - 42.0, toolbar_y + 8.0, 30.0, 30.0),
-            tablist_bounds: (0.0, 0.0, (lw - CAPTION_AREA_WIDTH as f64).max(0.0), toolbar_y),
+            tablist_bounds: if chrome.vertical_tabs {
+                (0.0, (top + 42.0) as f64, width as f64, (logical_height - top - 42.0) as f64)
+            } else { (0.0, 0.0, (lw - CAPTION_AREA_WIDTH as f64).max(0.0), toolbar_y) },
         };
         if let Ok(mut guard) = self.a11y_snapshot.lock() {
             *guard = snapshot.clone();
@@ -2353,36 +2422,57 @@ impl BrowserApp {
         self.request_redraw();
     }
 
-    fn group_active_tab(&mut self) {
-        let Some(tab_id) = self.lock_browser().active_tab_id() else {
-            return;
-        };
-        let next_group = if let Some(existing) = self.tab_groups.group_for_tab(tab_id).map(|g| g.id) {
-            self.tab_groups.toggle_collapse(existing);
-            Some(existing)
-        } else {
-            const COLORS: &[TabGroupColor] = &[
-                TabGroupColor::Blue,
-                TabGroupColor::Teal,
-                TabGroupColor::Amber,
-                TabGroupColor::Rose,
-                TabGroupColor::Purple,
-                TabGroupColor::Slate,
-            ];
-            let idx = (tab_id as usize) % COLORS.len();
-            let color = COLORS[idx];
-            let gid = self.tab_groups.create_group(color.label_tr(), color);
-            self.tab_groups.assign_tab(tab_id, gid);
-            Some(gid)
-        };
-        {
+    fn toggle_group(&mut self, id: u32) {
+        self.lock_browser().tab_groups.toggle_collapse(id);
+        self.save_groups();
+    }
+
+    fn save_groups(&mut self) {
+        let groups = {
             let mut browser = self.lock_browser();
-            if let Some(tab) = browser.tab_mut(tab_id) {
-                tab.group_id = next_group;
-            }
-            browser.status_message = "Sekme grubu güncellendi.".to_string();
-        }
+            browser.persist_session();
+            browser.tab_groups.clone()
+        };
+        self.tab_groups = groups;
         self.request_redraw();
+    }
+
+    fn group_active_tab(&mut self) {
+        self.edit_group(CommandAction::GroupActiveTab);
+    }
+
+    fn edit_group(&mut self, action: CommandAction) {
+        {
+            let mut b = self.lock_browser();
+            let Some(tab) = b.active_tab() else { return; };
+            let (id, group_id) = (tab.id, tab.group_id);
+            match action {
+                CommandAction::GroupActiveTab => {
+                    if let Some(gid) = group_id {
+                        b.tab_groups.toggle_collapse(gid);
+                    } else {
+                        let color = [TabGroupColor::Blue, TabGroupColor::Teal, TabGroupColor::Amber,
+                            TabGroupColor::Rose, TabGroupColor::Purple, TabGroupColor::Slate][id as usize % 6];
+                        let gid = b.tab_groups.create_group(color.label_tr(), color);
+                        b.tab_mut(id).unwrap().group_id = Some(gid);
+                    }
+                }
+                CommandAction::AssignGroup(gid) => {
+                    if gid.is_none_or(|i| b.tab_groups.group(i).is_some()) {
+                        b.tab_mut(id).unwrap().group_id = gid;
+                    }
+                }
+                CommandAction::RenameGroup(title) => {
+                    if let Some(g) = group_id.and_then(|gid| b.tab_groups.group_mut(gid)) { g.title = title; }
+                }
+                CommandAction::ColorGroup(color) => {
+                    if let Some(g) = group_id.and_then(|gid| b.tab_groups.group_mut(gid)) { g.color = color; }
+                }
+                _ => return,
+            }
+            b.status_message = "Sekme grubu güncellendi.".into();
+        }
+        self.save_groups();
     }
 
     fn toggle_tab_mute(&mut self, tab_id: u32) {
@@ -2724,13 +2814,17 @@ impl BrowserApp {
                 .take(100)
                 .map(|h| (h.title.clone(), h.url.clone()))
                 .collect();
-            command_palette::filter_commands(
+            let mut actions = command_palette::group_commands(&self.palette_query,
+                browser.tab_groups.groups(), browser.active_tab().and_then(|t| t.group_id));
+            actions.extend(command_palette::filter_commands(
                 &self.palette_query,
                 &tabs,
                 &bookmarks,
                 &history,
                 PALETTE_MAX_ITEMS,
-            )
+            ));
+            actions.truncate(PALETTE_MAX_ITEMS);
+            actions
         };
         self.palette_selected = (!items.is_empty()).then_some(0);
         self.palette_items = items;
@@ -3006,6 +3100,7 @@ impl BrowserApp {
             CommandAction::SnapRight => self.snap_window(crate::win_focus::SnapSide::Right),
             CommandAction::ToggleFullscreen => self.toggle_fullscreen(),
             CommandAction::GroupActiveTab => self.group_active_tab(),
+            action @ (CommandAction::AssignGroup(_) | CommandAction::RenameGroup(_) | CommandAction::ColorGroup(_)) => self.edit_group(action),
             CommandAction::OpenSettings => self.navigate_active("about:settings"),
             CommandAction::OpenHistory => self.navigate_active("about:history"),
             CommandAction::OpenDownloads => self.navigate_active("about:downloads"),
@@ -3114,6 +3209,7 @@ impl BrowserApp {
     }
 
     fn toggle_menu(&mut self) {
+        self.menu_focused = false;
         if self.menu_open {
             self.close_menu_popup(true);
             return;
@@ -3220,7 +3316,7 @@ impl BrowserApp {
         self.menu_surface = surface;
         self.menu_pixmap = pixmap;
         self.menu_open = true;
-        self.hovered_menu_action = None;
+        self.hovered_menu_action = chrome_menu::keyboard_action(None, true);
         self.menu_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
         self.sync_nchittest_geometry();
         crate::win_focus::focus_parent_window(&popup);
@@ -3277,13 +3373,24 @@ impl BrowserApp {
                     self.execute_menu_action(event_loop, action);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed
-                    && event.physical_key == PhysicalKey::Code(KeyCode::Escape) =>
-            {
-                log::debug!("Menu popup closed via Escape");
-                self.close_menu_popup(true);
-                self.focus_active_webview();
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Escape) => {
+                        self.close_menu_popup(true);
+                        self.menu_focused = true;
+                        if let Some(w) = &self.window { crate::win_focus::focus_parent_window(w); }
+                        self.request_redraw();
+                    }
+                    PhysicalKey::Code(KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight) => {
+                        let forward = matches!(event.physical_key, PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::ArrowRight));
+                        self.hovered_menu_action = chrome_menu::keyboard_action(self.hovered_menu_action, forward);
+                        self.menu_needs_redraw = true;
+                    }
+                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                        if let Some(action) = self.hovered_menu_action { self.execute_menu_action(event_loop, action); }
+                    }
+                    _ => {}
+                }
             }
             WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
                 log::debug!("Menu popup closed via focus loss / close");
@@ -3424,13 +3531,7 @@ impl BrowserApp {
             MenuAction::Settings => self.navigate_active("about:settings"),
             MenuAction::About => self.navigate_active("about:version"),
             MenuAction::Exit => {
-                if let Ok(mut browser) = self.ui.lock() {
-                    browser.persist_session();
-                    if let Err(err) = browser.profile.flush() {
-                        log::warn!("Çıkışta profil diske yazılamadı: {err}");
-                    }
-                }
-                event_loop.exit();
+                self.request_exit(event_loop);
             }
             MenuAction::ZoomOut | MenuAction::ZoomReset | MenuAction::ZoomIn => {}
         }
@@ -3589,6 +3690,8 @@ impl BrowserApp {
     }
 
     fn sync_webviews(&mut self) {
+        let groups = self.lock_browser().tab_groups.clone();
+        self.tab_groups = groups;
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -3603,30 +3706,13 @@ impl BrowserApp {
         self.tab_last_active
             .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
 
-        // Split View güvenliği: 2 sekmeden az kalırsa veya sekme kapandıysa tek görünüme dön.
         if self.split_view.active {
-            if tabs.len() < 2 {
+            let open = |id| tabs.iter().any(|t| Some(t.id) == id);
+            if !open(self.split_view.left_tab_id) || !open(self.split_view.right_tab_id) {
                 self.split_view.active = false;
-                self.split_view.left_tab_id = None;
-                self.split_view.right_tab_id = None;
-            } else {
-                let left_valid = self
-                    .split_view
-                    .left_tab_id
-                    .is_some_and(|id| tabs.iter().any(|t| t.id == id));
-                let right_valid = self
-                    .split_view
-                    .right_tab_id
-                    .is_some_and(|id| tabs.iter().any(|t| t.id == id));
-                if !left_valid {
-                    self.split_view.left_tab_id = active_id.or_else(|| tabs.first().map(|t| t.id));
-                }
-                if !right_valid || self.split_view.right_tab_id == self.split_view.left_tab_id {
-                    self.split_view.right_tab_id = tabs
-                        .iter()
-                        .map(|t| t.id)
-                        .find(|&id| Some(id) != self.split_view.left_tab_id);
-                }
+                self.split_view.focused = None;
+            } else if let Some(id) = active_id {
+                self.split_view.select(id);
             }
         }
 
@@ -3750,7 +3836,7 @@ impl BrowserApp {
             )
         };
 
-        let to_sleep = if force_all_background {
+        let mut to_sleep = if force_all_background {
             let candidates: Vec<(u32, bool, bool)> = tab_meta
                 .iter()
                 .map(|&(id, pinned, loading, _)| (id, pinned, loading))
@@ -3776,6 +3862,7 @@ impl BrowserApp {
             )
         };
 
+        crate::hw_accel::protect_split_panes(&mut to_sleep, &self.split_view);
         let mut slept = 0usize;
         for tab_id in to_sleep {
             let incognito = tab_meta
@@ -3844,11 +3931,7 @@ impl BrowserApp {
 
         let bounds = self.current_webview_bounds();
         let launch_args = self.launch_hw_args.clone();
-        let active_ext_dir = if adblock_enabled {
-            self.active_extensions_dir.clone()
-        } else {
-            None
-        };
+        let active_ext_dir = self.active_extensions_dir.clone();
 
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
@@ -3944,7 +4027,7 @@ impl BrowserApp {
                     }
                     "webview-focus" => {
                         if let Ok(mut flag) = webview_focus_for_ipc.lock() {
-                            *flag = true;
+                            *flag = Some(tab_id);
                         }
                     }
                     "find-result" => {
@@ -3968,7 +4051,7 @@ impl BrowserApp {
                                 let clean = text.trim().to_string();
                                 if !clean.is_empty() && clean.len() <= 2048 {
                                     if let Ok(mut queue) = start_searches_for_ipc.lock() {
-                                        queue.push(clean);
+                                        queue.push((tab_id, clean));
                                     }
                                 }
                             }
@@ -3986,6 +4069,22 @@ impl BrowserApp {
                         if authorized {
                             if let Ok(mut flag) = pick_dl_for_ipc.lock() {
                                 *flag = true;
+                            }
+                        }
+                    }
+                    "ext-install" => {
+                        if let Ok(mut browser) = browser_for_ipc.lock() {
+                            let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                            if !incognito && is_authorized_extensions_ipc(&source_url, tab_url) {
+                                if let Some(raw) = message.text {
+                                    if let Some(ext_id) =
+                                        crate::extensions::extract_cws_extension_id_from_input(&raw)
+                                    {
+                                        browser.queue_cws_extension_install(ext_id);
+                                    } else {
+                                        browser.status_message = "Geçerli bir Chrome Web Store bağlantısı veya 32 karakterlik uzantı kimliği girin.".to_string();
+                                    }
+                                }
                             }
                         }
                     }
@@ -4114,11 +4213,21 @@ impl BrowserApp {
             })
             .with_new_window_req_handler(move |url, _features| {
                 if let Ok(mut browser) = browser_for_new_window.lock() {
-                    browser.queue_new_tab(url);
+                    browser.queue_new_tab_from(tab_id, url);
                 }
                 NewWindowResponse::Deny
             })
             .with_download_started_handler(move |url, path| {
+                if let Some(ext_id) =
+                    crate::extensions::extract_cws_extension_id_from_download_url(&url)
+                {
+                    if !incognito {
+                        if let Ok(mut browser) = browser_for_download_started.lock() {
+                            browser.queue_cws_extension_install(ext_id);
+                        }
+                    }
+                    return false;
+                }
                 let downloads_dir = browser_for_download_started
                     .lock()
                     .map(|b| b.effective_download_dir())
@@ -4127,16 +4236,18 @@ impl BrowserApp {
                             .or_else(dirs::home_dir)
                             .unwrap_or_else(|| PathBuf::from("."))
                     });
-                let target = download_target_for_url(&url, path, &downloads_dir);
-                *path = target.clone();
                 if let Ok(mut browser) = browser_for_download_started.lock() {
-                    browser.record_download_started(url, target);
+                    let target = browser.available_download_path(download_target_for_url(&url, path, &downloads_dir));
+                    *path = target.clone();
+                    browser.record_download_started_for_tab(tab_id, url, target);
+                } else {
+                    return false;
                 }
                 true
             })
             .with_download_completed_handler(move |url, path, success| {
                 if let Ok(mut browser) = browser_for_download_finished.lock() {
-                    browser.record_download_finished(url, path, success);
+                    browser.record_download_finished_for_tab(tab_id, url, path, success);
                 }
             });
 
@@ -4156,48 +4267,19 @@ impl BrowserApp {
             }
         }
 
-        builder
+        let view = builder
             .build_as_child(window.as_ref())
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        #[cfg(windows)]
+        crate::site_security::install_permission_handler(&view, Arc::downgrade(&self.ui), incognito)
+            .map_err(|err| format!("WebView2 izin işleyicisi kurulamadı: {err}"))?;
+        Ok(view)
     }
 
     fn update_webview_bounds(&mut self) {
-        if self.split_view.active && !self.fullscreen.is_active() {
-            let size = self
-                .window
-                .as_ref()
-                .map(|w| w.inner_size())
-                .unwrap_or_else(|| winit::dpi::PhysicalSize::new(1024, 768));
-            let logical_w = size.width as f32 / self.scale_factor as f32;
-            let logical_h = size.height as f32 / self.scale_factor as f32;
-            let top_chrome = if self.fullscreen.is_active() {
-                0.0
-            } else {
-                self.top_chrome_height()
-            };
-            let sidebar_w = self.current_sidebar_width();
-            if let Some((lrect, rrect, _)) =
-                self.split_view
-                    .compute_split_bounds(logical_w, logical_h, top_chrome, sidebar_w)
-            {
-                if let Some(lid) = self.split_view.left_tab_id {
-                    if let Some(wv) = self.webviews.get(&lid) {
-                        let _ = wv.set_bounds(WryRect {
-                            position: WryLogicalPosition::new(lrect.0 as f64, lrect.1 as f64).into(),
-                            size: WryLogicalSize::new(lrect.2.max(1.0) as f64, lrect.3.max(1.0) as f64).into(),
-                        });
-                    }
-                }
-                if let Some(rid) = self.split_view.right_tab_id {
-                    if let Some(wv) = self.webviews.get(&rid) {
-                        let _ = wv.set_bounds(WryRect {
-                            position: WryLogicalPosition::new(rrect.0 as f64, rrect.1 as f64).into(),
-                            size: WryLogicalSize::new(rrect.2.max(1.0) as f64, rrect.3.max(1.0) as f64).into(),
-                        });
-                    }
-                }
-                return;
-            }
+        if self.split_view.active {
+            self.sync_webviews();
+            return;
         }
         let bounds = self.current_webview_bounds();
         for webview in self.webviews.values() {
@@ -4205,8 +4287,59 @@ impl BrowserApp {
         }
     }
 
+    fn handle_cookie_page(&mut self, id: u32, input: &str) -> bool {
+        let input = input.trim();
+        let domain = input.strip_prefix("about:delete-cookies-");
+        let clear = input == "about:clear-cookies";
+        if domain.is_none() && !clear && input != "about:cookies" { return false; }
+        let Some(view) = self.webviews.get(&id) else { return true; };
+        let result = (|| {
+            let domain = domain.map(|s| crate::cookies::percent_decode_domain(s)
+                .filter(|d| !d.trim().is_empty()).ok_or("Geçersiz cookie alan adı")).transpose()?;
+            let read = || view.cookies().map_err(|_| "Çerez deposu okunamadı. Silme işlemi doğrulanamadı.");
+            let before = read()?;
+            let describe = |c: &wry::cookie::Cookie<'_>| CookieItem {
+                name: c.name().into(), domain: c.domain().unwrap_or_default().into(),
+                path: c.path().unwrap_or("/").into(), value: String::new(), created_at: 0, expires_at: None,
+            };
+            let mut attempted = Vec::new();
+            let mut count = 0;
+            for cookie in &before {
+                if clear || domain.as_ref().is_some_and(|d| crate::cookies::same_cookie_domain(cookie.domain().unwrap_or_default(), d)) {
+                    count += 1;
+                    if view.delete_cookie(cookie).is_ok() { attempted.push(describe(cookie)); }
+                }
+            }
+            let after = if clear || domain.is_some() { read()? } else { before };
+            let remaining: Vec<_> = after.iter().map(describe).collect();
+            let removed = crate::cookies::verified_removals(&attempted, &remaining);
+            let message = if count > removed {
+                format!("{removed} çerez silindi. {} çerez silinemedi veya doğrulanamadı.", count - removed)
+            } else if clear || domain.is_some() {
+                format!("{removed} çerez silindi.")
+            } else { format!("{} çerez WebView deposundan okundu.", remaining.len()) };
+            Ok::<_, String>((remaining, message))
+        })();
+        let target = {
+            let mut b = self.lock_browser();
+            let previous = b.active_tab_id();
+            if !b.switch_to_tab_id(id) { return true; }
+            let target = b.finish_cookie_page(result);
+            if let Some(prev) = previous.filter(|&p| p != id) {
+                b.switch_to_tab_id(prev);
+                b.persist_session();
+            }
+            target
+        };
+        apply_navigation_target(view, target);
+        self.request_redraw();
+        true
+    }
+
     fn navigate_active(&mut self, input: &str) {
         self.close_omnibox();
+        let active = self.lock_browser().active_tab_id();
+        if active.is_some_and(|id| self.handle_cookie_page(id, input)) { return; }
         let mut maybe_cookies = None;
         let mut wv_purged = 0usize;
         let normalized_preview = input.trim();
@@ -4217,9 +4350,7 @@ impl BrowserApp {
             }
         } else if matches!(
             normalized_preview,
-            "about:cookies"
-                | "about:clear-cookies"
-                | "about:account"
+            "about:account"
                 | "about:profile"
                 | "about:settings"
         ) {
@@ -4232,9 +4363,7 @@ impl BrowserApp {
                     .unwrap_or(false)
             };
             if let Some(wv) = self.active_webview() {
-                if normalized_preview == "about:clear-cookies" {
-                    let _ = wv.clear_all_browsing_data();
-                } else if !is_incognito {
+                if !is_incognito {
                     if let Ok(raw_cookies) = wv.cookies() {
                         maybe_cookies = Some(
                             raw_cookies
@@ -4253,17 +4382,32 @@ impl BrowserApp {
                 }
             }
         }
-        let (tab_id, target) = {
+        let (tab_id, target, synced_ext_dir) = {
             let mut browser = self.lock_browser();
             if let Some(cookies) = maybe_cookies {
                 browser.sync_cookies_from_webview(cookies);
             }
+            let source_id = browser.active_tab_id();
             let target = browser.plan_navigation(input);
             if normalized_preview == "about:purge-tracker-cookies" && wv_purged > 0 {
                 browser.status_message = format!("{wv_purged} izleyici çerez otomatik temizlendi.");
             }
-            (browser.active_tab_id(), target)
+            let ext_dir = if normalized_preview.starts_with("about:action/ext-")
+                || normalized_preview == "about:adblock-toggle"
+            {
+                Some(crate::extensions::sync_all_active_extensions(
+                    &browser.profile_dir(),
+                    browser.profile.data.settings.adblock_ubol_enabled,
+                    &browser.profile.data.extensions,
+                ))
+            } else {
+                None
+            };
+            (source_id, target, ext_dir)
         };
+        if let Some(dir) = synced_ext_dir {
+            self.active_extensions_dir = dir;
+        }
 
         self.sync_webviews();
         if let Some(tab_id) = tab_id {
@@ -4285,10 +4429,13 @@ impl BrowserApp {
             self.navigate_active(input);
             return;
         }
+        if self.handle_cookie_page(tab_id, input) { return; }
         let target = {
             let mut browser = self.lock_browser();
             let prev_active = browser.active_tab_id();
-            browser.switch_to_tab_id(tab_id);
+            if !browser.switch_to_tab_id(tab_id) {
+                return;
+            }
             let target = browser.plan_navigation(input);
             if let Some(prev) = prev_active {
                 browser.switch_to_tab_id(prev);
@@ -4330,8 +4477,13 @@ impl BrowserApp {
                 .tab(tab_id)
                 .map(|t| t.incognito)
                 .unwrap_or(false);
+            let other = self.split_view.other(tab_id);
             let did_close = browser.close_tab_by_id(tab_id);
             if did_close {
+                if let Some(id) = other {
+                    browser.switch_to_tab_id(id);
+                    browser.persist_session();
+                }
                 browser.autofill.clear_tab(tab_id);
             }
             (did_close, incog)
@@ -4657,6 +4809,8 @@ impl BrowserApp {
     }
 
     fn focus_url_bar_and_select_all(&mut self) {
+        self.menu_focused = false;
+        if let Ok(mut pending) = self.pending_webview_focus.lock() { *pending = None; }
         let url_text = {
             let mut b = self.lock_browser();
             b.focus_url_bar(true);
@@ -4712,24 +4866,24 @@ impl BrowserApp {
     }
 
     fn drain_pending_webview_focus(&mut self) {
-        let focused = match self.pending_webview_focus.lock() {
-            Ok(mut flag) => {
-                let prev = *flag;
-                *flag = false;
-                prev
-            }
-            Err(_) => false,
-        };
-        if focused {
-            let changed = self.focus_target != FocusTarget::WebPage
-                || self.lock_browser().url_bar_focused;
-            if changed {
-                self.focus_target = FocusTarget::WebPage;
-                self.url_input.anchor = None;
-                self.lock_browser().blur_url_bar();
-                self.request_redraw();
-            }
+        let Some(id) = self.pending_webview_focus.lock().ok().and_then(|mut f| f.take()) else { return; };
+        if !self.webviews.contains_key(&id) { return; }
+        let active = self.lock_browser().active_tab_id();
+        if active != Some(id) {
+            let Some(w) = &self.window else { return; };
+            let s = w.inner_size();
+            let scale = self.scale_factor as f32;
+            if !self.split_view.contains(id) || self.fullscreen.is_active()
+                || self.split_view.compute_split_bounds(s.width as f32 / scale, s.height as f32 / scale,
+                    self.top_chrome_height(), self.current_sidebar_width()).is_none()
+                || self.lock_browser().tab(id).is_none() { return; }
         }
+        self.menu_focused = false;
+        self.focus_target = FocusTarget::WebPage;
+        self.url_input.anchor = None;
+        self.lock_browser().blur_url_bar();
+        if active != Some(id) { self.switch_to_tab_by_id(id); }
+        self.request_redraw();
     }
 
     fn drain_pending_https_upgrades(&mut self) {
@@ -4865,12 +5019,14 @@ impl BrowserApp {
     }
 
     fn drain_pending_start_searches(&mut self) {
-        let queries: Vec<String> = match self.pending_start_searches.lock() {
+        let queries: Vec<(u32, String)> = match self.pending_start_searches.lock() {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => return,
         };
-        for query in queries {
-            self.navigate_active(&query);
+        for (tab_id, query) in queries {
+            if self.lock_browser().active_tab_id() == Some(tab_id) {
+                self.navigate_active(&query);
+            }
         }
     }
 
@@ -4960,6 +5116,7 @@ impl BrowserApp {
                 "forward" => self.go_forward_active(),
                 "lock-vault" => self.lock_vault_now(),
                 "fullscreen" => self.toggle_fullscreen(),
+                "menu" => self.toggle_menu(),
                 "exit-fullscreen" => {
                     self.exit_fullscreen();
                 }
@@ -5111,12 +5268,11 @@ impl BrowserApp {
     }
 
     fn drain_pending_new_tabs(&mut self) {
-        let pending = {
-            let mut browser = self.lock_browser();
-            browser.take_pending_new_tabs()
-        };
-        for url in pending {
-            self.create_tab(&url);
+        let opened = self.lock_browser().open_pending_new_tabs();
+        if opened > 0 {
+            self.sync_webviews();
+            self.refresh_autofill_banner_force();
+            self.request_redraw();
         }
     }
 
@@ -5171,9 +5327,10 @@ impl BrowserApp {
                             meta.version
                         );
                         browser.ubol_status = crate::adblock::UbolStatus::Installed(meta);
-                        Some(crate::adblock::sync_active_extensions_dir(
+                        Some(crate::extensions::sync_all_active_extensions(
                             &profile_dir,
                             enabled,
+                            &browser.profile.data.extensions,
                         ))
                     }
                     Err(err) => {
@@ -5190,6 +5347,76 @@ impl BrowserApp {
                         browser.navigation_target_for_url(u),
                     )),
                     _ => None,
+                };
+                (updated_dir, tgt)
+            };
+            if let Some(dir) = new_active_dir {
+                self.active_extensions_dir = dir;
+            }
+            if let Some((Some(tab_id), target)) = refresh_target {
+                if let Some(wv) = self.webviews.get(&tab_id) {
+                    apply_navigation_target(wv, target);
+                }
+            }
+            self.request_redraw();
+        }
+
+        let (cws_profile_dir, queued_cws) = {
+            let mut browser = self.lock_browser();
+            (browser.profile_dir(), browser.take_pending_cws_installs())
+        };
+        for ext_id in queued_cws {
+            if !self.cws_installs_in_flight.insert(ext_id.clone()) {
+                continue;
+            }
+            self.request_redraw();
+            let p_dir = cws_profile_dir.clone();
+            let slot = self.pending_cws_install_results.clone();
+            let ext_id_for_thread = ext_id.clone();
+            let _ = std::thread::Builder::new()
+                .name("oxibrowser-cws-install".to_string())
+                .spawn(move || {
+                    let res =
+                        crate::extensions::install_cws_extension(&p_dir, &ext_id_for_thread);
+                    if let Ok(mut guard) = slot.lock() {
+                        guard.push((ext_id_for_thread, res));
+                    }
+                });
+        }
+
+        let cws_results: Vec<(String, Result<crate::extensions::InstalledExtension, String>)> =
+            match self.pending_cws_install_results.lock() {
+                Ok(mut guard) => std::mem::take(&mut *guard),
+                Err(_) => Vec::new(),
+            };
+        for (ext_id, res) in cws_results {
+            self.cws_installs_in_flight.remove(&ext_id);
+            let (new_active_dir, refresh_target) = {
+                let mut browser = self.lock_browser();
+                let profile_dir = browser.profile_dir();
+                let ubol_enabled = browser.profile.data.settings.adblock_ubol_enabled;
+                let updated_dir = match res {
+                    Ok(ext) => {
+                        browser.record_extension_installed(ext.name, ext.dir, &ext.version);
+                        Some(crate::extensions::sync_all_active_extensions(
+                            &profile_dir,
+                            ubol_enabled,
+                            &browser.profile.data.extensions,
+                        ))
+                    }
+                    Err(err) => {
+                        browser.status_message = format!("Uzantı kurulamadı ({ext_id}): {err}");
+                        None
+                    }
+                };
+                let active_url = browser.active_tab().map(|t| t.url.clone());
+                let tgt = if active_url.as_deref() == Some("about:extensions") {
+                    Some((
+                        browser.active_tab_id(),
+                        browser.navigation_target_for_url("about:extensions"),
+                    ))
+                } else {
+                    None
                 };
                 (updated_dir, tgt)
             };
@@ -5435,6 +5662,11 @@ impl BrowserApp {
 
         let logical_width = width as f32 / scale;
         let logical_height = height as f32 / scale;
+        if chrome.vertical_tabs {
+            let ids: Vec<_> = chrome.tabs.iter().map(|t| t.id).collect();
+            self.sidebar_scroll_y = self.tab_groups.sidebar(&ids, active_tab_id, sidebar_w,
+                top_chrome, logical_height, self.sidebar_scroll_y).scroll;
+        }
         let page_area_top = (top_chrome * scale) as u32;
 
         if let Some(page_pixmap) = page_pixmap {
@@ -5497,7 +5729,7 @@ impl BrowserApp {
                 self.hovered_close_tab,
                 self.hovered_new_tab,
                 self.hovered_mute_tab,
-                self.hovered_toolbar_btn,
+                if self.menu_focused { Some(ChromeHit::Menu) } else { self.hovered_toolbar_btn },
                 &self.hovered_link_url,
                 self.loading_phase,
                 self.close_hover_alpha,
@@ -5622,7 +5854,7 @@ impl BrowserApp {
                 let _ = buffer.present();
             }
         }
-        self.sync_a11y_tree(&chrome, logical_width);
+        self.sync_a11y_tree(&chrome, logical_width, logical_height);
         self.needs_redraw = false;
     }
 }
@@ -5987,12 +6219,23 @@ pub fn is_authorized_settings_ipc(source_url: &str, tab_url: Option<&str>) -> bo
         && !trimmed.starts_with("file://")
 }
 
+/// Uzantılar (`about:extensions`) kurulum IPC mesajı için katı yetki doğrulaması.
+pub fn is_authorized_extensions_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
+    let trimmed = source_url.trim();
+    tab_url == Some("about:extensions")
+        && is_internal_ipc_source(trimmed)
+        && !trimmed.starts_with("file://")
+}
+
 /// Yalnızca hâlihazırda bir `about:` iç sayfasında bulunan sekmenin `with_navigation_handler`
 /// üzerinden başka bir `about:` rotasına geçmesine izin verir; harici web sayfalarının
 /// durum değiştiren iç rotaları (`about:clear-*`, `about:delete-*`, `about:account-*`, vb.)
 /// tetiklemesini engeller.
 pub fn allow_internal_navigation(tab_url: Option<&str>, target: &str) -> bool {
     let target = target.trim();
+    if target.starts_with("about:sync-") && tab_url != Some("about:sync") {
+        return false;
+    }
     if !target.starts_with("about:") || target == "about:blank" {
         return false;
     }
@@ -6040,6 +6283,7 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
         "forward" => Some("forward"),
         "lock-vault" => Some("lock-vault"),
         "fullscreen" => Some("fullscreen"),
+        "menu" => Some("menu"),
         "exit-fullscreen" => Some("exit-fullscreen"),
         "move-tab-left" => Some("move-tab-left"),
         "move-tab-right" => Some("move-tab-right"),
@@ -6221,6 +6465,8 @@ fn shortcut_forwarder_script() -> &'static str {
       action = 'bookmark';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'h') {
       action = 'history';
+    } else if (e.key === 'F10') {
+      action = 'menu';
     } else if (e.key === 'F11') {
       action = 'fullscreen';
     } else if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -6944,59 +7190,18 @@ fn draw_vertical_sidebar(
         return;
     }
 
-    // New tab button inside sidebar
-    let new_btn_y = (top_chrome + 6.0) * scale;
-    fill_rounded_rect(
-        pixmap,
-        6.0 * scale,
-        new_btn_y,
-        (sidebar_w - 12.0) * scale,
-        30.0 * scale,
-        8.0 * scale,
-        palette.active_tab_bg,
-    );
-    stroke_rounded_rect(
-        pixmap,
-        6.0 * scale,
-        new_btn_y,
-        (sidebar_w - 12.0) * scale,
-        30.0 * scale,
-        8.0 * scale,
-        1.0 * scale,
-        palette.toolbar_border,
-    );
-    icons::draw_icon(
-        pixmap,
-        "plus",
-        14.0 * scale,
-        new_btn_y + 8.0 * scale,
-        14.0 * scale,
-        palette.icon_default,
-    );
-    crate::render::draw_ui_text(
-        pixmap,
-        "Yeni sekme",
-        34.0 * scale,
-        new_btn_y + 9.0 * scale,
-        (sidebar_w - 48.0).max(20.0) * scale,
-        11.5 * scale,
-        palette.text_primary,
-        TextAlign::Left,
-    );
-
     let tab_ids: Vec<u32> = chrome.tabs.iter().map(|t| t.id).collect();
-    let visible = tab_groups.visible_tab_indices(&tab_ids, active_tab_id);
-    let list_top = top_chrome + 42.0;
-    let list_h = (logical_height - list_top).max(0.0);
-    let slots = tab_groups::compute_vertical_tab_slots(
-        visible.len(),
-        sidebar_w,
-        list_top,
-        list_h,
-        scroll_y,
-    );
-
-    for (slot, &tab_idx) in slots.iter().zip(visible.iter()) {
+    let list = tab_groups.sidebar(&tab_ids, active_tab_id, sidebar_w, top_chrome, logical_height, scroll_y);
+    for row in &list.rows {
+        let slot = &row.slot;
+        if let Some(group) = row.header.and_then(|id| tab_groups.group(id)) {
+            let title = format!("{} {}", if group.collapsed { "+" } else { "−" }, group.title);
+            crate::render::draw_ui_text(pixmap, &fit_text_exact(&title, 12.0, slot.w - 12.0),
+                (slot.x + 6.0) * scale, (slot.y + 9.0) * scale, (slot.w - 12.0) * scale, 12.0 * scale,
+                group.color.rgb(palette.is_dark), TextAlign::Left);
+            continue;
+        }
+        let Some(tab_idx) = row.index else { continue; };
         let Some(tab_info) = chrome.tabs.get(tab_idx) else {
             continue;
         };
@@ -7100,6 +7305,47 @@ fn draw_vertical_sidebar(
             },
         );
     }
+    crate::render::fill_solid_rect(pixmap, sx, sy, sw - scale, 42.0 * scale, palette.tab_strip_bg);
+    // New tab button inside sidebar
+    let new_btn_y = (top_chrome + 6.0) * scale;
+    fill_rounded_rect(
+        pixmap,
+        6.0 * scale,
+        new_btn_y,
+        (sidebar_w - 12.0) * scale,
+        30.0 * scale,
+        8.0 * scale,
+        palette.active_tab_bg,
+    );
+    stroke_rounded_rect(
+        pixmap,
+        6.0 * scale,
+        new_btn_y,
+        (sidebar_w - 12.0) * scale,
+        30.0 * scale,
+        8.0 * scale,
+        1.0 * scale,
+        palette.toolbar_border,
+    );
+    icons::draw_icon(
+        pixmap,
+        "plus",
+        14.0 * scale,
+        new_btn_y + 8.0 * scale,
+        14.0 * scale,
+        palette.icon_default,
+    );
+    crate::render::draw_ui_text(
+        pixmap,
+        "Yeni sekme",
+        34.0 * scale,
+        new_btn_y + 9.0 * scale,
+        (sidebar_w - 48.0).max(20.0) * scale,
+        11.5 * scale,
+        palette.text_primary,
+        TextAlign::Left,
+    );
+
 }
 
 fn draw_split_divider(
@@ -7250,13 +7496,19 @@ fn draw_toolbar(
     let text_y = y + 16.0 * scale;
     let max_text_w = (address_w - 110.0 * scale).max(0.0);
     let font_px = 13.0 * scale;
-    let url_text = fit_text_exact(url_display, 13.0, max_text_w / scale);
+    let (offset, url_text) = if chrome.url_bar_focused {
+        let (offset, view) = crate::url_input::address_view(url_display, chrome.url_cursor_char,
+            (max_text_w - 2.0 * scale).max(0.0), |s| crate::render::measure_ui_text_width(s, font_px));
+        (offset, view.to_string())
+    } else { (0, fit_text_exact(url_display, 13.0, max_text_w / scale)) };
 
     // Selection highlight behind text when focused
     if chrome.url_bar_focused {
         if let Some((sel_start, sel_end)) = chrome.url_selection {
-            let before_sel: String = url_display.chars().take(sel_start).collect();
-            let selected_str: String = url_display
+            let sel_start = sel_start.saturating_sub(offset);
+            let sel_end = sel_end.saturating_sub(offset);
+            let before_sel: String = url_text.chars().take(sel_start).collect();
+            let selected_str: String = url_text
                 .chars()
                 .skip(sel_start)
                 .take(sel_end.saturating_sub(sel_start))
@@ -7294,7 +7546,7 @@ fn draw_toolbar(
 
     // Cursor indicator when focused (accurate cosmic-text width)
     if chrome.url_bar_focused {
-        let before_cursor: String = url_display.chars().take(chrome.url_cursor_char).collect();
+        let before_cursor: String = url_text.chars().take(chrome.url_cursor_char.saturating_sub(offset)).collect();
         let caret_offset =
             crate::render::measure_ui_text_width(&before_cursor, font_px).min(max_text_w);
         crate::render::fill_solid_rect(
@@ -8051,6 +8303,9 @@ mod tests {
 
         assert!(is_authorized_settings_ipc("about:blank", Some("about:settings")));
         assert!(!is_authorized_settings_ipc("file:///C:/a.html", Some("about:settings")));
+        assert!(is_authorized_extensions_ipc("about:blank", Some("about:extensions")));
+        assert!(!is_authorized_extensions_ipc("https://chromewebstore.google.com/", Some("about:extensions")));
+        assert!(!is_authorized_extensions_ipc("about:blank", Some("about:settings")));
         assert!(!is_authorized_settings_ipc("about:blank", Some("about:welcome")));
         assert!(!is_authorized_settings_ipc("about:blank", None));
 

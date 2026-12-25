@@ -1,61 +1,31 @@
 param(
-    [string]$ExePath = "E:\oxibrowser\target\release\oxibrowser.exe",
-    [int[]]$TabCounts = @(1, 3, 5)
+    [string]$ExePath = (Join-Path $PSScriptRoot '../target/release/oxibrowser.exe'),
+    [int[]]$TabCounts = @(1,3,5,10),
+    [ValidateRange(1,100)][int]$Runs = 5,
+    [string]$OutDir = (Join-Path $env:TEMP ('oxibrowser-bench-' + [guid]::NewGuid().ToString('N')))
 )
-
-$ErrorActionPreference = "Stop"
-
+$ErrorActionPreference = 'Stop'
+$ExePath = (Resolve-Path -LiteralPath $ExePath).Path
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class WBench {
-    public delegate bool EWP(IntPtr h, IntPtr l);
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
-    [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public InputUnion u; }
-    [StructLayout(LayoutKind.Explicit)]
-    public struct InputUnion {
-        [FieldOffset(0)] public MOUSEINPUT mi;
-        [FieldOffset(0)] public KEYBDINPUT ki;
-    }
-    [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public UIntPtr dwExtraInfo; }
-    [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public UIntPtr dwExtraInfo; }
-
-    [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-    [DllImport("user32.dll")] public static extern bool EnumWindows(EWP f, IntPtr l);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-
-    public static IntPtr Find(uint tp) {
-        IntPtr b = IntPtr.Zero; long ba = 0;
-        EnumWindows((h,l) => {
-            uint p; GetWindowThreadProcessId(h, out p);
-            if (p == tp && IsWindowVisible(h)) {
-                RECT r;
-                if (GetWindowRect(h, out r)) {
-                    long a = (long)(r.Right - r.Left) * (r.Bottom - r.Top);
-                    if (a > 40000 && a > ba) { ba = a; b = h; }
-                }
-            }
-            return true;
-        }, IntPtr.Zero);
-        return b;
-    }
-
-    public static void CtrlT() {
-        INPUT[] seq = new INPUT[4];
-        seq[0].type = 1; seq[0].u.ki.wVk = 0x11;
-        seq[1].type = 1; seq[1].u.ki.wVk = 0x54;
-        seq[2].type = 1; seq[2].u.ki.wVk = 0x54; seq[2].u.ki.dwFlags = 2;
-        seq[3].type = 1; seq[3].u.ki.wVk = 0x11; seq[3].u.ki.dwFlags = 2;
-        SendInput(4, seq, Marshal.SizeOf(typeof(INPUT)));
+    [StructLayout(LayoutKind.Sequential)] public struct Point {public int X,Y;}
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hwnd,ref Point point);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr key, IntPtr data);
+    public static void NewTab(IntPtr hwnd, int x, int y) {
+        var p = new Point { X = x, Y = y };
+        if (!ScreenToClient(hwnd,ref p)) throw new Exception("No window");
+        var pos = (IntPtr)((p.Y << 16) | (p.X & 0xffff));
+        foreach(uint m in new uint[]{0x200,0x201,0x202})
+            if (!PostMessage(hwnd,m,(IntPtr)(m == 0x201 ? 1 : 0),pos)) throw new Exception("New tab click failed");
     }
 }
 "@
-
 function Get-TreeMemoryMb([int]$rootPid) {
-    $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, WorkingSetSize
+    $all = Get-CimInstance -Query 'SELECT ProcessId, ParentProcessId, Name, WorkingSetSize FROM Win32_Process'
     $queue = [System.Collections.Generic.Queue[int]]::new()
     $seen = [System.Collections.Generic.HashSet[int]]::new()
     $queue.Enqueue($rootPid)
@@ -88,55 +58,90 @@ function Get-TreeMemoryMb([int]$rootPid) {
     }
 }
 
-$profile = Join-Path $env:TEMP ("oxibrowser-bench-" + [System.Diagnostics.Process]::GetCurrentProcess().Id)
-New-Item -ItemType Directory -Force -Path $profile | Out-Null
-$env:OXIBROWSER_PROFILE_DIR = $profile
-$env:OXIBROWSER_OFFLINE = "1"
-$proc = $null
-$samples = @()
 
+function Wait-TabCount([int]$expected) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $count = 0
+    do {
+        if ($proc.HasExited) { throw 'Browser closed during tab check' }
+        $bar = $root.FindFirst([System.Windows.Automation.TreeScope]::Children,$barFilter)
+        if ($bar) {
+            $count = $bar.FindAll([System.Windows.Automation.TreeScope]::Children,$tabFilter).Count
+            if ($count -eq $expected) { return $count }
+            if ($count -gt $expected) { break }
+        }
+        Start-Sleep -Milliseconds 80
+    } while ($watch.ElapsedMilliseconds -lt 7000)
+    throw "Expected $expected tabs, UI Automation found $count"
+}
+function Get-Median($values) {
+    $values = @($values | Sort-Object)
+    $mid = [int][math]::Floor($values.Count / 2)
+    if ($values.Count % 2) { return $values[$mid] }
+    return ($values[$mid-1]+$values[$mid])/2
+}
+$control = [System.Windows.Automation.AutomationElement]::ControlTypeProperty
+$barFilter = [System.Windows.Automation.PropertyCondition]::new($control,[System.Windows.Automation.ControlType]::Tab)
+$tabFilter = [System.Windows.Automation.PropertyCondition]::new($control,[System.Windows.Automation.ControlType]::TabItem)
+$newFilter = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Yeni Sekme')
+$oldProfile = $env:OXIBROWSER_PROFILE_DIR
+$oldOffline = $env:OXIBROWSER_OFFLINE
+$rows = @()
+$counts = @($TabCounts | Sort-Object -Unique)
+if (!$counts.Count -or $counts[0] -lt 1) { throw 'Positive tab counts required' }
 try {
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $proc = Start-Process -FilePath $ExePath -PassThru
-    $h = [IntPtr]::Zero
-    while ($sw.ElapsedMilliseconds -lt 15000) {
-        if ($proc.HasExited) { throw "Exited prematurely: $($proc.ExitCode)" }
-        $h = [WBench]::Find([uint32]$proc.Id)
-        if ($h -ne [IntPtr]::Zero) { break }
-        Start-Sleep -Milliseconds 50
-    }
-    $windowReadyMs = $sw.ElapsedMilliseconds
-    Start-Sleep -Milliseconds 2500
-
-    $currentTabs = 1
-    foreach ($target in ($TabCounts | Sort-Object)) {
-        while ($currentTabs -lt $target) {
-            [WBench]::SetForegroundWindow($h) | Out-Null
-            Start-Sleep -Milliseconds 120
-            [WBench]::CtrlT()
-            $currentTabs++
-            Start-Sleep -Milliseconds 650
+    $env:OXIBROWSER_OFFLINE = '1'
+    foreach ($n in 1..$Runs) {
+        $proc = $null
+        $env:OXIBROWSER_PROFILE_DIR = Join-Path $OutDir ('profile-' + [guid]::NewGuid().ToString('N'))
+        try {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $proc = Start-Process -FilePath $ExePath -WindowStyle Hidden -PassThru
+            do {
+                $proc.Refresh()
+                if ($proc.HasExited) { throw 'Browser exited before opening a window' }
+                $hwnd = $proc.MainWindowHandle
+                if ($hwnd -ne [IntPtr]::Zero -and $proc.MainWindowTitle -match 'OxiBrowser') { break }
+                Start-Sleep -Milliseconds 15
+            } while ($sw.ElapsedMilliseconds -lt 15000)
+            if ($hwnd -eq [IntPtr]::Zero -or $proc.MainWindowTitle -notmatch 'OxiBrowser') { throw 'Window timeout' }
+            $ready = $sw.ElapsedMilliseconds
+            Start-Sleep -Milliseconds 2600
+            $proc.Refresh()
+            $hwnd = $proc.MainWindowHandle
+            $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $tabs = Wait-TabCount 1
+            $samples = @()
+            foreach ($target in $counts) {
+                while ($tabs -lt $target) {
+                    $button = $root.FindFirst([System.Windows.Automation.TreeScope]::Children,$newFilter)
+                    $rect = $button.Current.BoundingRectangle
+                    [WBench]::NewTab($hwnd,($rect.X+$rect.Width/2),($rect.Y+$rect.Height/2))
+                    $tabs = Wait-TabCount ($tabs + 1)
+                }
+                Start-Sleep -Milliseconds 1200
+                $actual = Wait-TabCount $target
+                $mem = Get-TreeMemoryMb $proc.Id
+                if (!$mem.shell_mb -or !$mem.webview2_procs) { throw 'Missing browser or WebView2 process' }
+                $samples += [pscustomobject]@{tabs=$actual; shell_mb=$mem.shell_mb; webview2_mb=$mem.webview2_mb; webview2_procs=$mem.webview2_procs; total_mb=$mem.total_mb}
+            }
+            $rows += [pscustomobject]@{run=$n; window_ready_ms=$ready; samples=$samples}
+            $rows[-1] | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutDir "run-$n.json")
+        } finally {
+            if ($proc -and !$proc.HasExited) {
+                [void]$proc.CloseMainWindow()
+                if (!$proc.WaitForExit(5000)) { $proc.Kill(); Write-Warning 'Window failed to close' }
+            }
         }
-        Start-Sleep -Milliseconds 1200
-        $mem = Get-TreeMemoryMb -rootPid $proc.Id
-        $samples += [pscustomobject]@{
-            tabs = $currentTabs
-            shell_mb = $mem.shell_mb
-            webview2_mb = $mem.webview2_mb
-            webview2_procs = $mem.webview2_procs
-            total_mb = $mem.total_mb
-            mb_per_tab = [Math]::Round($mem.total_mb / [Math]::Max(1, $currentTabs), 2)
-        }
     }
-
-    [pscustomobject]@{
-        exe = $ExePath
-        window_ready_ms = $windowReadyMs
-        samples = $samples
-    } | ConvertTo-Json -Depth 5
+    $medians = foreach ($count in $counts) {
+        $group = @($rows.samples | Where-Object tabs -eq $count)
+        [pscustomobject]@{tabs=$count; shell_mb=Get-Median $group.shell_mb; webview2_mb=Get-Median $group.webview2_mb; total_mb=Get-Median $group.total_mb}
+    }
+    $result = [pscustomobject]@{exe=$ExePath; runs=$rows; median_window_ms=Get-Median $rows.window_ready_ms; medians=$medians}
+    $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutDir 'bench.json')
+    $result | Select-Object median_window_ms,medians | ConvertTo-Json -Depth 4
 } finally {
-    if ($proc -and -not $proc.HasExited) {
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-    }
-    Remove-Item -LiteralPath $profile -Recurse -Force -ErrorAction SilentlyContinue
+    $env:OXIBROWSER_PROFILE_DIR = $oldProfile
+    $env:OXIBROWSER_OFFLINE = $oldOffline
 }

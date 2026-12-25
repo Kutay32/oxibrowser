@@ -31,4 +31,9 @@ Bu liste, OxiBrowser `v0.2.0+` üzerinde gerçek kullanıcılarla yapılacak kı
 ## Geri Bildirim Kaydı
 | Test Eden | Tarih | Senaryo / Madde | Sonuç | Not / İyileştirme Önerisi |
 | :--- | :--- | :--- | :--- | :--- |
-| | | | | |
+| Otomatik test | 26.12.2026 | Faz 14B, uzun Türkçe adres ve imleç | Geçti | %100, %125, %150, %200 için metin dilimi, seçim ve konum hesapları. AltGr ve Home/End birim testleri ayrıca çalıştı. |
+| Windows UI Automation | 26.12.2026 | Adres odağı, değer değiştirme, yeni sekme | Geçti | İki yerel test sitesi ve geçici profil kullanıldı. |
+| Windows UI Automation | 26.12.2026 | Menü ve Esc | Geçti | Menü düğmesinden açıldı. Ok tuşları ve Enter ile %110 yakınlaştırma, Esc ile menü düğmesine dönüş doğrulandı. |
+| Windows sürüm derlemesi | 26.12.2026 | Dikey liste ve paneller | Geçti | Açık ve koyu temada kaydırılan 30 sekmede üçüncü satır kapatıldı. Bölünmüş görünümde uyutma, F11 ve dar pencerede HTML5 tam ekran dönüşü denendi. |
+| WebView2 | 26.12.2026 | İzinler | 24/24 | İki site ve dört izin için üç karar motor olayında okundu. Test derlemesi donanım erişiminden önce isteği reddetti. Sıfırlama ve gizli kararlar ayrıca birim testleriyle doğrulandı. |
+| NVDA | 26.12.2026 | Dört ölçekte ekran okuyucu, palet, menü ve sayfaya dönüş | Bekliyor | NVDA kurulu olmadığından sesli geri bildirim ve gerçek ekran ölçeği matrisi doğrulanmadı. |

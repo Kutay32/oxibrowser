@@ -8,11 +8,11 @@
 
 [![CI](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/badge/Version-0.2.0-teal)](CHANGELOG.md)
-[![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/Edition-2021-informational)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#kurulum-ve-derleme)
-[![Tests](https://img.shields.io/badge/Tests-266%20Unit%20%2B%2059%20Pentest%20%2B%204%20Compat-brightgreen)](#test-ve-ci-doğrulama)
+[![Tests](https://img.shields.io/badge/Tests-295%20Unit%20%2B%2060%20Pentest%20%2B%204%20Compat-brightgreen)](#test-ve-ci-doğrulama)
 
 [Özellikler](#-özellikler) • [Mühendislik İlkeleri](#-mühendislik-i̇lkeleri-ne--nasıl--neden) • [Kurulum](#-kurulum-ve-derleme) • [Mimari](#-mimari) • [Kısayollar](#-klavye-kısayolları) • [İç Sayfalar](#-i̇ç-sayfalar-about)
 
@@ -111,7 +111,7 @@ Projedeki her ana bileşen, ölçülebilir bir güvenlik, performans veya bakım
 
 | Katman | Teknoloji |
 | :--- | :--- |
-| Dil & Sürüm | Rust 1.75+ (Edition 2021) |
+| Dil & Sürüm | Rust 1.89+ (Edition 2021) |
 | Pencere & Olay Döngüsü | `winit 0.30` |
 | 2D Çizim & Piksel Tamponu | `tiny-skia 0.11`, `softbuffer 0.4` |
 | Web Motoru | `wry 0.55` (`devtools` özelliği aktif) |
@@ -126,7 +126,7 @@ Projedeki her ana bileşen, ölçülebilir bir güvenlik, performans veya bakım
 ## 📦 Kurulum ve Derleme
 
 ### Gereksinimler
-- **Rust** 1.75+ (Edition 2021)
+- **Rust** 1.89+ (Edition 2021)
 - **Windows:** Windows 10/11, WebView2 Runtime ve MSVC (`VS 2022` Build Tools)
 - **macOS:** macOS 11.0+ ve Xcode Command Line Tools
 - **Linux:** `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `pkg-config`
@@ -149,22 +149,29 @@ cargo run -- https://example.com
 
 ---
 
+## Faz 12–14 kullanım notları
+
+- `about:sync` üzerinden yerel yedeği önizleyip yalnızca yer imleri ve geçmişi ya da sekmeleri de içe aktarabilirsiniz. Parolalar yedeklenmez.
+- `Ctrl+K` paletinde “Aktif sekmeyi grupla” ile başlayın. `grup ad Araştırma`, `grup ekle Araştırma`, `grup renk mor` ve `grup çıkar` komutları etkin sekmeyi veya grubunu düzenler.
+- `F10` menüyü açar. Ok tuşlarıyla seçip Enter ile çalıştırın. Esc menü düğmesine döner.
+- Windows'ta `about:permissions` ile kamera, mikrofon, bildirim ve konumu siteye göre ayarlayabilirsiniz. Gizli tercihler son gizli sekmeyle kapanır.
+
 ## 🧪 Test ve CI Doğrulama
 
-Depo, **266 birim testi**, **59 penetrasyon/güvenlik testi** (Suite 1–12) ve **4 site uyumluluk regresyon testi** olmak üzere toplam **329 otomatik test** (ayrıca **2** canlı TLS/Cloudflare DoH testi) içerir.
+Depo, **295 birim testi**, **60 penetrasyon/güvenlik testi** (Suite 1–12) ve **4 site uyumluluk regresyon testi** olmak üzere toplam **359 otomatik test** (ayrıca **3** ayrı TLS, Cloudflare DoH ve eklenti testi) içerir.
 
 ```bash
 # Kütüphane (birim) testleri
-cargo test --lib
+cargo test --locked --lib
 
 # Penetrasyon ve güvenlik test paketi
-cargo test --test pentest_security
+cargo test --locked --test pentest_security
 
 # Site uyumluluk regresyon testleri
-cargo test --test site_compat_regression
+cargo test --locked --test site_compat_regression
 
 # Tüm hedeflerin derleme kontrolü
-cargo check --all-targets
+cargo check --locked --all-targets
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerinde **Windows**, **macOS** ve **Linux** koşucularında tüm test paketlerini çalıştırır; ayrıca `hygiene` işi ile `LICENSE`, `THIRD_PARTY_NOTICES.md` ve `Cargo.lock` takibini doğrular.
@@ -236,7 +243,7 @@ CHANGELOG.md                # Sürüm değişiklik günlüğü (v0.1.0 → v0.2.
 THIRD_PARTY_NOTICES.md      # Üçüncü parti bağımlılık lisans dökümü
 assets/                     # AppIcon.ico/.icns/.iconset, plist ve entitlements
 scripts/                    # macOS bundle, iOS build ve ikon üretim betikleri
-tests/pentest_security.rs   # 54 penetrasyon ve güvenlik regresyon testi (Suite 1–11)
+tests/pentest_security.rs   # 60 penetrasyon ve güvenlik regresyon testi (Suite 1–12)
 src/
 ├── main.rs                 # Binary giriş noktası
 ├── lib.rs                  # Kütüphane kökü ve modül dışa aktarımları
@@ -287,7 +294,7 @@ src/
 
 1. Depoyu fork edin ve yeni bir dal oluşturun (`git checkout -b feat/yeni-ozellik`).
 2. Değişikliklerinizi yapın; güvenlik veya yönlendirme dokunulduysa `tests/pentest_security.rs` testlerini ekleyin.
-3. Yerel doğrulamayı çalıştırın (`cargo test --lib && cargo test --test pentest_security`).
+3. Yerel doğrulamayı çalıştırın (`cargo test --locked --lib && cargo test --locked --test pentest_security`).
 4. Değişikliklerinizi açıklayıcı bir mesajla commit edip Pull Request açın.
 
 ---

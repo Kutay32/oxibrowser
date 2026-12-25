@@ -18,13 +18,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run library tests
-        run: cargo test --lib
+        run: cargo test --locked --lib
       - name: Run penetration & security test suite
-        run: cargo test --test pentest_security
+        run: cargo test --locked --test pentest_security
       - name: Run site compatibility regression suite
-        run: cargo test --test site_compat_regression
+        run: cargo test --locked --test site_compat_regression
       - name: Check all targets
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
 
   test-macos:
     name: Test (macOS)
@@ -34,13 +34,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run library tests
-        run: cargo test --lib
+        run: cargo test --locked --lib
       - name: Run penetration & security test suite
-        run: cargo test --test pentest_security
+        run: cargo test --locked --test pentest_security
       - name: Run site compatibility regression suite
-        run: cargo test --test site_compat_regression
+        run: cargo test --locked --test site_compat_regression
       - name: Check all targets
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
 
   test-linux:
     name: Test (Linux)
@@ -58,13 +58,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run library tests
-        run: cargo test --lib
+        run: cargo test --locked --lib
       - name: Run penetration & security test suite
-        run: cargo test --test pentest_security
+        run: cargo test --locked --test pentest_security
       - name: Run site compatibility regression suite
-        run: cargo test --test site_compat_regression
+        run: cargo test --locked --test site_compat_regression
       - name: Check all targets
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
+
+  msrv:
+    name: Minimum Rust (1.89)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets
 
   hygiene:
     name: Repo Hygiene & License Check

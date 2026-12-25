@@ -128,6 +128,19 @@ const FOOTER_ITEMS: &[(MenuAction, &str, &str)] = &[
 ];
 
 /// Açılır menüdeki tüm tıklanabilir bölgeleri (çizim ve hit-test tek kaynak) döndürür.
+pub fn keyboard_action(current: Option<MenuAction>, forward: bool) -> Option<MenuAction> {
+    let rects = popup_hit_rects();
+    let len = rects.len();
+    if len == 0 { return None; }
+    let index = match rects.iter().position(|r| Some(r.action) == current) {
+        Some(index) if forward => (index + 1) % len,
+        Some(index) => (index + len - 1) % len,
+        None if forward => 0,
+        None => len - 1,
+    };
+    Some(rects[index].action)
+}
+
 pub fn popup_hit_rects() -> Vec<MenuHitRect> {
     let mut rects = Vec::with_capacity(24);
 
@@ -1017,6 +1030,20 @@ mod tests {
                 assert!(separated, "overlap between {:?} and {:?}", a.action, b.action);
             }
         }
+    }
+
+    #[test]
+    fn keyboard_navigation_can_reach_zoom_and_wraps() {
+        let first = keyboard_action(None, true);
+        let mut selected = first;
+        let mut zoom = false;
+        for _ in popup_hit_rects() {
+            zoom |= selected == Some(MenuAction::ZoomIn);
+            selected = keyboard_action(selected, true);
+        }
+        assert!(zoom);
+        assert_eq!(selected, first);
+        assert_eq!(keyboard_action(first, false), keyboard_action(None, false));
     }
 
     #[test]
