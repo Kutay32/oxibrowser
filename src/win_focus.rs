@@ -226,6 +226,113 @@ pub fn show_in_folder(path: &std::path::Path) -> bool {
     }
 }
 
+/// İndirme klasörü yolunu doğrular; mutlak yol olmalı, null bayt içermemeli, mevcut bir dosya olmamalı.
+/// Klasör yoksa üst dizinin varlığını kontrol edip oluşturur ve kanonik yol döndürür.
+pub fn validate_download_dir(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let raw = path.as_os_str();
+    if raw.is_empty() {
+        return Err("İndirme klasörü yolu boş olamaz.".to_string());
+    }
+    if path.to_string_lossy().contains('\0') {
+        return Err("İndirme klasörü yolu geçersiz karakter içeriyor.".to_string());
+    }
+    if !path.is_absolute() {
+        return Err("İndirme klasörü mutlak bir yol olmalıdır.".to_string());
+    }
+    if path.is_file() {
+        return Err("Seçilen yol bir klasör değil, dosya.".to_string());
+    }
+    if !path.exists() {
+        let Some(parent) = path.parent() else {
+            return Err("Üst dizin bulunamadı.".to_string());
+        };
+        if !parent.is_dir() {
+            return Err("Üst dizin mevcut değil.".to_string());
+        }
+        std::fs::create_dir_all(path)
+            .map_err(|e| format!("İndirme klasörü oluşturulamadı: {e}"))?;
+    }
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| format!("İndirme klasörü doğrulanamadı: {e}"))?;
+    if !canon.is_dir() {
+        return Err("Seçilen yol geçerli bir klasör değil.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if !stripped.starts_with("UNC\\") {
+                return Ok(std::path::PathBuf::from(stripped));
+            }
+        }
+    }
+    Ok(canon)
+}
+
+/// Yerel klasör seçici diyalog (Windows: `IFileOpenDialog` / `FOS_PICKFOLDERS`).
+/// İptal edilirse veya desteklenmeyen platformda `None` döner.
+pub fn pick_folder_dialog(initial_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+            FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        };
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = hr.is_ok();
+            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                return None;
+            }
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+            let _com = ComGuard(should_uninit);
+
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut opts = dialog.GetOptions().unwrap_or_default();
+            opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+            dialog.SetOptions(opts).ok()?;
+            let title = HSTRING::from("İndirme klasörünü seçin");
+            let _ = dialog.SetTitle(&title);
+
+            if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
+                let dir_str = HSTRING::from(dir.as_os_str());
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&dir_str, None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
+
+            if dialog.Show(None).is_err() {
+                return None;
+            }
+            let result = dialog.GetResult().ok()?;
+            let pwstr = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let selected = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            selected.map(std::path::PathBuf::from)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = initial_dir;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +389,27 @@ mod tests {
         assert!(validate_existing_file_path(&missing).is_none());
         assert!(!show_in_folder(&missing));
         assert!(validate_existing_file_path(std::path::Path::new("")).is_none());
+    }
+
+    #[test]
+    fn validate_download_dir_handles_valid_new_relative_file_and_empty() {
+        let dir = std::env::temp_dir().join(format!("oxibrowser-dldir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempFileGuard(dir.clone());
+
+        assert!(validate_download_dir(&dir).is_ok());
+
+        let nested = dir.join("alt-indirilenler");
+        let created = validate_download_dir(&nested).expect("alt klasör oluşturulmalı");
+        assert!(created.is_dir());
+
+        let file = dir.join("dosya.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validate_download_dir(&file).is_err());
+
+        assert!(validate_download_dir(std::path::Path::new("relative/path")).is_err());
+        assert!(validate_download_dir(std::path::Path::new("")).is_err());
+        assert!(validate_download_dir(std::path::Path::new("C:\\bad\0dir")).is_err());
     }
 }

@@ -9,19 +9,26 @@ use tiny_skia::Pixmap;
 pub const OMNIBOX_ROW_HEIGHT: f32 = 28.0;
 pub const OMNIBOX_MAX_ITEMS: usize = 5;
 
-const INTERNAL_PAGES: &[(&str, &str)] = &[
+const USER_PAGES: &[(&str, &str)] = &[
+    ("Ayarlar", "about:settings"),
+    ("Geçmiş", "about:history"),
+    ("İndirilenler", "about:downloads"),
+    ("Yer İmleri", "about:bookmarks"),
+    ("Hesap", "about:account"),
     ("OxiVault — Şifre Kasası", "about:vault"),
+    ("Chrome/Edge'den İçe Aktar", "about:import"),
+];
+
+const ADVANCED_PAGES: &[(&str, &str)] = &[
     ("Güvenlik ve TLS", "about:security"),
     ("OxiShield — Koruma", "about:shield"),
     ("Performans ve Hızlandırma", "about:performance"),
-    ("Yer İmleri", "about:bookmarks"),
-    ("Geçmiş", "about:history"),
-    ("İndirilenler", "about:downloads"),
     ("Şifreler", "about:passwords"),
     ("Cookie'ler", "about:cookies"),
-    ("Ayarlar", "about:settings"),
-    ("Chrome/Edge'den İçe Aktar", "about:import"),
-    ("Hesap", "about:account"),
+    ("Sync", "about:sync"),
+    ("Uzantılar", "about:extensions"),
+    ("DevTools", "about:devtools"),
+    ("Sürüm Bilgisi", "about:version"),
     ("Profil", "about:profile"),
 ];
 
@@ -105,7 +112,7 @@ pub fn suggest(
         }
     }
 
-    for &(title, url) in INTERNAL_PAGES {
+    for &(title, url) in USER_PAGES {
         let base = score_candidate(&title.to_lowercase(), url, &q);
         if base > 0 {
             candidates.push(OmniboxSuggestion {
@@ -114,6 +121,20 @@ pub fn suggest(
                 kind: SuggestionKind::InternalPage,
                 score: base,
             });
+        }
+    }
+
+    if q.starts_with("about:") {
+        for &(title, url) in ADVANCED_PAGES {
+            let base = score_candidate(&title.to_lowercase(), url, &q);
+            if base > 0 {
+                candidates.push(OmniboxSuggestion {
+                    title: title.to_string(),
+                    url: url.to_string(),
+                    kind: SuggestionKind::InternalPage,
+                    score: base,
+                });
+            }
         }
     }
 
@@ -322,6 +343,15 @@ mod tests {
         assert_eq!(internal.len(), 1);
         assert_eq!(internal[0].url, "about:vault");
         assert_eq!(internal[0].kind, SuggestionKind::InternalPage);
+    }
+
+    #[test]
+    fn hides_advanced_about_pages_unless_about_prefix_typed() {
+        let plain = suggest("sec", &[], &[], 5);
+        assert!(plain.iter().all(|s| s.url != "about:security"));
+
+        let explicit = suggest("about:sec", &[], &[], 5);
+        assert!(explicit.iter().any(|s| s.url == "about:security"));
     }
 
     #[test]

@@ -43,6 +43,7 @@ enum ChromeHit {
     Back,
     Forward,
     Refresh,
+    Home,
     FindToggle,
     UrlBar,
     SearchAction,
@@ -186,6 +187,8 @@ impl BrowserUI {
             pending_webview_focus: Arc::new(Mutex::new(false)),
             pending_find_results: Arc::new(Mutex::new(None)),
             pending_https_upgrades: Arc::new(Mutex::new(Vec::new())),
+            pending_start_searches: Arc::new(Mutex::new(Vec::new())),
+            pending_pick_download_dir: Arc::new(Mutex::new(false)),
             last_window_title: String::new(),
             last_titlebar_click: None,
             anim_last_frame: None,
@@ -252,6 +255,8 @@ struct BrowserApp {
     pending_webview_focus: Arc<Mutex<bool>>,
     pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
     pending_https_upgrades: Arc<Mutex<Vec<(u32, String)>>>,
+    pending_start_searches: Arc<Mutex<Vec<String>>>,
+    pending_pick_download_dir: Arc<Mutex<bool>>,
     last_window_title: String,
     last_titlebar_click: Option<(Instant, f32, f32)>,
     anim_last_frame: Option<Instant>,
@@ -845,6 +850,10 @@ impl ApplicationHandler for BrowserApp {
                         Some(ChromeHit::Refresh) => {
                             self.reload_active();
                         }
+                        Some(ChromeHit::Home) => {
+                            let home = self.lock_browser().profile.data.settings.home_url.clone();
+                            self.navigate_active(&home);
+                        }
                         Some(ChromeHit::FindToggle) => {
                             self.toggle_find_bar();
                         }
@@ -896,7 +905,8 @@ impl ApplicationHandler for BrowserApp {
                             self.request_redraw();
                         }
                         Some(ChromeHit::NewTab) => {
-                            self.create_tab("about:welcome");
+                            let url = self.lock_browser().new_tab_target_url();
+                            self.create_tab(&url);
                         }
                         Some(ChromeHit::CloseTab(idx)) => {
                             let target_id = {
@@ -1261,7 +1271,8 @@ impl ApplicationHandler for BrowserApp {
                             self.reopen_last_closed_tab();
                         }
                         PhysicalKey::Code(KeyCode::KeyT) if primary => {
-                            self.create_tab("about:welcome");
+                            let url = self.lock_browser().new_tab_target_url();
+                            self.create_tab(&url);
                         }
                         PhysicalKey::Code(KeyCode::KeyW) if primary => {
                             let active_id = self.lock_browser().active_tab_id();
@@ -1349,6 +1360,10 @@ impl ApplicationHandler for BrowserApp {
                         {
                             let vh = self.lock_browser().viewport_height;
                             self.smooth_scroll_by(vh * 0.8);
+                        }
+                        PhysicalKey::Code(KeyCode::Home) if is_alt => {
+                            let home = self.lock_browser().profile.data.settings.home_url.clone();
+                            self.navigate_active(&home);
                         }
                         PhysicalKey::Code(KeyCode::Home)
                             if self.focus_target == FocusTarget::WebPage =>
@@ -1455,6 +1470,8 @@ impl ApplicationHandler for BrowserApp {
         }
         self.drain_pending_webview_focus();
         self.drain_pending_find_results();
+        self.drain_pending_start_searches();
+        self.drain_pending_pick_download_dir();
         self.refresh_autofill_banner();
         self.apply_password_autofill();
         let browser_loading = self
@@ -1559,7 +1576,10 @@ impl BrowserApp {
         }
         self.update_webview_bounds();
         match action {
-            MenuAction::NewTab => self.create_tab("about:welcome"),
+            MenuAction::NewTab => {
+                let url = self.lock_browser().new_tab_target_url();
+                self.create_tab(&url);
+            }
             MenuAction::IncognitoTab => self.create_incognito_tab(),
             MenuAction::ReopenClosedTab => self.reopen_last_closed_tab(),
             MenuAction::Vault => self.navigate_active("about:vault"),
@@ -1765,6 +1785,8 @@ impl BrowserApp {
         let copy_texts_for_ipc = self.pending_copy_texts.clone();
         let webview_focus_for_ipc = self.pending_webview_focus.clone();
         let find_results_for_ipc = self.pending_find_results.clone();
+        let start_searches_for_ipc = self.pending_start_searches.clone();
+        let pick_dl_for_ipc = self.pending_pick_download_dir.clone();
 
         let init_script = if adblock_enabled {
             format!(
@@ -1881,6 +1903,41 @@ impl BrowserApp {
                             }
                         }
                     }
+                    "start-search" => {
+                        let authorized = browser_for_ipc
+                            .lock()
+                            .ok()
+                            .map(|b| {
+                                let tab_url = b.tab(tab_id).map(|t| t.url.as_str());
+                                is_authorized_start_page_ipc(&source_url, tab_url)
+                            })
+                            .unwrap_or(false);
+                        if authorized {
+                            if let Some(text) = message.text {
+                                let clean = text.trim().to_string();
+                                if !clean.is_empty() && clean.len() <= 2048 {
+                                    if let Ok(mut queue) = start_searches_for_ipc.lock() {
+                                        queue.push(clean);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "pick-download-dir" => {
+                        let authorized = browser_for_ipc
+                            .lock()
+                            .ok()
+                            .map(|b| {
+                                let tab_url = b.tab(tab_id).map(|t| t.url.as_str());
+                                is_authorized_settings_ipc(&source_url, tab_url)
+                            })
+                            .unwrap_or(false);
+                        if authorized {
+                            if let Ok(mut flag) = pick_dl_for_ipc.lock() {
+                                *flag = true;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             })
@@ -1945,7 +2002,15 @@ impl BrowserApp {
                 NewWindowResponse::Deny
             })
             .with_download_started_handler(move |url, path| {
-                let target = download_target_for_url(&url, path);
+                let downloads_dir = browser_for_download_started
+                    .lock()
+                    .map(|b| b.effective_download_dir())
+                    .unwrap_or_else(|_| {
+                        dirs::download_dir()
+                            .or_else(dirs::home_dir)
+                            .unwrap_or_else(|| PathBuf::from("."))
+                    });
+                let target = download_target_for_url(&url, path, &downloads_dir);
                 *path = target.clone();
                 if let Ok(mut browser) = browser_for_download_started.lock() {
                     browser.record_download_started(url, target);
@@ -2519,6 +2584,58 @@ impl BrowserApp {
         }
     }
 
+    fn drain_pending_start_searches(&mut self) {
+        let queries: Vec<String> = match self.pending_start_searches.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => return,
+        };
+        for query in queries {
+            self.navigate_active(&query);
+        }
+    }
+
+    fn drain_pending_pick_download_dir(&mut self) {
+        let should_pick = match self.pending_pick_download_dir.lock() {
+            Ok(mut flag) => {
+                let prev = *flag;
+                *flag = false;
+                prev
+            }
+            Err(_) => false,
+        };
+        if !should_pick {
+            return;
+        }
+        let current_dir = self.lock_browser().effective_download_dir();
+        let Some(picked) = crate::win_focus::pick_folder_dialog(Some(&current_dir)) else {
+            return;
+        };
+        let refresh_target = {
+            let mut browser = self.lock_browser();
+            if let Err(err) = browser.set_download_dir(Some(picked)) {
+                browser.status_message = err;
+            }
+            let is_settings = browser
+                .active_tab()
+                .map(|t| t.url == "about:settings")
+                .unwrap_or(false);
+            if is_settings {
+                Some((
+                    browser.active_tab_id(),
+                    browser.navigation_target_for_url("about:settings"),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((Some(tab_id), target)) = refresh_target {
+            if let Some(wv) = self.webviews.get(&tab_id) {
+                apply_navigation_target(wv, target);
+            }
+        }
+        self.request_redraw();
+    }
+
     fn drain_pending_shortcuts(&mut self) {
         let actions: Vec<String> = match self.pending_shortcuts.lock() {
             Ok(mut queue) => queue.drain(..).collect(),
@@ -2526,7 +2643,10 @@ impl BrowserApp {
         };
         for action in actions {
             match action.as_str() {
-                "new-tab" => self.create_tab("about:welcome"),
+                "new-tab" => {
+                    let url = self.lock_browser().new_tab_target_url();
+                    self.create_tab(&url);
+                }
                 "incognito-tab" => self.create_incognito_tab(),
                 "close-tab" => {
                     let active_id = self.lock_browser().active_tab_id();
@@ -3243,11 +3363,7 @@ fn apply_navigation_target(webview: &WebView, target: NavigationTarget) {
     }
 }
 
-fn download_target_for_url(url: &str, suggested: &Path) -> PathBuf {
-    let downloads_dir = dirs::download_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
+fn download_target_for_url(url: &str, suggested: &Path, downloads_dir: &Path) -> PathBuf {
     let name = suggested
         .file_name()
         .and_then(|name| name.to_str())
@@ -3464,6 +3580,22 @@ pub fn is_internal_ipc_source(source_url: &str) -> bool {
 pub fn is_authorized_vault_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
     let trimmed = source_url.trim();
     tab_url == Some("about:vault")
+        && is_internal_ipc_source(trimmed)
+        && !trimmed.starts_with("file://")
+}
+
+/// Giriş sayfası (`about:welcome`) arama IPC mesajı için katı yetki doğrulaması.
+pub fn is_authorized_start_page_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
+    let trimmed = source_url.trim();
+    tab_url == Some("about:welcome")
+        && is_internal_ipc_source(trimmed)
+        && !trimmed.starts_with("file://")
+}
+
+/// Ayarlar (`about:settings`) klasör seçici IPC mesajı için katı yetki doğrulaması.
+pub fn is_authorized_settings_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
+    let trimmed = source_url.trim();
+    tab_url == Some("about:settings")
         && is_internal_ipc_source(trimmed)
         && !trimmed.starts_with("file://")
 }
@@ -4123,11 +4255,14 @@ fn draw_toolbar(
         refresh_hover,
         scale,
     );
+    // Home button
+    let home_hover = hovered_toolbar_btn == Some(ChromeHit::Home);
+    draw_nav_button(pixmap, 120.0 * scale, btn_y, "home", true, home_hover, scale);
     // Find toggle button (Ctrl+F)
     let find_hover = hovered_toolbar_btn == Some(ChromeHit::FindToggle);
     draw_nav_button(
         pixmap,
-        120.0 * scale,
+        156.0 * scale,
         btn_y,
         "search",
         true,
@@ -4136,8 +4271,8 @@ fn draw_toolbar(
     );
 
     // URL bar (Chrome Refresh pill)
-    let address_x = 158.0 * scale;
-    let address_w = (logical_width - 158.0 - 126.0).max(140.0) * scale;
+    let address_x = 194.0 * scale;
+    let address_w = (logical_width - 194.0 - 126.0).max(140.0) * scale;
     let url_y = y + 7.0 * scale;
     let url_h = 32.0 * scale;
     let url_r = 16.0 * scale;
@@ -4181,16 +4316,22 @@ fn draw_toolbar(
         lock_color,
     );
 
-    // URL text - show typed text when focused, URL when not
+    // URL text - show typed text when focused, hide raw about:welcome / about:blank as placeholder
+    let is_start_placeholder = !chrome.url_bar_focused
+        && (chrome.url.is_empty()
+            || chrome.url == "about:welcome"
+            || chrome.url == "about:blank");
     let url_display = if chrome.url_bar_focused {
         chrome.url_bar_text.as_str()
-    } else if chrome.url.is_empty() {
-        "Aramak veya URL girin..."
+    } else if is_start_placeholder {
+        "Arama yapın veya URL girin"
     } else {
         chrome.url.as_str()
     };
     let url_color = if chrome.url_bar_focused {
         Color::new(31, 31, 31, 255)
+    } else if is_start_placeholder {
+        Color::new(115, 118, 125, 255)
     } else {
         Color::new(60, 64, 67, 255)
     };
@@ -4686,13 +4827,17 @@ fn hit_test_at(
     if mx >= 84.0 && mx < 114.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
         return Some(ChromeHit::Refresh);
     }
-    // Find toggle button (Ctrl+F): x=120..150
+    // Home button: x=120..150
     if mx >= 120.0 && mx < 150.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
+        return Some(ChromeHit::Home);
+    }
+    // Find toggle button (Ctrl+F): x=156..186
+    if mx >= 156.0 && mx < 186.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
         return Some(ChromeHit::FindToggle);
     }
 
-    // URL bar: x=158..width-126, y=toolbar_y+7..toolbar_y+39
-    let url_x = 158.0;
+    // URL bar: x=194..width-126, y=toolbar_y+7..toolbar_y+39
+    let url_x = 194.0;
     let url_right = (logical_width - 126.0).max(url_x + 100.0);
     // Search action icon inside URL bar, left of bookmark star
     if mx >= url_right - 68.0
@@ -4783,7 +4928,8 @@ mod tests {
         assert_eq!(hit_test(25.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Back));
         assert_eq!(hit_test(60.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Forward));
         assert_eq!(hit_test(95.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Refresh));
-        assert_eq!(hit_test(135.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::FindToggle));
+        assert_eq!(hit_test(135.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Home));
+        assert_eq!(hit_test(170.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::FindToggle));
         assert_eq!(hit_test(300.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::UrlBar));
         assert_eq!(
             hit_test(url_right - 55.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
@@ -4955,6 +5101,29 @@ mod tests {
         assert!(!is_authorized_vault_ipc("data:text/html,evil", Some("about:welcome")));
         assert!(!is_authorized_vault_ipc("about:blank", Some("https://example.com")));
         assert!(!is_authorized_vault_ipc("", None));
+    }
+
+    #[test]
+    fn start_page_and_settings_ipc_and_custom_download_target_work() {
+        assert!(is_authorized_start_page_ipc("about:blank", Some("about:welcome")));
+        assert!(is_authorized_start_page_ipc("", Some("about:welcome")));
+        assert!(!is_authorized_start_page_ipc("file:///C:/a.html", Some("about:welcome")));
+        assert!(!is_authorized_start_page_ipc("https://evil.com", Some("about:welcome")));
+        assert!(!is_authorized_start_page_ipc("about:blank", Some("https://evil.com")));
+        assert!(!is_authorized_start_page_ipc("about:blank", Some("about:settings")));
+
+        assert!(is_authorized_settings_ipc("about:blank", Some("about:settings")));
+        assert!(!is_authorized_settings_ipc("file:///C:/a.html", Some("about:settings")));
+        assert!(!is_authorized_settings_ipc("about:blank", Some("about:welcome")));
+        assert!(!is_authorized_settings_ipc("about:blank", None));
+
+        let custom_dir = PathBuf::from(r"C:\CustomDownloads");
+        let target = download_target_for_url(
+            "https://example.com/files/doc.pdf",
+            Path::new("doc.pdf"),
+            &custom_dir,
+        );
+        assert_eq!(target, custom_dir.join("doc.pdf"));
     }
 
     #[test]

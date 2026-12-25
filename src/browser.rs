@@ -175,6 +175,10 @@ pub struct BrowserSettings {
     pub dns_provider: crate::dns::DnsProvider,
     #[serde(default = "default_true")]
     pub adblock_ubol_enabled: bool,
+    #[serde(default)]
+    pub download_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub new_tab_uses_home: bool,
 }
 
 impl Default for BrowserSettings {
@@ -192,6 +196,8 @@ impl Default for BrowserSettings {
             tab_sleep_minutes: default_tab_sleep_minutes(),
             dns_provider: crate::dns::DnsProvider::Cloudflare,
             adblock_ubol_enabled: true,
+            download_dir: None,
+            new_tab_uses_home: false,
         }
     }
 }
@@ -416,7 +422,7 @@ fn title_for_url(url: &str) -> String {
         return "Geçmiş".to_string();
     }
     match url {
-        "about:welcome" => "OxiBrowser".to_string(),
+        "about:welcome" => "Yeni Sekme".to_string(),
         "about:blank" => "Yeni Sekme".to_string(),
         "about:history" => "Geçmiş".to_string(),
         "about:downloads" => "İndirilenler".to_string(),
@@ -576,6 +582,86 @@ impl Browser {
             "Reklam engelleyici kapatıldı (tehlikeli şemalar hâlâ engellenir).".to_string()
         };
         next
+    }
+
+    /// Ana sayfa URL'sini doğrular: boş veya `about:welcome` kabul edilir;
+    /// bunun dışında yalnızca geçerli `http://` veya `https://` adresleri kabul edilir.
+    pub fn validate_home_url(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:welcome") {
+            return Ok("about:welcome".to_string());
+        }
+        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("Ana sayfa adresi geçersiz kontrol karakteri içeriyor.".to_string());
+        }
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| "Ana sayfa için geçerli bir http:// veya https:// adresi girin.".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("Yalnızca http://, https:// veya Giriş Sayfası kullanılabilir.".to_string());
+        }
+        Ok(parsed.to_string())
+    }
+
+    pub fn set_home_url(&mut self, raw: &str) -> Result<String, String> {
+        let valid = Self::validate_home_url(raw)?;
+        self.profile.data.settings.home_url = valid.clone();
+        let _ = self.profile.save();
+        self.status_message = if valid == "about:welcome" {
+            "Ana sayfa OxiBrowser Giriş Sayfası olarak ayarlandı.".to_string()
+        } else {
+            format!("Ana sayfa güncellendi: {valid}")
+        };
+        Ok(valid)
+    }
+
+    pub fn new_tab_target_url(&self) -> String {
+        if self.profile.data.settings.new_tab_uses_home {
+            self.profile.data.settings.home_url.clone()
+        } else {
+            "about:welcome".to_string()
+        }
+    }
+
+    pub fn toggle_new_tab_uses_home(&mut self) -> bool {
+        let next = !self.profile.data.settings.new_tab_uses_home;
+        self.profile.data.settings.new_tab_uses_home = next;
+        let _ = self.profile.save();
+        self.status_message = if next {
+            "Yeni sekmeler artık ana sayfa adresini açacak.".to_string()
+        } else {
+            "Yeni sekmeler artık Giriş Sayfasını açacak.".to_string()
+        };
+        next
+    }
+
+    pub fn effective_download_dir(&self) -> PathBuf {
+        if let Some(ref custom) = self.profile.data.settings.download_dir {
+            if custom.is_dir() {
+                return custom.clone();
+            }
+        }
+        dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+
+    pub fn set_download_dir(&mut self, dir: Option<PathBuf>) -> Result<PathBuf, String> {
+        match dir {
+            None => {
+                self.profile.data.settings.download_dir = None;
+                let _ = self.profile.save();
+                let eff = self.effective_download_dir();
+                self.status_message = format!("İndirme klasörü varsayılana döndürüldü: {}", eff.display());
+                Ok(eff)
+            }
+            Some(path) => {
+                let valid = crate::win_focus::validate_download_dir(&path)?;
+                self.profile.data.settings.download_dir = Some(valid.clone());
+                let _ = self.profile.save();
+                self.status_message = format!("İndirme klasörü güncellendi: {}", valid.display());
+                Ok(valid)
+            }
+        }
     }
 
     /// Yeni sekme aç
@@ -888,22 +974,14 @@ impl Browser {
                     "HTTPS-Only modu kapatıldı.".to_string()
                 };
             }
-            self.current_url = "about:shield".to_string();
-            self.url_bar_text = self.current_url.clone();
-            self.url_bar_focused = false;
-            self.url_bar_select_all = false;
-            self.find_bar_active = false;
-            self.scroll_offset = 0.0;
-            if let Some(tab) = self.active_tab_mut() {
-                tab.loading = false;
-                tab.url = "about:shield".to_string();
-                tab.title = title_for_url("about:shield");
-            }
-            self.persist_session();
-            return NavigationTarget::Html {
-                html: self.about_page_html("about:shield"),
-                url: "about:shield".to_string(),
+            let target_page = if url == "about:shield-https-toggle"
+                && self.current_url == "about:settings"
+            {
+                "about:settings"
+            } else {
+                "about:shield"
             };
+            return self.finish_internal_action(target_page);
         }
 
         if matches!(url.as_str(), "about:sync-export" | "about:sync-import") {
@@ -1018,21 +1096,12 @@ impl Browser {
         if url.starts_with("about:set-search-") {
             let engine = url.trim_start_matches("about:set-search-");
             self.set_default_search_engine(engine);
-            self.current_url = "about:search-engines".to_string();
-            self.url_bar_text = self.current_url.clone();
-            self.url_bar_focused = false;
-            self.url_bar_select_all = false;
-            self.find_bar_active = false;
-            if let Some(tab) = self.active_tab_mut() {
-                tab.loading = false;
-                tab.url = "about:search-engines".to_string();
-                tab.title = title_for_url("about:search-engines");
-            }
-            self.persist_session();
-            return NavigationTarget::Html {
-                html: self.about_page_html("about:search-engines"),
-                url: "about:search-engines".to_string(),
+            let target_page = if self.current_url == "about:search-engines" {
+                "about:search-engines"
+            } else {
+                "about:settings"
             };
+            return self.finish_internal_action(target_page);
         }
 
         if url.starts_with("about:set-avatar-") {
@@ -1117,6 +1186,48 @@ impl Browser {
             self.pending_ubol_install = true;
             self.ubol_status = crate::adblock::UbolStatus::Installing;
             self.status_message = "uBlock Origin Lite indiriliyor...".to_string();
+            return self.finish_internal_action("about:settings");
+        }
+
+        if url == "about:set-home" || url.starts_with("about:set-home?") {
+            let mut raw = String::new();
+            if let Some(qs) = url.strip_prefix("about:set-home?") {
+                for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+                    if k == "url" {
+                        raw = v.into_owned();
+                        break;
+                    }
+                }
+            }
+            if let Err(err) = self.set_home_url(&raw) {
+                self.status_message = err;
+            }
+            return self.finish_internal_action("about:settings");
+        }
+
+        if url == "about:toggle-newtab-home" {
+            self.toggle_new_tab_uses_home();
+            return self.finish_internal_action("about:settings");
+        }
+
+        if url == "about:set-download-dir" || url.starts_with("about:set-download-dir?") {
+            let mut raw = String::new();
+            if let Some(qs) = url.strip_prefix("about:set-download-dir?") {
+                for (k, v) in url::form_urlencoded::parse(qs.as_bytes()) {
+                    if k == "path" {
+                        raw = v.into_owned();
+                        break;
+                    }
+                }
+            }
+            if let Err(err) = self.set_download_dir(Some(PathBuf::from(raw.trim()))) {
+                self.status_message = err;
+            }
+            return self.finish_internal_action("about:settings");
+        }
+
+        if url == "about:reset-download-dir" {
+            let _ = self.set_download_dir(None);
             return self.finish_internal_action("about:settings");
         }
 
@@ -2752,7 +2863,11 @@ impl Browser {
         self.url_bar_focused = true;
         self.url_bar_select_all = select_all;
         self.find_bar_active = false;
-        self.url_bar_text = self.current_url.clone();
+        self.url_bar_text = if self.current_url == "about:welcome" || self.current_url == "about:blank" {
+            String::new()
+        } else {
+            self.current_url.clone()
+        };
     }
 
     /// URL bar odaktan çıksın.
@@ -3006,31 +3121,174 @@ document.addEventListener('click', function (e) {
 </script>"#
     }
 
+    fn search_engine_label(&self) -> &'static str {
+        let tmpl = self.profile.data.settings.default_search_url.to_ascii_lowercase();
+        if tmpl.contains("duckduckgo") {
+            "DuckDuckGo"
+        } else if tmpl.contains("bing.com") {
+            "Bing"
+        } else if tmpl.contains("yahoo.com") {
+            "Yahoo"
+        } else {
+            "Google"
+        }
+    }
+
     fn welcome_html(&self) -> String {
+        let settings = &self.profile.data.settings;
+        let engine_label = self.search_engine_label();
+        let placeholder = format!("{engine_label} ile arayın veya adres yazın");
+
+        let (adblock_pill_cls, adblock_pill_text) = if !settings.adblock_ubol_enabled {
+            ("status-pill status-pill-muted", "Reklam Kalkanı: Kapalı")
+        } else {
+            match &self.ubol_status {
+                crate::adblock::UbolStatus::Installed(_) => ("status-pill", "uBlock Origin Lite"),
+                crate::adblock::UbolStatus::Installing => ("status-pill", "OxiShield · uBOL kuruluyor"),
+                _ => ("status-pill", "OxiShield Aktif"),
+            }
+        };
+        let dns_badge = settings.dns_provider.short_badge_tr();
+        let dns_pill_cls = if settings.dns_provider == crate::dns::DnsProvider::System {
+            "status-pill status-pill-muted"
+        } else {
+            "status-pill"
+        };
+
+        // Speed dial: önce kullanıcının http/https yer imleri (en fazla 8), azsa temiz varsayılanlarla tamamla
+        let palette = [
+            "#0f766e", "#2563eb", "#dc2626", "#7c3aed",
+            "#ea580c", "#16a34a", "#0284c7", "#475569",
+        ];
+        let mut tiles: Vec<(String, String)> = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        for bm in &self.profile.data.bookmarks {
+            let trimmed = bm.url.trim();
+            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                continue;
+            }
+            if seen_urls.insert(trimmed.to_ascii_lowercase()) {
+                tiles.push((bm.title.trim().to_string(), trimmed.to_string()));
+                if tiles.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if tiles.len() < 4 {
+            for (title, url) in [
+                ("Google", "https://www.google.com/"),
+                ("YouTube", "https://www.youtube.com/"),
+                ("GitHub", "https://github.com/"),
+                ("Wikipedia", "https://tr.wikipedia.org/"),
+            ] {
+                if seen_urls.insert(url.to_ascii_lowercase()) {
+                    tiles.push((title.to_string(), url.to_string()));
+                    if tiles.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut grid_html = String::new();
+        for (idx, (title, url)) in tiles.iter().enumerate() {
+            let host = url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+                .unwrap_or_else(|| url.clone());
+            let display_title = if title.is_empty() { host.clone() } else { title.clone() };
+            let monogram: String = display_title
+                .chars()
+                .next()
+                .unwrap_or('•')
+                .to_uppercase()
+                .to_string();
+            let color = palette[idx % palette.len()];
+            grid_html.push_str(&format!(
+                r#"<a class="shortcut-tile" href="{url}"><span class="shortcut-icon" style="background:{color};">{mono}</span><span class="shortcut-title">{title}</span><span class="shortcut-host">{host}</span></a>"#,
+                url = Self::escape_html(url),
+                color = color,
+                mono = Self::escape_html(&monogram),
+                title = Self::escape_html(&display_title),
+                host = Self::escape_html(&host),
+            ));
+        }
+
+        let start_script = r#"<script>
+(function () {
+  var clk = document.getElementById('oxi-clock');
+  function tick() {
+    if (!clk) return;
+    var d = new Date();
+    var hh = String(d.getHours()).padStart(2, '0');
+    var mm = String(d.getMinutes()).padStart(2, '0');
+    clk.textContent = hh + ':' + mm;
+  }
+  tick();
+  setInterval(tick, 30000);
+  var form = document.getElementById('start-search-form');
+  var inp = document.getElementById('start-search-input');
+  if (form) {
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var q = inp ? inp.value.trim() : '';
+      if (q && window.ipc && window.ipc.postMessage) {
+        window.ipc.postMessage(JSON.stringify({ kind: 'start-search', text: q }));
+      }
+    });
+  }
+})();
+</script>"#;
+
         format!(
-            r#"
-<!DOCTYPE html>
+            r#"<!DOCTYPE html>
 <html>
 <head>
-    <title>OxiBrowser</title>
+    <meta charset="utf-8">
+    <title>Yeni Sekme</title>
     <style>{css}</style>
 </head>
 <body>
-    <div class="container">
-        <h1>OxiBrowser</h1>
-        <p>Rust kabuğu ve native WebView motoru ile geliştirilen Chrome-benzeri web tarayıcısı (MIT Lisansı).</p>
-        <div class="feature"><h3>Gezinme</h3><p>URL çubuğu, geri/ileri, yenileme, çoklu sekme, zoom, geçmiş ve oturum geri yükleme aktiftir.</p></div>
-        <div class="feature"><h3>Güvenlik ve Şifreleme</h3><p>TLS 1.2/1.3 (rustls + ring / WebView2), AES-256-GCM parola kasası (Windows DPAPI), SHA-256 bütünlük doğrulaması. <a href="about:security">Güvenlik ve TLS raporu</a> · <a href="about:shield">OxiShield</a></p></div>
-        <div class="feature"><h3>Gizli Mod</h3><p><span class="shortcut">Cmd/Ctrl + Shift + N</span> ile WebView InPrivate/gizli sekme açın. Gizli sekmelerde geçmiş, parola ve oturum diske yazılmaz.</p></div>
-        <div class="feature"><h3>Araçlar</h3><p><a href="about:vault">OxiVault</a> · <a href="about:performance">Performans</a> · <a href="about:bookmarks">Yer imleri</a> · <a href="about:downloads">İndirilenler</a> · <a href="about:passwords">Şifreler</a> · <a href="about:cookies">Cookie'ler</a> · <a href="about:sync">Sync</a> · <a href="about:extensions">Uzantılar</a> · <a href="about:devtools">DevTools</a></p></div>
-        <p><a href="about:account">Hesap</a> · <a href="about:import">İçe Aktar</a> · <a href="about:settings">Ayarlar</a> · <a href="about:version">Sürüm bilgisi</a> · <a href="https://example.com">İnternet testi (example.com)</a></p>
+    <div class="start-shell">
+        <div class="start-top">
+            <div class="start-brand">
+                <span class="start-logo">O</span>
+                <span class="start-wordmark">OxiBrowser</span>
+                <span class="start-clock" id="oxi-clock"></span>
+            </div>
+            <div class="start-pills">
+                <a class="{adblock_pill_cls}" href="about:settings">{adblock_pill_text}</a>
+                <a class="{dns_pill_cls}" href="about:settings">DNS: {dns_badge}</a>
+            </div>
+        </div>
+        <div class="start-hero">
+            <h1 class="start-greeting">Nereye gitmek istersiniz?</h1>
+            <form class="search-form" id="start-search-form" autocomplete="off">
+                <input id="start-search-input" type="text" placeholder="{placeholder}" autofocus>
+                <button type="submit">Ara</button>
+            </form>
+        </div>
+        <div class="shortcut-grid">{grid_html}</div>
+        <div class="start-footer">
+            <a href="about:history">Geçmiş</a>
+            <a href="about:downloads">İndirilenler</a>
+            <a href="about:bookmarks">Yer İmleri</a>
+            <a href="about:settings">Ayarlar</a>
+        </div>
     </div>
     {script}
+    {start_script}
 </body>
-</html>
-"#,
+</html>"#,
             css = crate::page_styles::welcome_css(),
-            script = Self::internal_nav_script()
+            adblock_pill_cls = adblock_pill_cls,
+            adblock_pill_text = Self::escape_html(adblock_pill_text),
+            dns_pill_cls = dns_pill_cls,
+            dns_badge = Self::escape_html(dns_badge),
+            placeholder = Self::escape_html(&placeholder),
+            grid_html = grid_html,
+            script = Self::internal_nav_script(),
+            start_script = start_script,
         )
     }
 
@@ -3169,51 +3427,249 @@ document.addEventListener('click', function (e) {
 
     fn settings_html(&self) -> String {
         let settings = &self.profile.data.settings;
-        let sync_path = settings
-            .sync_snapshot_path
-            .clone()
-            .unwrap_or_else(default_sync_snapshot_path);
         let profile = self.user_profile();
         let avatar_color = format!("#{:06X}", profile.avatar_color);
+        let current_home_label = if settings.home_url == "about:welcome" {
+            "OxiBrowser Giriş Sayfası".to_string()
+        } else {
+            settings.home_url.clone()
+        };
+        let home_input_val = if settings.home_url == "about:welcome" {
+            ""
+        } else {
+            settings.home_url.as_str()
+        };
+        let newtab_label = if settings.new_tab_uses_home {
+            "Yeni sekme ana sayfayı açar (Giriş Sayfasına dön)"
+        } else {
+            "Yeni sekme Giriş Sayfasını açar (Ana sayfayı açması için tıkla)"
+        };
+
+        let active_engine = self.search_engine_label();
+        let mut search_pills = String::new();
+        for (key, label) in [
+            ("google", "Google"),
+            ("duckduckgo", "DuckDuckGo"),
+            ("bing", "Bing"),
+            ("yahoo", "Yahoo"),
+        ] {
+            let cls = if active_engine == label {
+                "pill-link pill-active"
+            } else {
+                "pill-link"
+            };
+            search_pills.push_str(&format!(
+                r#"<a class="{cls}" href="about:set-search-{key}">{label}</a>"#
+            ));
+        }
+
+        let ubol_badge = match &self.ubol_status {
+            crate::adblock::UbolStatus::Installed(meta) => format!(
+                r#"<span class="badge-ok">uBlock Origin Lite v{} kurulu</span>"#,
+                Self::escape_html(&meta.version)
+            ),
+            crate::adblock::UbolStatus::Installing => {
+                r#"<span class="badge-warn">uBlock Origin Lite indiriliyor...</span>"#.to_string()
+            }
+            crate::adblock::UbolStatus::NotInstalled => {
+                r#"<span class="badge-warn">uBOL henüz kurulmadı (OxiShield aktif)</span>"#.to_string()
+            }
+            crate::adblock::UbolStatus::Error(err) => format!(
+                r#"<span class="badge-err">uBOL hatası: {}</span>"#,
+                Self::escape_html(err)
+            ),
+        };
+        let adblock_state_badge = if settings.adblock_ubol_enabled {
+            r#"<span class="badge-ok">Açık</span>"#
+        } else {
+            r#"<span class="badge-err">Kapalı</span>"#
+        };
+        let https_state = if self.shield.https_only { "Açık" } else { "Kapalı" };
+
+        let mut dns_pills = String::new();
+        for provider in crate::dns::DnsProvider::ALL {
+            let cls = if settings.dns_provider == provider {
+                "pill-link pill-active"
+            } else {
+                "pill-link"
+            };
+            dns_pills.push_str(&format!(
+                r#"<a class="{cls}" href="about:set-dns-{key}">{label}</a>"#,
+                key = provider.key(),
+                label = Self::escape_html(provider.label_tr()),
+            ));
+        }
+
+        let eff_dl_dir = self.effective_download_dir();
+        let eff_dl_str = eff_dl_dir.display().to_string();
+        let dl_is_custom = settings.download_dir.is_some();
+
+        let status_banner = format!(
+            r#"<div class="toolbar-row"><small style="margin:0;">{}</small></div>"#,
+            Self::escape_html(&self.status_message)
+        );
+
         let items = format!(
             r#"
-            <li><strong>Kullanıcı</strong><small><span style="display:inline-block;width:16px;height:16px;border-radius:50%;background:{avatar_color};vertical-align:middle;margin-right:6px;"></span>{name}</small></li>
-            <li><a href="about:account">Hesap ve profil ayarları</a><small>İsteğe bağlı yerel hesap, avatar rengi ve Google oturumu</small></li>
-            <li><strong>Ana sayfa</strong><small>{home}</small></li>
-            <li><strong>Arama motoru</strong><small>{search}</small></li>
-            <li><a href="about:search-engines">Arama motorunu değiştir</a><small>Google, Bing, DuckDuckGo, Yahoo</small></li>
-            <li><strong>Session restore</strong><small>{restore}</small></li>
-            <li><a href="about:security">Güvenlik, TLS ve Şifreleme</a><small>TLS 1.2/1.3, AES-256-GCM, SHA-256 ve DPAPI öz-testi</small></li>
-            <li><a href="about:shield">OxiShield — Gizlilik Kalkanı</a><small>İzleyici/reklam/phishing engelleme ve HTTPS-Only modu ({blocked_count} engellendi)</small></li>
-            <li><a href="about:performance">Performans ve Bellek</a><small>Donanım hızlandırma profili, Memory Saver ve asenkron disk yazımı</small></li>
-            <li><a href="about:bookmarks">Yer imleri</a><small>{bookmark_count} kayıtlı yer imi</small></li>
-            <li><a href="about:import">Chrome ve Edge'den içe aktar</a><small>Geçmiş ve yer imlerini salt-okunur içe aktar</small></li>
-            <li><a href="about:vault">OxiVault — Ana Parolalı Şifre Kasası</a><small>PBKDF2-HMAC-SHA256 + AES-256-GCM kilitlenebilir yerel kasa ({vault_count} kayıt)</small></li>
-            <li><a href="about:passwords">Şifre yöneticisi</a><small>{password_count} AES-256-GCM şifreli giriş</small></li>
-            <li><a href="about:cookies">Cookie yönetimi</a><small>{cookie_count} WebView cookie kaydı</small></li>
-            <li><a href="about:sync">Sync snapshot</a><small>{sync_path} (SHA-256 doğrulamalı)</small></li>
-            <li><a href="about:extensions">Uzantılar</a><small>Chrome Web Store linki ve yerel uzantı klasörü</small></li>
-            <li><a href="about:devtools">DevTools</a><small>Cmd/Ctrl + Alt + I ile açılır</small></li>
-            <li><strong>Profil dosyası</strong><small>{profile}</small></li>
+            <li class="section-hdr">Başlangıç ve Ana Sayfa</li>
+            <li>
+                <strong>Mevcut ana sayfa: {home_label}</strong>
+                <div class="pill-row">
+                    <a class="pill-link {cls_welcome}" href="about:set-home?url=about%3Awelcome">Giriş Sayfası</a>
+                    <a class="pill-link {cls_google}" href="about:set-home?url=https%3A%2F%2Fwww.google.com%2F">Google</a>
+                    <a class="pill-link {cls_ddg}" href="about:set-home?url=https%3A%2F%2Fduckduckgo.com%2F">DuckDuckGo</a>
+                    <a class="pill-link {cls_yt}" href="about:set-home?url=https%3A%2F%2Fwww.youtube.com%2F">YouTube</a>
+                </div>
+                <div class="toolbar-row" style="margin-top:10px;margin-bottom:4px;">
+                    <input id="home-url-input" type="text" value="{home_input_val}" placeholder="https://ornek.com">
+                    <button id="home-url-save" class="btn-primary" type="button">Ana Sayfayı Kaydet</button>
+                </div>
+                <div class="item-actions"><a href="about:toggle-newtab-home">{newtab_label}</a></div>
+            </li>
+            <li class="section-hdr">Arama Motoru</li>
+            <li>
+                <strong>Varsayılan arama motoru: {active_engine}</strong>
+                <div class="pill-row">{search_pills}</div>
+            </li>
+            <li class="section-hdr">Reklam Engelleyici (uBlock Origin Lite + OxiShield)</li>
+            <li>
+                <strong>Durum: {adblock_state_badge} {ubol_badge}</strong>
+                <small>Engellenen istek: {blocked_count} · HTTPS-Only modu: {https_state}. uBlock Origin Lite (GPL-3.0) resmi GitHub sürümünden kullanıcı profiline bağımsız MV3 uzantısı olarak indirilir.</small>
+                <div class="item-actions">
+                    <a href="about:adblock-toggle">Reklam engelleyiciyi aç / kapat</a>
+                    <a href="about:adblock-install">uBlock Origin Lite kur / güncelle</a>
+                    <a href="about:shield-https-toggle">HTTPS-Only aç / kapat</a>
+                </div>
+            </li>
+            <li class="section-hdr">Güvenli DNS (Cloudflare 1.1.1.1 DoH)</li>
+            <li>
+                <strong>Aktif DNS: {dns_label} <span class="badge-ok">{dns_badge}</span></strong>
+                <small>{dns_desc} ({dns_ips}) — Değişiklikler bir sonraki açılışta tüm WebView2 bağlantılarında tam etkinleşir.</small>
+                <div class="pill-row">{dns_pills}</div>
+                <div class="item-actions"><a href="https://1.1.1.1/help">Cloudflare 1.1.1.1/help ile doğrula</a></div>
+            </li>
+            <li class="section-hdr">İndirmeler</li>
+            <li>
+                <strong>İndirme klasörü {dl_mode_badge}</strong>
+                <small>{eff_dl_str}</small>
+                <div class="toolbar-row" style="margin-top:8px;margin-bottom:4px;">
+                    <button id="pick-download-dir-btn" class="btn-secondary" type="button">Klasör Seç...</button>
+                    <input id="download-dir-input" type="text" value="{eff_dl_str}" placeholder="C:\Users\...\Downloads">
+                    <button id="save-download-dir-btn" class="btn-primary" type="button">Kaydet</button>
+                </div>
+                <div class="item-actions"><a href="about:reset-download-dir">Varsayılan klasöre dön</a></div>
+            </li>
+            <li class="section-hdr">Hesap ve Veri</li>
+            <li>
+                <strong><span style="display:inline-block;width:14px;height:14px;border-radius:50%;background:{avatar_color};vertical-align:middle;margin-right:6px;"></span>{name}</strong>
+                <div class="item-actions">
+                    <a href="about:account">Hesap ve profil</a>
+                    <a href="about:import">Chrome ve Edge'den içe aktar</a>
+                    <a href="about:vault">OxiVault Şifre Kasası ({vault_count})</a>
+                    <a href="about:bookmarks">Yer İmleri ({bookmark_count})</a>
+                    <a href="about:history">Geçmiş</a>
+                    <a href="about:downloads">İndirilenler</a>
+                </div>
+            </li>
             "#,
-            name = Self::escape_html(&profile.display_name),
-            avatar_color = avatar_color,
-            home = Self::escape_html(&settings.home_url),
-            search = Self::escape_html(&settings.default_search_url),
-            restore = if settings.restore_session {
-                "Açık"
-            } else {
-                "Kapalı"
-            },
-            bookmark_count = self.profile.data.bookmarks.len(),
+            home_label = Self::escape_html(&current_home_label),
+            cls_welcome = if settings.home_url == "about:welcome" { "pill-active" } else { "" },
+            cls_google = if settings.home_url == "https://www.google.com/" { "pill-active" } else { "" },
+            cls_ddg = if settings.home_url == "https://duckduckgo.com/" { "pill-active" } else { "" },
+            cls_yt = if settings.home_url == "https://www.youtube.com/" { "pill-active" } else { "" },
+            home_input_val = Self::escape_html(home_input_val),
+            newtab_label = newtab_label,
+            active_engine = active_engine,
+            search_pills = search_pills,
+            adblock_state_badge = adblock_state_badge,
+            ubol_badge = ubol_badge,
             blocked_count = self.shield.total_blocked,
+            https_state = https_state,
+            dns_label = Self::escape_html(settings.dns_provider.label_tr()),
+            dns_badge = Self::escape_html(settings.dns_provider.short_badge_tr()),
+            dns_desc = Self::escape_html(settings.dns_provider.description_tr()),
+            dns_ips = Self::escape_html(settings.dns_provider.server_ips()),
+            dns_pills = dns_pills,
+            dl_mode_badge = if dl_is_custom {
+                r#"<span class="badge-ok">Özel</span>"#
+            } else {
+                r#"<span class="badge-warn">Varsayılan</span>"#
+            },
+            eff_dl_str = Self::escape_html(&eff_dl_str),
+            avatar_color = avatar_color,
+            name = Self::escape_html(&profile.display_name),
             vault_count = self.vault_locker.entry_count(),
-            password_count = self.profile.data.passwords.len(),
-            cookie_count = self.profile.data.cookies.len(),
-            sync_path = Self::escape_html(&sync_path.display().to_string()),
-            profile = Self::escape_html(&self.profile.path.display().to_string())
+            bookmark_count = self.profile.data.bookmarks.len(),
         );
-        self.list_page_html("Ayarlar", "Browser ve profil ayarları", &items)
+
+        let advanced_html = format!(
+            r#"{items}</ul>
+        <details class="adv-box">
+            <summary>Gelişmiş ve Sistem Sayfaları (about:*)</summary>
+            <div class="adv-grid">
+                <a href="about:security">Güvenlik ve TLS</a>
+                <a href="about:performance">Performans ve Donanım</a>
+                <a href="about:shield">OxiShield Ayrıntıları</a>
+                <a href="about:cookies">Cookie Yönetimi ({cookie_count})</a>
+                <a href="about:passwords">Klasik Şifreler ({password_count})</a>
+                <a href="about:sync">Sync Snapshot</a>
+                <a href="about:extensions">Uzantılar</a>
+                <a href="about:devtools">DevTools</a>
+                <a href="about:version">Sürüm Bilgisi</a>
+                <a href="about:import-bookmarks">Klasik Yer İmi İçe Aktarıcı</a>
+            </div>
+            <small style="margin-top:10px;">Profil dosyası: {profile_path} · Oturum geri yükleme: {restore}</small>
+        </details>
+        <ul style="display:none;">"#,
+            items = items,
+            cookie_count = self.profile.data.cookies.len(),
+            password_count = self.profile.data.passwords.len(),
+            profile_path = Self::escape_html(&self.profile.path.display().to_string()),
+            restore = if settings.restore_session { "Açık" } else { "Kapalı" },
+        );
+
+        let settings_script = r#"<script>
+(function () {
+  function postNav(target) {
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify({ kind: 'internal-nav', url: target }));
+    }
+  }
+  var homeBtn = document.getElementById('home-url-save');
+  var homeInp = document.getElementById('home-url-input');
+  function saveHome() {
+    var v = homeInp ? homeInp.value.trim() : '';
+    postNav('about:set-home?url=' + encodeURIComponent(v));
+  }
+  if (homeBtn) homeBtn.addEventListener('click', saveHome);
+  if (homeInp) homeInp.addEventListener('keydown', function (e) { if (e.key === 'Enter') saveHome(); });
+
+  var pickBtn = document.getElementById('pick-download-dir-btn');
+  if (pickBtn) {
+    pickBtn.addEventListener('click', function () {
+      if (window.ipc && window.ipc.postMessage) {
+        window.ipc.postMessage(JSON.stringify({ kind: 'pick-download-dir' }));
+      }
+    });
+  }
+  var dlBtn = document.getElementById('save-download-dir-btn');
+  var dlInp = document.getElementById('download-dir-input');
+  function saveDl() {
+    var p = dlInp ? dlInp.value.trim() : '';
+    if (p) postNav('about:set-download-dir?path=' + encodeURIComponent(p));
+  }
+  if (dlBtn) dlBtn.addEventListener('click', saveDl);
+  if (dlInp) dlInp.addEventListener('keydown', function (e) { if (e.key === 'Enter') saveDl(); });
+})();
+</script>"#;
+
+        self.list_page_html_with_extra(
+            "Ayarlar",
+            "Başlangıç, reklam engelleyici, güvenli DNS ve indirme tercihleri",
+            &status_banner,
+            &advanced_html,
+            settings_script,
+        )
     }
 
     fn passwords_html(&self) -> String {
@@ -5289,5 +5745,87 @@ mod tests {
         assert_eq!(browser.profile.data.history.len(), 1);
         assert_eq!(browser.profile.data.downloads.len(), 1);
         assert_eq!(browser.profile.data.passwords.len(), 1);
+    }
+
+    #[test]
+    fn faz7b_legacy_settings_defaults_and_consumer_start_page() {
+        let legacy: BrowserSettings = serde_json::from_str(
+            r#"{"default_search_url":"https://www.google.com/search?q={query}","restore_session":true,"home_url":"about:welcome"}"#,
+        )
+        .expect("legacy BrowserSettings JSON çözülmeli");
+        assert_eq!(legacy.dns_provider, crate::dns::DnsProvider::Cloudflare);
+        assert!(legacy.adblock_ubol_enabled);
+        assert!(legacy.download_dir.is_none());
+        assert!(!legacy.new_tab_uses_home);
+
+        let guard = TempProfileGuard::new("start_page_faz7b");
+        let mut browser = guard.browser();
+        browser.new_tab("about:welcome");
+        browser.focus_url_bar(true);
+        assert!(browser.url_bar_text.is_empty());
+
+        match browser.navigation_target_for_url("about:welcome") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("start-search-form"));
+                assert!(html.contains("shortcut-grid"));
+                assert!(html.contains("Geçmiş"));
+                assert!(html.contains("İndirilenler"));
+                assert!(html.contains("Yer İmleri"));
+                assert!(html.contains("Ayarlar"));
+                assert!(html.contains("1.1.1.1 DoH"));
+                // Tüketici giriş sayfasında teknik about:* isimleri görünmez
+                assert!(!html.contains("about:security"));
+                assert!(!html.contains("about:devtools"));
+                assert!(!html.contains("about:welcome"));
+            }
+            NavigationTarget::Url(_) => panic!("about:welcome HTML dönmeli"),
+        }
+    }
+
+    #[test]
+    fn faz7b_categorized_settings_home_download_dns_and_adblock() {
+        let guard = TempProfileGuard::new("settings_faz7b");
+        let mut browser = guard.browser();
+        browser.new_tab("about:settings");
+
+        match browser.navigation_target_for_url("about:settings") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("Başlangıç ve Ana Sayfa"));
+                assert!(html.contains("Arama Motoru"));
+                assert!(html.contains("Reklam Engelleyici"));
+                assert!(html.contains("Güvenli DNS"));
+                assert!(html.contains("İndirmeler"));
+                assert!(html.contains("<details class=\"adv-box\">"));
+                assert!(html.contains("Gelişmiş ve Sistem Sayfaları (about:*)"));
+                assert!(html.contains("pick-download-dir-btn"));
+            }
+            NavigationTarget::Url(_) => panic!("about:settings HTML dönmeli"),
+        }
+
+        // Ana sayfa doğrulama
+        assert!(browser.set_home_url("https://www.wikipedia.org/").is_ok());
+        assert_eq!(browser.profile.data.settings.home_url, "https://www.wikipedia.org/");
+        assert_eq!(browser.new_tab_target_url(), "about:welcome");
+        let _ = browser.plan_navigation("about:toggle-newtab-home");
+        assert_eq!(browser.new_tab_target_url(), "https://www.wikipedia.org/");
+        assert!(browser.set_home_url("javascript:alert(1)").is_err());
+        assert!(browser.set_home_url("about:clear-history-all").is_err());
+
+        // Özel indirme klasörü
+        let dl_dir = guard.dir.join("ozel-indirmeler");
+        let encoded_dl: String =
+            url::form_urlencoded::byte_serialize(dl_dir.to_string_lossy().as_bytes()).collect();
+        let _ = browser.plan_navigation(&format!("about:set-download-dir?path={encoded_dl}"));
+        assert!(browser.profile.data.settings.download_dir.is_some());
+        assert!(dl_dir.is_dir());
+        let _ = browser.plan_navigation("about:reset-download-dir");
+        assert!(browser.profile.data.settings.download_dir.is_none());
+
+        // DNS & uBOL toggle
+        let _ = browser.plan_navigation("about:set-dns-quad9");
+        assert_eq!(browser.profile.data.settings.dns_provider, crate::dns::DnsProvider::Quad9);
+        let _ = browser.plan_navigation("about:adblock-toggle");
+        assert!(!browser.profile.data.settings.adblock_ubol_enabled);
+        assert!(!browser.shield.enabled);
     }
 }
