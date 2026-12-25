@@ -81,6 +81,8 @@ impl BrowserUI {
             hovered_link_url: None,
             window_width: 1024.0,
             scale_factor: 1.0,
+            url_input: crate::url_input::UrlInputState::new(),
+            pending_shortcuts: Arc::new(Mutex::new(Vec::new())),
         };
 
         event_loop
@@ -112,6 +114,8 @@ struct BrowserApp {
     hovered_link_url: Option<String>,
     window_width: f32,
     scale_factor: f64,
+    url_input: crate::url_input::UrlInputState,
+    pending_shortcuts: Arc<Mutex<Vec<String>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +124,7 @@ struct BrowserIpcMessage {
     url: Option<String>,
     username: Option<String>,
     password: Option<String>,
+    action: Option<String>,
 }
 
 #[derive(Clone)]
@@ -128,6 +133,8 @@ struct ChromeSnapshot {
     url: String,
     url_bar_text: String,
     url_bar_focused: bool,
+    url_selection: Option<(usize, usize)>,
+    url_cursor_char: usize,
     status: String,
     can_back: bool,
     can_forward: bool,
@@ -325,14 +332,7 @@ impl ApplicationHandler for BrowserApp {
                             self.reload_active();
                         }
                         Some(ChromeHit::UrlBar) => {
-                            {
-                                let mut b = self.lock_browser();
-                                b.focus_url_bar(true);
-                            }
-                            if let Some(w) = &self.window {
-                                w.focus_window();
-                            }
-                            self.request_redraw();
+                            self.focus_url_bar_and_select_all();
                         }
                         Some(ChromeHit::Bookmark) => {
                             {
@@ -386,6 +386,8 @@ impl ApplicationHandler for BrowserApp {
                                 }
                                 if page_click {
                                     self.focus_active_webview();
+                                } else if let Some(w) = &self.window {
+                                    crate::win_focus::focus_parent_window(w);
                                 }
                             }
                             self.request_redraw();
@@ -398,7 +400,8 @@ impl ApplicationHandler for BrowserApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
-                    let mut browser = self.lock_browser();
+                    let ui = self.ui.clone();
+                    let mut browser = ui.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                     let is_cmd = self
                         .modifiers
                         .contains(winit::keyboard::ModifiersState::SUPER);
@@ -417,6 +420,7 @@ impl ApplicationHandler for BrowserApp {
                         PhysicalKey::Code(KeyCode::Escape) => {
                             if browser.url_bar_focused || browser.find_bar_active {
                                 browser.blur_url_bar();
+                                self.url_input.anchor = None;
                                 drop(browser);
                                 self.request_redraw();
                             }
@@ -425,9 +429,11 @@ impl ApplicationHandler for BrowserApp {
                         | PhysicalKey::Code(KeyCode::NumpadEnter) => {
                             if browser.url_bar_focused {
                                 browser.url_bar_focused = false;
-                                let text = browser.url_bar_text.clone();
+                                let text = self.url_input.text.clone();
+                                browser.url_bar_text = text.clone();
                                 let find = browser.find_bar_active;
                                 browser.find_bar_active = false;
+                                self.url_input.anchor = None;
                                 if find {
                                     browser.set_find_query(text.clone());
                                 }
@@ -441,17 +447,61 @@ impl ApplicationHandler for BrowserApp {
                         }
                         PhysicalKey::Code(KeyCode::Backspace) => {
                             if browser.url_bar_focused {
-                                browser.backspace_url_bar();
+                                self.url_input.backspace();
+                                browser.url_bar_text = self.url_input.text.clone();
+                                browser.url_bar_select_all = false;
+                                drop(browser);
+                                self.request_redraw();
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::Delete) if !(primary && is_alt) => {
+                            if browser.url_bar_focused {
+                                self.url_input.delete();
+                                browser.url_bar_text = self.url_input.text.clone();
+                                browser.url_bar_select_all = false;
                                 drop(browser);
                                 self.request_redraw();
                             }
                         }
                         PhysicalKey::Code(KeyCode::Space) => {
                             if browser.url_bar_focused && !primary {
-                                browser.push_url_bar_text(" ");
+                                self.url_input.insert_str(" ");
+                                browser.url_bar_text = self.url_input.text.clone();
+                                browser.url_bar_select_all = false;
                                 drop(browser);
                                 self.request_redraw();
                             }
+                        }
+                        PhysicalKey::Code(KeyCode::KeyA) if primary && browser.url_bar_focused => {
+                            self.url_input.select_all();
+                            drop(browser);
+                            self.request_redraw();
+                        }
+                        PhysicalKey::Code(KeyCode::KeyC) if primary && browser.url_bar_focused => {
+                            if let Some(sel) = self.url_input.selected_text() {
+                                crate::win_focus::clipboard_set_text(&sel);
+                            }
+                            drop(browser);
+                        }
+                        PhysicalKey::Code(KeyCode::KeyX) if primary && browser.url_bar_focused => {
+                            if let Some(sel) = self.url_input.selected_text() {
+                                crate::win_focus::clipboard_set_text(&sel);
+                                self.url_input.delete_selection();
+                                browser.url_bar_text = self.url_input.text.clone();
+                                browser.url_bar_select_all = false;
+                            }
+                            drop(browser);
+                            self.request_redraw();
+                        }
+                        PhysicalKey::Code(KeyCode::KeyV) if primary && browser.url_bar_focused => {
+                            if let Some(clip) = crate::win_focus::clipboard_get_text() {
+                                let clean = clip.replace(['\r', '\n'], "");
+                                self.url_input.insert_str(&clean);
+                                browser.url_bar_text = self.url_input.text.clone();
+                                browser.url_bar_select_all = false;
+                            }
+                            drop(browser);
+                            self.request_redraw();
                         }
                         PhysicalKey::Code(KeyCode::Tab) if primary => {
                             drop(browser);
@@ -526,15 +576,8 @@ impl ApplicationHandler for BrowserApp {
                             self.navigate_active("about:bookmarks");
                         }
                         PhysicalKey::Code(KeyCode::KeyF) if primary => {
-                            let previous = browser.last_find_query.clone();
-                            browser.url_bar_focused = true;
-                            browser.url_bar_select_all = true;
-                            browser.find_bar_active = true;
-                            browser.url_bar_text = previous;
-                            browser.status_message =
-                                "Find: sorguyu yazıp Enter'a basınca sayfada aranır".to_string();
                             drop(browser);
-                            self.request_redraw();
+                            self.open_find_bar();
                         }
                         PhysicalKey::Code(KeyCode::KeyI) if primary && is_alt => {
                             drop(browser);
@@ -556,13 +599,27 @@ impl ApplicationHandler for BrowserApp {
                             self.smooth_scroll_by(vh * 0.8);
                         }
                         PhysicalKey::Code(KeyCode::Home) => {
-                            drop(browser);
-                            self.smooth_scroll_to(0.0);
+                            if browser.url_bar_focused {
+                                self.url_input.move_home(is_shift);
+                                browser.url_bar_select_all = false;
+                                drop(browser);
+                                self.request_redraw();
+                            } else {
+                                drop(browser);
+                                self.smooth_scroll_to(0.0);
+                            }
                         }
                         PhysicalKey::Code(KeyCode::End) => {
-                            let max = browser.max_scroll_offset();
-                            drop(browser);
-                            self.smooth_scroll_to(max);
+                            if browser.url_bar_focused {
+                                self.url_input.move_end(is_shift);
+                                browser.url_bar_select_all = false;
+                                drop(browser);
+                                self.request_redraw();
+                            } else {
+                                let max = browser.max_scroll_offset();
+                                drop(browser);
+                                self.smooth_scroll_to(max);
+                            }
                         }
                         PhysicalKey::Code(KeyCode::ArrowUp) => {
                             drop(browser);
@@ -580,26 +637,40 @@ impl ApplicationHandler for BrowserApp {
                             drop(browser);
                             self.go_forward_active();
                         }
+                        PhysicalKey::Code(KeyCode::ArrowLeft) if browser.url_bar_focused => {
+                            self.url_input.move_left(is_shift);
+                            browser.url_bar_select_all = false;
+                            drop(browser);
+                            self.request_redraw();
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowRight) if browser.url_bar_focused => {
+                            self.url_input.move_right(is_shift);
+                            browser.url_bar_select_all = false;
+                            drop(browser);
+                            self.request_redraw();
+                        }
                         PhysicalKey::Code(KeyCode::KeyL) if primary => {
                             // Cmd+L / Ctrl+L → focus URL bar
-                            browser.focus_url_bar(true);
                             drop(browser);
-                            if let Some(w) = &self.window {
-                                w.focus_window();
-                            }
-                            self.request_redraw();
+                            self.focus_url_bar_and_select_all();
                         }
                         _ => {
                             // Text input for URL bar
                             if browser.url_bar_focused && !primary {
                                 if let Some(ref text) = event.text {
+                                    let mut inserted = String::new();
                                     for ch in text.chars() {
                                         if ch >= ' ' && ch != '\x7f' {
-                                            browser.push_url_bar_text(&ch.to_string());
+                                            inserted.push(ch);
                                         }
                                     }
-                                    drop(browser);
-                                    self.request_redraw();
+                                    if !inserted.is_empty() {
+                                        self.url_input.insert_str(&inserted);
+                                        browser.url_bar_text = self.url_input.text.clone();
+                                        browser.url_bar_select_all = false;
+                                        drop(browser);
+                                        self.request_redraw();
+                                    }
                                 }
                             }
                         }
@@ -617,6 +688,7 @@ impl ApplicationHandler for BrowserApp {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
+        self.drain_pending_shortcuts();
         self.apply_password_autofill();
         let browser_loading = self
             .ui
@@ -715,6 +787,13 @@ impl BrowserApp {
         let browser_for_download_started = self.ui.clone();
         let browser_for_download_finished = self.ui.clone();
         let browser_for_ipc = self.ui.clone();
+        let shortcuts_for_ipc = self.pending_shortcuts.clone();
+
+        let init_script = format!(
+            "{}\n{}",
+            password_capture_script(),
+            shortcut_forwarder_script()
+        );
 
         let mut builder = WebViewBuilder::new()
             .with_bounds(self.current_webview_bounds())
@@ -724,7 +803,7 @@ impl BrowserApp {
             .with_clipboard(true)
             .with_back_forward_navigation_gestures(true)
             .with_hotkeys_zoom(false)
-            .with_initialization_script(password_capture_script())
+            .with_initialization_script(init_script)
             .with_ipc_handler(move |request| {
                 let source_url = request.uri().to_string();
                 let Ok(message) = serde_json::from_str::<BrowserIpcMessage>(request.body()) else {
@@ -753,6 +832,15 @@ impl BrowserApp {
                                     if let Ok(mut browser) = browser_for_ipc.lock() {
                                         browser.queue_internal_nav(tab_id, target_url);
                                     }
+                                }
+                            }
+                        }
+                    }
+                    "shortcut" => {
+                        if let Some(raw_action) = message.action {
+                            if let Some(action) = parse_shortcut_action(&raw_action) {
+                                if let Ok(mut queue) = shortcuts_for_ipc.lock() {
+                                    queue.push(action.to_string());
                                 }
                             }
                         }
@@ -1087,6 +1175,67 @@ impl BrowserApp {
         self.request_redraw();
     }
 
+    fn focus_url_bar_and_select_all(&mut self) {
+        let url_text = {
+            let mut b = self.lock_browser();
+            b.focus_url_bar(true);
+            b.url_bar_text.clone()
+        };
+        self.url_input.set_text(url_text, true);
+        if let Some(w) = &self.window {
+            crate::win_focus::focus_parent_window(w);
+        }
+        self.request_redraw();
+    }
+
+    fn open_find_bar(&mut self) {
+        let previous = {
+            let mut b = self.lock_browser();
+            let prev = b.last_find_query.clone();
+            b.url_bar_focused = true;
+            b.url_bar_select_all = true;
+            b.find_bar_active = true;
+            b.url_bar_text = prev.clone();
+            b.status_message = "Find: sorguyu yazıp Enter'a basınca sayfada aranır".to_string();
+            prev
+        };
+        self.url_input.set_text(previous, true);
+        if let Some(w) = &self.window {
+            crate::win_focus::focus_parent_window(w);
+        }
+        self.request_redraw();
+    }
+
+    fn drain_pending_shortcuts(&mut self) {
+        let actions: Vec<String> = match self.pending_shortcuts.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        for action in actions {
+            match action.as_str() {
+                "new-tab" => self.create_tab("about:welcome"),
+                "incognito-tab" => self.create_incognito_tab(),
+                "close-tab" => {
+                    let active_id = self.lock_browser().active_tab_id();
+                    if let Some(id) = active_id {
+                        self.close_tab(id);
+                    }
+                }
+                "focus-url" => self.focus_url_bar_and_select_all(),
+                "find" => self.open_find_bar(),
+                "reload" => self.reload_active(),
+                "bookmark" => {
+                    self.lock_browser().toggle_bookmark_active();
+                    self.request_redraw();
+                }
+                "next-tab" => self.switch_to_next_tab(),
+                "back" => self.go_back_active(),
+                "forward" => self.go_forward_active(),
+                _ => {}
+            }
+        }
+    }
+
     fn drain_pending_new_tabs(&mut self) {
         let pending = {
             let mut browser = self.lock_browser();
@@ -1248,7 +1397,12 @@ impl BrowserApp {
                 browser.viewport_height = page_height as f32;
             }
             self.advance_scroll_animation(&mut browser);
-            let chrome = ChromeSnapshot::from_browser(&browser);
+            let mut chrome = ChromeSnapshot::from_browser(&browser);
+            if chrome.url_bar_focused {
+                chrome.url_bar_text = self.url_input.text.clone();
+                chrome.url_selection = self.url_input.selection_range();
+                chrome.url_cursor_char = self.url_input.cursor;
+            }
             let scroll_offset = browser.scroll_offset;
             let max_scroll = browser.max_scroll_offset();
             let page_background = browser.canvas_background_color();
@@ -1400,6 +1554,8 @@ impl ChromeSnapshot {
                 String::new()
             },
             url_bar_focused: browser.url_bar_focused,
+            url_selection: None,
+            url_cursor_char: 0,
             status: browser.status_message.clone(),
             can_back,
             can_forward,
@@ -1495,6 +1651,63 @@ fn is_internal_ipc_source(source_url: &str) -> bool {
         || trimmed.starts_with("about:")
         || trimmed.starts_with("data:")
         || trimmed.starts_with("file://")
+}
+
+fn parse_shortcut_action(action: &str) -> Option<&'static str> {
+    match action {
+        "incognito-tab" => Some("incognito-tab"),
+        "focus-url" => Some("focus-url"),
+        "new-tab" => Some("new-tab"),
+        "close-tab" => Some("close-tab"),
+        "bookmark" => Some("bookmark"),
+        "find" => Some("find"),
+        "reload" => Some("reload"),
+        "next-tab" => Some("next-tab"),
+        "back" => Some("back"),
+        "forward" => Some("forward"),
+        _ => None,
+    }
+}
+
+fn shortcut_forwarder_script() -> &'static str {
+    r#"
+(function () {
+  if (window.__oxiShortcutForwarderInstalled) return;
+  window.__oxiShortcutForwarderInstalled = true;
+  document.addEventListener('keydown', function (e) {
+    var primary = e.ctrlKey || e.metaKey;
+    var k = (e.key || '').toLowerCase();
+    var action = null;
+    if (primary && e.shiftKey && k === 'n') {
+      action = 'incognito-tab';
+    } else if (primary && !e.shiftKey && !e.altKey && k === 'l') {
+      action = 'focus-url';
+    } else if (primary && !e.shiftKey && !e.altKey && k === 't') {
+      action = 'new-tab';
+    } else if (primary && !e.shiftKey && !e.altKey && k === 'w') {
+      action = 'close-tab';
+    } else if (primary && !e.shiftKey && !e.altKey && k === 'd') {
+      action = 'bookmark';
+    } else if (primary && !e.shiftKey && !e.altKey && k === 'f') {
+      action = 'find';
+    } else if (primary && !e.shiftKey && !e.altKey && k === 'r') {
+      action = 'reload';
+    } else if (primary && k === 'tab') {
+      action = 'next-tab';
+    } else if ((e.altKey || e.ctrlKey) && e.key === 'ArrowLeft') {
+      action = 'back';
+    } else if ((e.altKey || e.ctrlKey) && e.key === 'ArrowRight') {
+      action = 'forward';
+    }
+    if (action) {
+      e.preventDefault();
+      try {
+        window.ipc.postMessage(JSON.stringify({ kind: 'shortcut', action: action }));
+      } catch (_) {}
+    }
+  }, true);
+})();
+"#
 }
 
 fn password_capture_script() -> &'static str {
@@ -1905,7 +2118,7 @@ fn draw_toolbar(
     );
 
     // URL text - show typed text when focused, URL when not
-    let url_display = if chrome.url_bar_focused && !chrome.url_bar_text.is_empty() {
+    let url_display = if chrome.url_bar_focused {
         chrome.url_bar_text.as_str()
     } else if chrome.url.is_empty() {
         "Aramak veya URL girin..."
@@ -1917,24 +2130,57 @@ fn draw_toolbar(
     } else {
         Color::new(60, 64, 67, 255)
     };
-    let url_text = fit_text(url_display, (address_w - 80.0 * scale) / scale, 13.0);
+    let text_x = address_x + 32.0 * scale;
+    let text_y = y + 18.0 * scale;
+    let max_text_w = (address_w - 80.0 * scale).max(0.0);
+    let font_px = 13.0 * scale;
+    let url_text = fit_text(url_display, max_text_w / scale, 13.0);
+
+    // Selection highlight behind text when focused
+    if chrome.url_bar_focused {
+        if let Some((sel_start, sel_end)) = chrome.url_selection {
+            let before_sel: String = url_display.chars().take(sel_start).collect();
+            let selected_str: String = url_display
+                .chars()
+                .skip(sel_start)
+                .take(sel_end.saturating_sub(sel_start))
+                .collect();
+            let sx = crate::render::measure_ui_text_width(&before_sel, font_px).min(max_text_w);
+            let sw = crate::render::measure_ui_text_width(&selected_str, font_px)
+                .min((max_text_w - sx).max(0.0));
+            if sw > 0.0 {
+                crate::render::fill_solid_rect(
+                    pixmap,
+                    text_x + sx,
+                    text_y - 1.0 * scale,
+                    sw,
+                    16.0 * scale,
+                    Color::new(174, 203, 250, 180),
+                );
+            }
+        }
+    }
+
     crate::render::draw_ui_text(
         pixmap,
         &url_text,
-        address_x + 32.0 * scale,
-        y + 18.0 * scale,
+        text_x,
+        text_y,
         address_w - 78.0 * scale,
-        13.0 * scale,
+        font_px,
         url_color,
         TextAlign::Left,
     );
 
-    // Cursor indicator when focused
+    // Cursor indicator when focused (accurate ab_glyph width)
     if chrome.url_bar_focused {
+        let before_cursor: String = url_display.chars().take(chrome.url_cursor_char).collect();
+        let caret_offset =
+            crate::render::measure_ui_text_width(&before_cursor, font_px).min(max_text_w);
         crate::render::fill_solid_rect(
             pixmap,
-            address_x + 32.0 * scale + (url_text.chars().count() as f32 * 7.0 * scale).min(address_w - 80.0 * scale),
-            y + 18.0 * scale,
+            text_x + caret_offset,
+            text_y,
             1.5 * scale,
             14.0 * scale,
             Color::new(32, 33, 36, 255),
@@ -2441,5 +2687,33 @@ mod tests {
     fn sanitize_filename_strips_windows_reserved_chars() {
         assert_eq!(sanitize_filename("a/b\\c:d*e?f\"g<h>i|j.pdf"), "a_b_c_d_e_f_g_h_i_j.pdf");
         assert_eq!(sanitize_filename("   "), "download");
+    }
+
+    #[test]
+    fn parse_shortcut_action_accepts_known_actions() {
+        let known = [
+            "incognito-tab",
+            "focus-url",
+            "new-tab",
+            "close-tab",
+            "bookmark",
+            "find",
+            "reload",
+            "next-tab",
+            "back",
+            "forward",
+        ];
+        for action in known {
+            assert_eq!(parse_shortcut_action(action), Some(action));
+        }
+    }
+
+    #[test]
+    fn parse_shortcut_action_rejects_unknown_actions() {
+        assert_eq!(parse_shortcut_action(""), None);
+        assert_eq!(parse_shortcut_action("exec-shell"), None);
+        assert_eq!(parse_shortcut_action("clear-data"), None);
+        assert_eq!(parse_shortcut_action("FOCUS-URL"), None);
+        assert_eq!(parse_shortcut_action("javascript:alert(1)"), None);
     }
 }

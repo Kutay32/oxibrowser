@@ -414,6 +414,17 @@ fn wrap_text_by_estimate(text: &str, max_width: f32, char_width: f32) -> Vec<Str
     lines
 }
 
+pub fn measure_ui_text_width(text: &str, font_size: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    if let Some(font) = default_font() {
+        measure_text(font, text, font_size)
+    } else {
+        text.chars().count() as f32 * (font_size * 0.55)
+    }
+}
+
 fn measure_text(font: &FontArc, text: &str, font_size: f32) -> f32 {
     let scale = PxScale::from(font_size.max(1.0));
     let scaled_font = font.as_scaled(scale);
@@ -540,5 +551,16 @@ mod tests {
             ),
             (248, 250, 252, 255)
         );
+    }
+
+    #[test]
+    fn measure_ui_text_width_is_zero_for_empty_and_monotonic() {
+        assert_eq!(measure_ui_text_width("", 13.0), 0.0);
+        let short = measure_ui_text_width("ab", 13.0);
+        let medium = measure_ui_text_width("abcdef", 13.0);
+        let long = measure_ui_text_width("abcdefghijklmnop", 13.0);
+        assert!(short > 0.0);
+        assert!(medium > short);
+        assert!(long > medium);
     }
 }
