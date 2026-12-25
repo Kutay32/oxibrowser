@@ -3,7 +3,7 @@
 OxiBrowser is licensed under the **MIT License** (see [LICENSE](LICENSE)).
 Generated from `cargo metadata --format-version 1` after dependency cleanup.
 
-## Direct Dependencies (25 entries)
+## Direct Dependencies (26 entries)
 
 | Crate | Version | SPDX License | Repository |
 |---|---|---|---|
@@ -22,6 +22,7 @@ Generated from `cargo metadata --format-version 1` after dependency cleanup.
 | `objc2-foundation` | `0.3.2` | `MIT` | https://github.com/madsmtm/objc2 |
 | `reqwest` | `0.12.28` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/reqwest |
 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | https://github.com/briansmith/ring |
+| `rusqlite` | `0.44.0` | `MIT` | https://github.com/rusqlite/rusqlite |
 | `serde` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
 | `softbuffer` | `0.4.8` | `MIT OR Apache-2.0` | https://github.com/rust-windowing/softbuffer |
@@ -70,3 +71,10 @@ Generated from `cargo metadata --format-version 1` after dependency cleanup.
 
 > Note: Unused `cssparser` (MPL-2.0), `image`, `raw-window-handle`, and `unicode-linebreak` were removed from `Cargo.toml`.
 > Note: `ring` uses a permissive OpenSSL/ISC-style multi-license; inspect the crate's `LICENSE` file before commercial redistribution.
+> Note: `rusqlite` (`features = ["bundled"]`) compiles `libsqlite3-sys` (`0.41.0`, `MIT`) with bundled SQLite (`Public Domain`, https://www.sqlite.org/copyright.html).
+
+## Bundled Vector Assets
+
+| Asset | License | Source |
+|---|---|---|
+| Google Material Design Icons (SVG path data in `src/icons.rs`) | `Apache-2.0` | https://github.com/google/material-design-icons |
