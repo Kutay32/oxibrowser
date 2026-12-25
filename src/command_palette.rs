@@ -29,6 +29,9 @@ pub enum CommandAction {
     SnapRight,
     ToggleFullscreen,
     GroupActiveTab,
+    AssignGroup(Option<u32>),
+    RenameGroup(String),
+    ColorGroup(crate::tab_groups::TabGroupColor),
     OpenSettings,
     OpenHistory,
     OpenDownloads,
@@ -62,6 +65,41 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
         Some((idx, _)) => &s[..idx],
         None => s,
     }
+}
+
+pub fn group_commands(query: &str, groups: &[crate::tab_groups::TabGroup], current: Option<u32>) -> Vec<CommandItem> {
+    use crate::tab_groups::TabGroupColor::*;
+    let mut items = Vec::new();
+    let mut push = |title: String, action| items.push(CommandItem {
+        title, subtitle: "grup ekle · grup ad <isim> · grup renk · grup çıkar".into(),
+        shortcut: String::new(), badge: "Grup".into(), action, score: 100,
+    });
+    let query = query.trim();
+    let q = query.to_lowercase();
+    if !q.starts_with("grup") { return items; }
+    if current.is_some() {
+        if let Some(name) = query.get(8..).filter(|s| q.starts_with("grup ad ") && !s.trim().is_empty()) {
+            push(format!("Grup adını değiştir — {}", name.trim()), CommandAction::RenameGroup(name.trim().to_string()));
+        }
+        if q == "grup" || q.starts_with("grup ç") {
+            push("Gruptan çıkar".into(), CommandAction::AssignGroup(None));
+        }
+        if q == "grup" || q.starts_with("grup r") {
+            for color in [Blue, Teal, Amber, Rose, Purple, Slate] {
+                let label = format!("Grup rengi — {}", color.label_tr());
+                if q.split_whitespace().nth(2).is_none_or(|part| color.label_tr().to_lowercase().contains(part)) {
+                    push(label, CommandAction::ColorGroup(color));
+                }
+            }
+        }
+    }
+    for g in groups {
+        let part = q.strip_prefix("grup ekle").unwrap_or(&q[4..]).trim();
+        if Some(g.id) != current && g.title.to_lowercase().contains(part) {
+            push(format!("Gruba ekle — {} (#{})", g.title, g.id), CommandAction::AssignGroup(Some(g.id)));
+        }
+    }
+    items
 }
 
 fn quick_actions() -> Vec<CommandItem> {
@@ -132,7 +170,7 @@ fn quick_actions() -> Vec<CommandItem> {
         },
         CommandItem {
             title: "Aktif sekmeyi grupla".to_string(),
-            subtitle: "Aktif sekmeyi yeni veya mevcut gruba ekle".to_string(),
+            subtitle: "Grup oluştur veya daralt · grup ekle · grup ad <isim> · grup renk".to_string(),
             shortcut: String::new(),
             badge: "Sekme".to_string(),
             action: CommandAction::GroupActiveTab,
@@ -566,6 +604,16 @@ mod tests {
         assert!(h3 > h0);
         assert!(h8 > h3);
         assert_eq!(h8, h50);
+    }
+
+    #[test]
+    fn group_palette_handles_turkish_titles_and_membership() {
+        let mut r = crate::tab_groups::TabGroupRegistry::default();
+        let id = r.create_group("Araştırma", crate::tab_groups::TabGroupColor::Blue);
+        assert_eq!(group_commands("grup ekle araştır", r.groups(), None)[0].action, CommandAction::AssignGroup(Some(id)));
+        assert_eq!(group_commands("grup ad Çalışma", r.groups(), Some(id))[0].action, CommandAction::RenameGroup("Çalışma".into()));
+        assert_eq!(group_commands("grup renk mor", r.groups(), Some(id))[0].action, CommandAction::ColorGroup(crate::tab_groups::TabGroupColor::Purple));
+        assert_eq!(group_commands("grup çıkar", r.groups(), Some(id))[0].action, CommandAction::AssignGroup(None));
     }
 
     #[test]

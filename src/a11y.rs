@@ -16,9 +16,11 @@ pub const BTN_NEW_TAB_ID: u64 = 7;
 pub const BTN_MENU_ID: u64 = 8;
 pub const URL_BAR_ID: u64 = 9;
 pub const TAB_ID_BASE: u64 = 1000;
+pub const GROUP_ID_BASE: u64 = 1 << 34;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct A11yTabSnapshot {
+    pub is_group: bool,
     pub id: u32,
     pub title: String,
     pub selected: bool,
@@ -109,6 +111,16 @@ pub fn build_chrome_a11y_tree(snapshot: &ChromeA11ySnapshot) -> TreeUpdate {
     let mut selected_tab_id: Option<NodeId> = None;
 
     for (idx, tab) in snapshot.tabs.iter().enumerate() {
+        if tab.is_group {
+            let id = NodeId(GROUP_ID_BASE + u64::from(tab.id));
+            if used_ids.insert(id) {
+                let mut node = button_node(&tab.title, tab.bounds);
+                node.set_expanded(tab.selected);
+                tab_ids.push(id);
+                tab_nodes.push((id, node));
+            }
+            continue;
+        }
         let tab_node_id = allocate_tab_node_id(tab.id, idx, &mut used_ids);
         let label = if tab.title.trim().is_empty() {
             "Yeni Sekme".to_string()
@@ -229,18 +241,21 @@ mod tests {
     fn multiple_tabs_and_duplicate_ids_remain_unique() {
         let tabs = vec![
             A11yTabSnapshot {
+                is_group: false,
                 id: 5,
                 title: "   ".to_string(),
                 selected: false,
                 bounds: (8.0, 6.0, 180.0, 34.0),
             },
             A11yTabSnapshot {
+                is_group: false,
                 id: 5,
                 title: "Rust".to_string(),
                 selected: true,
                 bounds: (192.0, 6.0, 180.0, 34.0),
             },
             A11yTabSnapshot {
+                is_group: false,
                 id: 9,
                 title: "OxiBrowser".to_string(),
                 selected: false,
@@ -265,6 +280,7 @@ mod tests {
     #[test]
     fn url_focus_overrides_selected_tab_focus() {
         let tabs = vec![A11yTabSnapshot {
+            is_group: false,
             id: 1,
             title: "Ana Sayfa".to_string(),
             selected: true,

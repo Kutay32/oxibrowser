@@ -68,8 +68,53 @@ pub struct TabGroupRegistry {
 }
 
 impl TabGroupRegistry {
+    pub fn restore(groups: &[TabGroup], tabs: &mut [crate::browser::Tab]) -> Self {
+        let mut reg = Self::default();
+        for group in groups {
+            if group.id != 0 && reg.group(group.id).is_none() {
+                reg.next_id = reg.next_id.max(group.id);
+                reg.groups.push(group.clone());
+            }
+        }
+        for tab in tabs {
+            tab.group_id = tab.group_id.filter(|&id| reg.assign_tab(tab.id, id));
+        }
+        reg.groups.retain(|g| reg.tab_to_group.values().any(|id| *id == g.id));
+        reg
+    }
+
+    pub fn groups(&self) -> &[TabGroup] { &self.groups }
+
+    pub fn group_mut(&mut self, id: u32) -> Option<&mut TabGroup> {
+        self.groups.iter_mut().find(|g| g.id == id)
+    }
+
+    pub fn sidebar(&self, ids: &[u32], active: Option<u32>, width: f32, top: f32, height: f32, scroll: f32) -> Sidebar {
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for (index, &id) in ids.iter().enumerate() {
+            if let Some(g) = self.group_for_tab(id) {
+                if seen.insert(g.id) { entries.push((None, None, Some(g.id))); }
+                if g.collapsed && Some(id) != active { continue; }
+            }
+            entries.push((Some(index), Some(id), None));
+        }
+        let top = top + 42.0;
+        let h = (height - top).max(0.0);
+        let scroll = scroll.clamp(0.0, (entries.len() as f32 * VERTICAL_TAB_HEIGHT - h).max(0.0));
+        let rows = compute_vertical_tab_slots(entries.len(), width, top, h, scroll)
+            .into_iter().map(|slot| {
+                let (index, tab_id, header) = entries[slot.index];
+                SidebarRow { slot, index, tab_id, header }
+            }).collect();
+        Sidebar { rows, scroll, top, bottom: height }
+    }
+
     pub fn create_group(&mut self, title: &str, color: TabGroupColor) -> u32 {
-        self.next_id = self.next_id.saturating_add(1).max(1);
+        loop {
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            if self.group(self.next_id).is_none() { break; }
+        }
         let id = self.next_id;
         self.groups.push(TabGroup {
             id,
@@ -133,6 +178,7 @@ impl TabGroupRegistry {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SplitViewState {
+    pub focused: Option<u32>,
     pub active: bool,
     pub left_tab_id: Option<u32>,
     pub right_tab_id: Option<u32>,
@@ -142,6 +188,7 @@ pub struct SplitViewState {
 impl Default for SplitViewState {
     fn default() -> Self {
         Self {
+            focused: None,
             active: false,
             left_tab_id: None,
             right_tab_id: None,
@@ -151,6 +198,27 @@ impl Default for SplitViewState {
 }
 
 impl SplitViewState {
+    pub fn contains(&self, id: u32) -> bool {
+        self.active && (self.left_tab_id == Some(id) || self.right_tab_id == Some(id))
+    }
+
+    pub fn other(&self, id: u32) -> Option<u32> {
+        if !self.contains(id) { return None; }
+        if self.left_tab_id == Some(id) { self.right_tab_id } else { self.left_tab_id }
+    }
+
+    pub fn select(&mut self, id: u32) {
+        if !self.active { return; }
+        if !self.contains(id) {
+            if self.focused == self.right_tab_id {
+                self.right_tab_id = Some(id);
+            } else {
+                self.left_tab_id = Some(id);
+            }
+        }
+        self.focused = Some(id);
+    }
+
     /// Bölme oranını `0.25..=0.75` aralığına sıkıştırır; `NaN`/sonsuz değerleri yoksayar.
     pub fn set_ratio(&mut self, ratio: f32) {
         if ratio.is_finite() {
@@ -215,6 +283,39 @@ pub struct VerticalTabSlot {
     pub close_y: f32,
 }
 
+pub struct Sidebar {
+    pub rows: Vec<SidebarRow>,
+    pub scroll: f32,
+    top: f32,
+    bottom: f32,
+}
+
+pub struct SidebarRow {
+    pub slot: VerticalTabSlot,
+    pub index: Option<usize>,
+    pub tab_id: Option<u32>,
+    pub header: Option<u32>,
+}
+
+impl Sidebar {
+    pub fn hit(&self, x: f32, y: f32) -> Option<&SidebarRow> {
+        if y < self.top || y >= self.bottom { return None; }
+        self.rows.iter().find(|r| hit_test_vertical_tab(x, y, &[r.slot]).is_some())
+    }
+}
+
+impl SidebarRow {
+    pub fn close_hit(&self, x: f32, y: f32) -> bool {
+        self.tab_id.is_some() && x >= self.slot.close_x - 6.0
+            && hit_test_vertical_close(x, y, &[self.slot]).is_some()
+    }
+
+    pub fn mute_hit(&self, x: f32, y: f32) -> bool {
+        (self.slot.close_x - 24.0..self.slot.close_x - 6.0).contains(&x)
+            && (y - self.slot.close_y).abs() <= 10.0
+    }
+}
+
 pub fn compute_vertical_tab_slots(
     tab_count: usize,
     sidebar_w: f32,
@@ -235,7 +336,7 @@ pub fn compute_vertical_tab_slots(
 
     let pad_x = 6.0;
     let slot_w = (sidebar_w - pad_x * 2.0).max(0.0);
-    let safe_scroll = scroll_y.max(0.0);
+    let safe_scroll = scroll_y.clamp(0.0, (tab_count as f32 * VERTICAL_TAB_HEIGHT - content_h).max(0.0));
     let bottom_y = top_y + content_h;
 
     let mut slots = Vec::new();
@@ -330,6 +431,45 @@ impl EaseAnim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolled_sidebar_keeps_identity_and_bounds() {
+        let ids: Vec<_> = (1..=30).collect();
+        let mut groups = TabGroupRegistry::default();
+        for scale in [1.0, 1.5] {
+            for scroll in [0.0, 68.0, 340.0, 9999.0] {
+                let list = groups.sidebar(&ids, Some(30), 220.0, 0.0, 144.0, scroll);
+                let first = &list.rows[0];
+                let expected = 1 + (scroll.min(918.0) / 34.0) as u32;
+                assert_eq!(first.tab_id, Some(expected));
+                let x = first.slot.close_x * scale;
+                let y = first.slot.close_y * scale;
+                assert_eq!(list.hit(x / scale, y / scale).unwrap().tab_id, Some(expected));
+                assert!(first.close_hit(x / scale, y / scale));
+                assert!(!first.close_hit(x / scale - 8.0, y / scale));
+            }
+        }
+        let g = groups.create_group("Araştırma", TabGroupColor::Blue);
+        for id in 1..=10 { groups.assign_tab(id, g); }
+        groups.toggle_collapse(g);
+        let list = groups.sidebar(&ids, Some(30), 220.0, 0.0, 144.0, 9999.0);
+        assert_eq!(list.rows.last().unwrap().tab_id, Some(30));
+        let tall = groups.sidebar(&ids, Some(30), 220.0, 0.0, 1000.0, list.scroll);
+        assert_eq!(tall.scroll, 0.0);
+        assert_eq!(tall.rows[0].header, Some(g));
+        assert_eq!(tall.rows[1].tab_id, Some(11));
+    }
+
+    #[test]
+    fn split_tracks_focus_and_protects_both_panes() {
+        let mut split = SplitViewState { active: true, left_tab_id: Some(1), right_tab_id: Some(2), ..Default::default() };
+        split.select(2);
+        split.select(3);
+        assert_eq!(split.other(3), Some(1));
+        assert!(split.contains(1) && split.contains(3) && !split.contains(2));
+        assert!(split.compute_split_bounds(180.0, 500.0, 100.0, 0.0).is_none());
+        assert_eq!(split.other(3), Some(1));
+    }
 
     #[test]
     fn collapsed_group_hides_inactive_but_keeps_active_tab_visible() {

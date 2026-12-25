@@ -153,6 +153,10 @@ pub fn build_browser_launch_args(
     out
 }
 
+pub fn protect_split_panes(candidates: &mut Vec<u32>, split: &crate::tab_groups::SplitViewState) {
+    candidates.retain(|id| !split.contains(*id));
+}
+
 /// Memory Saver: uyutulması gereken boşta kalan arka plan sekmelerini seçer.
 ///
 /// `candidates` öğeleri: `(tab_id, pinned, loading, idle_secs)`.
@@ -414,6 +418,22 @@ mod tests {
         assert!(sw.contains("--disable-gpu-compositing"));
         assert!(sw.contains("--renderer-process-limit=2"));
         assert_eq!(HwAccelProfile::SoftwareSafe.default_sleep_minutes(), 10);
+    }
+
+    #[test]
+    fn split_panes_are_protected_for_both_sleep_modes() {
+        let split = crate::tab_groups::SplitViewState {
+            active: true, left_tab_id: Some(1), right_tab_id: Some(3), ..Default::default()
+        };
+        let candidates = [(1,false,false), (2,false,false), (3,false,false), (4,true,false), (5,false,true)];
+        let aged = candidates.map(|(id,p,l)| (id,p,l,600));
+        for mut ids in [
+            select_tabs_to_sleep(&aged, Some(3), true, 300),
+            select_all_sleepable_background_tabs(&candidates, Some(3)),
+        ] {
+            protect_split_panes(&mut ids, &split);
+            assert_eq!(ids, vec![2]);
+        }
     }
 
     #[test]

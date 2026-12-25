@@ -232,6 +232,8 @@ impl Default for BrowserSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ProfileData {
     #[serde(default)]
+    pub tab_groups: Vec<crate::tab_groups::TabGroup>,
+    #[serde(default)]
     pub settings: BrowserSettings,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
@@ -533,6 +535,7 @@ struct PendingDownload {
 
 /// Browser ana durumu
 pub struct Browser {
+    pub tab_groups: crate::tab_groups::TabGroupRegistry,
     sync_preview: Option<SyncPreview>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
@@ -598,6 +601,7 @@ impl Browser {
         shield.enabled = profile.data.settings.adblock_ubol_enabled;
         Self {
             tabs: Vec::new(),
+            tab_groups: Default::default(),
             active_tab: 0,
             current_url: String::new(),
             page_title: String::new(),
@@ -887,6 +891,10 @@ impl Browser {
         if self.profile.data.settings.restore_session && !self.profile.data.session_tabs.is_empty()
         {
             self.tabs = self.profile.data.session_tabs.clone();
+            self.tabs.retain(|t| !t.incognito);
+            self.tab_groups = crate::tab_groups::TabGroupRegistry::restore(
+                &self.profile.data.tab_groups, &mut self.tabs,
+            );
             self.active_tab = self
                 .profile
                 .data
@@ -2788,7 +2796,7 @@ impl Browser {
         let path = self.snapshot_path();
         let mut data = self.profile.data.clone();
         if !self.tabs.is_empty() {
-            Self::store_session(&mut data, &self.tabs, self.active_tab);
+            Self::store_session(&mut data, &self.tabs, self.active_tab, &self.tab_groups);
         }
         data.passwords.clear();
         data.session_tabs.retain(|tab| !tab.incognito);
@@ -2909,6 +2917,8 @@ impl Browser {
         let mut tabs = self.tabs.clone();
         let mut next_id = self.next_tab_id;
         let mut active = self.active_tab;
+        let mut groups = self.tab_groups.clone();
+        let mut remapped = std::collections::HashMap::new();
         if open_tabs {
             for (index, existing) in self.snapshot_tabs(&source) {
                 let tab = &source.session_tabs[index];
@@ -2921,7 +2931,14 @@ impl Browser {
                         new_tab.loading = false;
                         new_tab.history = vec![tab.url.clone()];
                         new_tab.history_pos = 0;
-                        new_tab.group_id = None;
+                        new_tab.group_id = tab.group_id.and_then(|id| {
+                            let g = source.tab_groups.iter().find(|g| g.id == id)?;
+                            Some(*remapped.entry(id).or_insert_with(|| {
+                                let assigned = groups.create_group(&g.title, g.color);
+                                if g.collapsed { groups.toggle_collapse(assigned); }
+                                assigned
+                            }))
+                        });
                         tabs.push(new_tab);
                         tabs.len() - 1
                     }
@@ -2933,10 +2950,11 @@ impl Browser {
         }
         let new_count = tabs.len() - self.tabs.len();
         if !tabs.is_empty() {
-            Self::store_session(&mut staged.data, &tabs, active);
+            Self::store_session(&mut staged.data, &tabs, active, &groups);
         }
         staged.save()?;
         self.profile.data = staged.data;
+        self.tab_groups = crate::tab_groups::TabGroupRegistry::restore(groups.groups(), &mut tabs);
         self.tabs = tabs;
         self.active_tab = active;
         self.next_tab_id = next_id;
@@ -3177,17 +3195,20 @@ impl Browser {
     }
 
     pub fn persist_session(&mut self) {
-        Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab);
+        self.tab_groups = crate::tab_groups::TabGroupRegistry::restore(self.tab_groups.groups(), &mut self.tabs);
+        Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab, &self.tab_groups);
         self.profile.save_background();
     }
 
-    fn store_session(data: &mut ProfileData, tabs: &[Tab], active: usize) {
+    fn store_session(data: &mut ProfileData, tabs: &[Tab], active: usize, groups: &crate::tab_groups::TabGroupRegistry) {
         let normal: Vec<_> = tabs.iter()
             .filter(|tab| !tab.incognito && tab.url != "about:profile-save")
             .cloned().collect();
         data.active_tab = tabs.get(active)
             .and_then(|selected| normal.iter().position(|tab| tab.id == selected.id))
             .unwrap_or_else(|| active.min(normal.len().saturating_sub(1)));
+        data.tab_groups = groups.groups().iter()
+            .filter(|g| normal.iter().any(|t| t.group_id == Some(g.id))).cloned().collect();
         data.session_tabs = normal;
     }
 
@@ -5995,6 +6016,59 @@ mod tests {
         assert_eq!(browser.tabs.len(), 3);
         assert_eq!(browser.active_tab, 2);
         assert!(!std::fs::read_to_string(&dst.path).unwrap().contains("private.example"));
+    }
+
+    #[test]
+    fn imported_groups_remap_collisions_and_deduplicate() {
+        use crate::tab_groups::TabGroupColor;
+        let guard = TempProfileGuard::new("group_remap");
+        let mut b = guard.browser();
+        b.new_tab("https://local.example");
+        let gid = b.tab_groups.create_group("Yerel", TabGroupColor::Blue);
+        b.active_tab_mut().unwrap().group_id = Some(gid);
+        b.persist_session();
+        let mut snapshot = b.profile.data.clone();
+        snapshot.session_tabs[0].url = "https://import.example".into();
+        snapshot.tab_groups[0].title = "Yeni".into();
+        b.apply_snapshot(snapshot.clone(), true).unwrap();
+        b.apply_snapshot(snapshot, true).unwrap();
+        assert_eq!(b.tabs.len(), 2);
+        assert_ne!(b.tabs[0].group_id, b.tabs[1].group_id);
+        assert_eq!(b.tab_groups.group_for_tab(b.tabs[1].id).unwrap().title, "Yeni");
+        assert_eq!(b.tab_groups.groups().len(), 2);
+    }
+
+    #[test]
+    fn groups_survive_restore_without_private_or_missing_members() {
+        use crate::tab_groups::TabGroupColor;
+        let guard = TempProfileGuard::new("groups");
+        let mut b = guard.browser();
+        let gid = b.tab_groups.create_group("Araştırma", TabGroupColor::Teal);
+        b.tab_groups.toggle_collapse(gid);
+        for i in 1..=3 {
+            let id = b.new_tab(&format!("https://study.example/{i}"));
+            b.tab_mut(id).unwrap().group_id = Some(gid);
+        }
+        b.active_tab_mut().unwrap().group_id = None;
+        let private = b.new_tab_with_options("https://hidden.example", true);
+        let hidden = b.tab_groups.create_group("Gizli", TabGroupColor::Blue);
+        b.tab_mut(private).unwrap().group_id = Some(hidden);
+        b.persist_session();
+        b.profile.flush().unwrap();
+        assert_eq!(b.profile.data.tab_groups.len(), 1);
+        let mut restored = guard.browser();
+        restored.restore_session_or_welcome(None);
+        assert_eq!(restored.tabs.len(), 3);
+        assert_eq!(restored.tabs[2].group_id, None);
+        for tab in &restored.tabs[..2] {
+            let g = restored.tab_groups.group_for_tab(tab.id).unwrap();
+            assert!(g.collapsed && g.title == "Araştırma" && g.color == TabGroupColor::Teal);
+        }
+        let mut legacy: ProfileData = serde_json::from_str("{}").unwrap();
+        legacy.session_tabs = b.profile.data.session_tabs.clone();
+        b.profile.data = legacy;
+        b.restore_session_or_welcome(None);
+        assert!(b.tabs.iter().all(|t| t.group_id.is_none()));
     }
 
     #[test]
