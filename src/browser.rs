@@ -946,6 +946,39 @@ impl Browser {
         true
     }
 
+    /// Sekmeyi yeni indekse taşır; sabitlenmiş (pinned) / normal grup sınırını korur
+    /// ve `active_tab` indeksinin aynı sekmeyi izlemesini sağlar.
+    pub fn move_tab(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        let pinned_flags: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+        let Some(dest) = crate::tab_drag::clamp_tab_destination(&pinned_flags, from_idx, to_idx)
+        else {
+            return false;
+        };
+        if dest == from_idx {
+            return false;
+        }
+        let active_id = self.active_tab_id();
+        let tab = self.tabs.remove(from_idx);
+        self.tabs.insert(dest, tab);
+        if let Some(aid) = active_id {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_tab = pos;
+            }
+        }
+        self.sync_active_tab_to_globals();
+        self.persist_session();
+        true
+    }
+
+    pub fn move_active_tab_by(&mut self, delta: isize) -> bool {
+        if self.tabs.len() <= 1 || delta == 0 {
+            return false;
+        }
+        let from = self.active_tab;
+        let raw_to = (from as isize + delta).clamp(0, (self.tabs.len() - 1) as isize) as usize;
+        self.move_tab(from, raw_to)
+    }
+
     pub fn switch_to_prev_tab(&mut self) -> Option<u32> {
         if self.tabs.is_empty() {
             return None;
@@ -5949,6 +5982,37 @@ mod tests {
         assert_eq!(browser.active_tab_id(), Some(t2));
         assert!(!browser.switch_to_tab_index(2));
         assert_eq!(browser.active_tab_id(), Some(t2));
+    }
+
+    #[test]
+    fn move_tab_reorders_respects_pinned_and_keeps_active_id() {
+        let guard = TempProfileGuard::new("move_tab");
+        let mut browser = guard.browser();
+        let t1 = browser.new_tab("https://one.example");
+        let t2 = browser.new_tab("https://two.example");
+        let t3 = browser.new_tab("https://three.example");
+
+        // Yeni sekme (t3) başa taşınır
+        assert_eq!(browser.active_tab_id(), Some(t3));
+        assert!(browser.move_tab(2, 0));
+        let ids: Vec<u32> = browser.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![t3, t1, t2]);
+        assert_eq!(browser.active_tab, 0);
+        assert_eq!(browser.active_tab_id(), Some(t3));
+
+        // Klavye kısayolu ile sağa/sola taşıma
+        assert!(browser.move_active_tab_by(1));
+        assert_eq!(browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![t1, t3, t2]);
+        assert!(browser.move_active_tab_by(-1));
+        assert_eq!(browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![t3, t1, t2]);
+
+        // Sabitlenmiş sekme sınırı korunur
+        assert!(browser.toggle_pin_tab(t1));
+        let t2_idx = browser.tabs.iter().position(|t| t.id == t2).unwrap();
+        assert!(browser.move_tab(t2_idx, 0));
+        assert_eq!(browser.tabs[0].id, t1);
+        assert_eq!(browser.tabs[1].id, t2);
+        assert!(!browser.move_tab(0, 2));
     }
 
     #[test]

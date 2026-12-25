@@ -9,8 +9,9 @@ use crate::input::{
     extract_printable_text, sanitize_pasted_text, FocusTarget, ModifierFlags, ShortcutRateLimiter,
 };
 use crate::omnibox::{self, OmniboxSuggestion};
-use crate::render::{fill_rounded_rect, fill_rounded_rect_top, fit_text_exact};
+use crate::render::{fill_rounded_rect, fill_rounded_rect_top, fit_text_exact, stroke_rounded_rect};
 use crate::shield::NavigationDecision;
+use crate::tab_drag::{self, TabDragState};
 use crate::types::{Color, TextAlign};
 use serde::Deserialize;
 use softbuffer::Surface;
@@ -211,6 +212,8 @@ impl BrowserUI {
             loading_phase: 0.0,
             close_hover_alpha: 0.0,
             is_maximized: false,
+            is_fullscreen: false,
+            tab_drag: None,
         };
 
         event_loop
@@ -287,6 +290,8 @@ struct BrowserApp {
     loading_phase: f32,
     close_hover_alpha: f32,
     is_maximized: bool,
+    is_fullscreen: bool,
+    tab_drag: Option<TabDragState>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -454,6 +459,10 @@ impl ApplicationHandler for BrowserApp {
                 }
                 event_loop.exit();
             }
+            WindowEvent::Focused(false) => {
+                self.mouse_down = false;
+                self.tab_drag = None;
+            }
             WindowEvent::Moved(_) => {
                 if self.menu_open {
                     self.close_menu_popup(false);
@@ -465,6 +474,7 @@ impl ApplicationHandler for BrowserApp {
                 }
                 if let Some(ref window) = self.window {
                     self.is_maximized = window.is_maximized();
+                    self.is_fullscreen = window.fullscreen().is_some();
                 }
                 if size.width > 0 && size.height > 0 {
                     self.pixmap = Pixmap::new(size.width, size.height);
@@ -539,6 +549,52 @@ impl ApplicationHandler for BrowserApp {
                     self.find_bar.open,
                     self.active_autofill_banner.is_some(),
                 );
+                // Sekme sürükle-bırak ile canlı yeniden sıralama
+                if let Some(mut drag) = self.tab_drag {
+                    if self.mouse_down {
+                        drag.update(logical_mx);
+                        let (slots, _) = tab_drag::compute_tab_slots(
+                            tab_count,
+                            logical_width,
+                            CAPTION_AREA_WIDTH + 44.0,
+                        );
+                        let moved = {
+                            let mut browser = self.lock_browser();
+                            if let Some(cur_idx) =
+                                browser.tabs.iter().position(|t| t.id == drag.tab_id)
+                            {
+                                let pinned_flags: Vec<bool> =
+                                    browser.tabs.iter().map(|t| t.pinned).collect();
+                                if let Some(target_idx) =
+                                    drag.target_index(cur_idx, &slots, &pinned_flags)
+                                {
+                                    if browser.move_tab(cur_idx, target_idx) {
+                                        if let Some(new_slot) =
+                                            slots.iter().find(|s| s.index == target_idx)
+                                        {
+                                            drag.rebase_to(new_slot.center_x());
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        self.tab_drag = Some(drag);
+                        if drag.dragging || moved {
+                            self.request_redraw();
+                            return;
+                        }
+                    } else {
+                        self.tab_drag = None;
+                    }
+                }
+
                 self.hovered_tab_index = hit_test_tab(
                     logical_mx,
                     logical_my,
@@ -950,7 +1006,9 @@ impl ApplicationHandler for BrowserApp {
                             }
                         }
                         Some(ChromeHit::WinMaximize) => {
-                            if let Some(ref window) = self.window {
+                            if self.is_fullscreen {
+                                self.toggle_fullscreen();
+                            } else if let Some(ref window) = self.window {
                                 let next = !window.is_maximized();
                                 window.set_maximized(next);
                                 self.is_maximized = next;
@@ -1052,6 +1110,7 @@ impl ApplicationHandler for BrowserApp {
                                 };
                                 if let Some(id) = tab_id {
                                     self.switch_to_tab_by_id(id);
+                                    self.tab_drag = Some(TabDragState::start(id, logical_mx));
                                 }
                             } else if is_tab_strip_drag_zone(
                                 logical_mx,
@@ -1071,7 +1130,10 @@ impl ApplicationHandler for BrowserApp {
                                     .unwrap_or(false);
                                 if is_double {
                                     self.last_titlebar_click = None;
-                                    if let Some(ref window) = self.window {
+                                    self.mouse_down = false;
+                                    if self.is_fullscreen {
+                                        self.toggle_fullscreen();
+                                    } else if let Some(ref window) = self.window {
                                         let next = !window.is_maximized();
                                         window.set_maximized(next);
                                         self.is_maximized = next;
@@ -1079,8 +1141,29 @@ impl ApplicationHandler for BrowserApp {
                                     self.request_redraw();
                                 } else {
                                     self.last_titlebar_click = Some((now, logical_mx, logical_my));
+                                    // Win32 drag_window() WM_LBUTTONUP mesajını yuttuğundan mouse_down önceden temizlenir.
+                                    self.mouse_down = false;
+                                    self.tab_drag = None;
                                     if let Some(ref window) = self.window {
-                                        let _ = window.drag_window();
+                                        if self.is_maximized {
+                                            // WindowArrangementActive kapalı olsa bile büyütülmüş pencereyi imlecin altında geri yükle.
+                                            let prev_w = window.inner_size().width as f64 / scale as f64;
+                                            let ratio = (logical_mx as f64 / prev_w.max(1.0)).clamp(0.15, 0.85);
+                                            let origin = window
+                                                .inner_position()
+                                                .or_else(|_| window.outer_position())
+                                                .unwrap_or(PhysicalPosition::new(0, 0));
+                                            let screen_x = origin.x as f64 + self.cursor_pos.x;
+                                            let screen_y = origin.y as f64 + self.cursor_pos.y;
+                                            window.set_maximized(false);
+                                            self.is_maximized = false;
+                                            let restored_w = window.inner_size().width as f64;
+                                            let target_x = (screen_x - restored_w * ratio).round() as i32;
+                                            let target_y = (screen_y - 16.0).round() as i32;
+                                            window.set_outer_position(PhysicalPosition::new(target_x, target_y));
+                                        }
+                                        crate::win_focus::start_native_window_drag(window);
+                                        self.is_maximized = window.is_maximized();
                                     }
                                 }
                             } else {
@@ -1104,6 +1187,7 @@ impl ApplicationHandler for BrowserApp {
                     }
                 } else {
                     self.mouse_down = false;
+                    self.tab_drag = None;
                     self.request_redraw();
                 }
             }
@@ -1368,6 +1452,22 @@ impl ApplicationHandler for BrowserApp {
                         PhysicalKey::Code(KeyCode::Delete) if mods.ctrl && is_alt => {
                             self.lock_browser().clear_browsing_data();
                             self.clear_webview_data();
+                        }
+                        PhysicalKey::Code(KeyCode::PageUp) if primary && is_shift => {
+                            if self.lock_browser().move_active_tab_by(-1) {
+                                self.request_redraw();
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::PageDown) if primary && is_shift => {
+                            if self.lock_browser().move_active_tab_by(1) {
+                                self.request_redraw();
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::F11) => {
+                            self.toggle_fullscreen();
+                        }
+                        PhysicalKey::Code(KeyCode::Escape) if self.is_fullscreen => {
+                            self.toggle_fullscreen();
                         }
                         PhysicalKey::Code(KeyCode::PageUp)
                             if self.focus_target == FocusTarget::WebPage =>
@@ -1863,6 +1963,9 @@ impl BrowserApp {
                 self.clear_webview_data();
             }
             MenuAction::Find => self.open_find_bar(),
+            MenuAction::Fullscreen => self.toggle_fullscreen(),
+            MenuAction::SnapLeft => self.snap_window(crate::win_focus::SnapSide::Left),
+            MenuAction::SnapRight => self.snap_window(crate::win_focus::SnapSide::Right),
             MenuAction::Security => self.navigate_active("about:security"),
             MenuAction::Shield => self.navigate_active("about:shield"),
             MenuAction::Performance => self.navigate_active("about:performance"),
@@ -1908,17 +2011,58 @@ impl BrowserApp {
         )
     }
 
+    fn snap_window(&mut self, side: crate::win_focus::SnapSide) {
+        self.close_menu_popup(false);
+        if let Some(ref window) = self.window {
+            if self.is_fullscreen || window.fullscreen().is_some() {
+                window.set_fullscreen(None);
+                self.is_fullscreen = false;
+            }
+            if window.is_maximized() {
+                window.set_maximized(false);
+            }
+            crate::win_focus::snap_window_to_side(window, side);
+            self.is_maximized = false;
+        } else {
+            self.is_fullscreen = false;
+        }
+        self.update_webview_bounds();
+        self.request_redraw();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.close_menu_popup(false);
+        let next = !self.is_fullscreen;
+        self.is_fullscreen = next;
+        if let Some(ref window) = self.window {
+            let fs = if next {
+                Some(winit::window::Fullscreen::Borderless(None))
+            } else {
+                None
+            };
+            window.set_fullscreen(fs);
+            self.is_maximized = window.is_maximized();
+        }
+        self.update_webview_bounds();
+        self.request_redraw();
+    }
+
     fn current_webview_bounds(&self) -> WryRect {
         let size = self
             .window
             .as_ref()
             .map(|window| window.inner_size())
             .unwrap_or_else(|| winit::dpi::PhysicalSize::new(1024, 768));
+        let top_chrome = if self.is_fullscreen {
+            0.0
+        } else {
+            self.top_chrome_height() as f64
+        };
         Self::webview_bounds_for_chrome_height(
             size.width,
             size.height,
             self.scale_factor,
-            self.top_chrome_height() as f64,
+            top_chrome,
         )
     }
 
@@ -3119,6 +3263,22 @@ impl BrowserApp {
                 "back" => self.go_back_active(),
                 "forward" => self.go_forward_active(),
                 "lock-vault" => self.lock_vault_now(),
+                "fullscreen" => self.toggle_fullscreen(),
+                "exit-fullscreen" => {
+                    if self.is_fullscreen {
+                        self.toggle_fullscreen();
+                    }
+                }
+                "move-tab-left" => {
+                    if self.lock_browser().move_active_tab_by(-1) {
+                        self.request_redraw();
+                    }
+                }
+                "move-tab-right" => {
+                    if self.lock_browser().move_active_tab_by(1) {
+                        self.request_redraw();
+                    }
+                }
                 _ => {}
             }
         }
@@ -3535,6 +3695,7 @@ impl BrowserApp {
         };
 
         let has_active_webview = self.active_webview().is_some();
+        let active_tab_id = self.lock_browser().active_tab_id();
         let has_page_pixmap = page_pixmap.is_some();
         let chrome_px = (top_chrome * scale).ceil() as usize;
 
@@ -3592,20 +3753,32 @@ impl BrowserApp {
             self.close_hover_alpha = close_target;
         }
 
-        draw_chrome_shell(
-            pixmap,
-            width,
-            &chrome,
-            self.hovered_tab_index,
-            self.hovered_close_tab,
-            self.hovered_new_tab,
-            self.hovered_toolbar_btn,
-            &self.hovered_link_url,
-            self.loading_phase,
-            self.close_hover_alpha,
-            scale,
-            logical_width,
-        );
+        let drag_offset = self
+            .tab_drag
+            .filter(|d| d.dragging)
+            .map(|d| (d.tab_id, d.offset_px()));
+        let active_drag_offset = match (drag_offset, active_tab_id) {
+            (Some((drag_id, off)), Some(aid)) if drag_id == aid => off.clamp(-120.0, 120.0),
+            _ => 0.0,
+        };
+
+        if !self.is_fullscreen {
+            draw_chrome_shell(
+                pixmap,
+                width,
+                &chrome,
+                self.hovered_tab_index,
+                self.hovered_close_tab,
+                self.hovered_new_tab,
+                self.hovered_toolbar_btn,
+                &self.hovered_link_url,
+                self.loading_phase,
+                self.close_hover_alpha,
+                active_drag_offset,
+                scale,
+                logical_width,
+            );
+        }
         if chrome.bookmarks_bar_open {
             chrome_menu::draw_bookmarks_bar(
                 pixmap,
@@ -3680,7 +3853,9 @@ impl BrowserApp {
                 let buf_w = buffer.width().get() as usize;
                 let buf_h = buffer.height().get() as usize;
                 let max_rows = buf_h.min(height as usize);
-                let rows_to_blit = if has_active_webview && !has_page_pixmap {
+                let rows_to_blit = if self.is_fullscreen && has_active_webview {
+                    0
+                } else if has_active_webview && !has_page_pixmap {
                     max_rows.min(chrome_px)
                 } else {
                     max_rows
@@ -4081,6 +4256,10 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
         "back" => Some("back"),
         "forward" => Some("forward"),
         "lock-vault" => Some("lock-vault"),
+        "fullscreen" => Some("fullscreen"),
+        "exit-fullscreen" => Some("exit-fullscreen"),
+        "move-tab-left" => Some("move-tab-left"),
+        "move-tab-right" => Some("move-tab-right"),
         _ => None,
     }
 }
@@ -4201,6 +4380,18 @@ fn shortcut_forwarder_script() -> &'static str {
       action = 'bookmark';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'h') {
       action = 'history';
+    } else if (e.key === 'F11') {
+      action = 'fullscreen';
+    } else if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      // WebView modal'larını bozmamak için preventDefault() çağrılmaz.
+      try {
+        window.ipc.postMessage(JSON.stringify({ kind: 'shortcut', action: 'exit-fullscreen' }));
+      } catch (_) {}
+      return;
+    } else if (primary && e.shiftKey && e.key === 'PageUp') {
+      action = 'move-tab-left';
+    } else if (primary && e.shiftKey && e.key === 'PageDown') {
+      action = 'move-tab-right';
     } else if (e.key === 'F12') {
       action = 'devtools';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'f') {
@@ -4374,6 +4565,7 @@ fn draw_chrome_shell(
     hovered_link_url: &Option<String>,
     loading_phase: f32,
     close_hover_alpha: f32,
+    active_drag_offset: f32,
     scale: f32,
     logical_width: f32,
 ) {
@@ -4387,6 +4579,7 @@ fn draw_chrome_shell(
         hovered_new_tab,
         hovered_toolbar_btn,
         close_hover_alpha,
+        active_drag_offset,
         scale,
         logical_width,
     );
@@ -4452,6 +4645,7 @@ fn draw_tab_strip(
     hovered_new_tab: bool,
     hovered_toolbar_btn: Option<ChromeHit>,
     close_hover_alpha: f32,
+    active_drag_offset: f32,
     scale: f32,
     logical_width: f32,
 ) {
@@ -4465,27 +4659,26 @@ fn draw_tab_strip(
         strip_bg,
     );
 
-    let tab_x_start = 10.0 * scale;
-    let tab_y = 6.0 * scale;
-    let tab_h = (TAB_STRIP_HEIGHT - 6.0) * scale; // 34px, merges seamlessly into toolbar
-    let tab_gap = 2.0 * scale;
-    let max_x = width - (CAPTION_AREA_WIDTH + 44.0) * scale;
-    let usable_for_tabs = (max_x / scale - 10.0).max(80.0);
-    let max_tab_w = (logical_width * 0.22)
-        .clamp(120.0, 220.0)
-        .min(usable_for_tabs)
-        * scale;
-
-    let mut current_x = tab_x_start;
     let tab_count = chrome.tabs.len();
+    let (slots, plus_logical_x) =
+        tab_drag::compute_tab_slots(tab_count, logical_width, CAPTION_AREA_WIDTH + 44.0);
 
-    for (idx, tab_info) in chrome.tabs.iter().enumerate() {
-        if current_x + max_tab_w > max_x && idx != chrome.active_tab_index {
+    for slot in &slots {
+        let idx = slot.index;
+        let Some(tab_info) = chrome.tabs.get(idx) else {
             continue;
-        }
-
-        let tab_w = max_tab_w.min(max_x - current_x).max(60.0 * scale);
+        };
         let is_active = idx == chrome.active_tab_index;
+        let is_dragging_this = is_active && active_drag_offset.abs() > 0.5;
+        let draw_x_off = if is_dragging_this {
+            active_drag_offset
+        } else {
+            0.0
+        };
+        let current_x = (slot.x + draw_x_off) * scale;
+        let tab_y = slot.y * scale;
+        let tab_w = slot.w * scale;
+        let tab_h = slot.h * scale;
         let is_hovered = hovered_tab_index == Some(idx);
 
         if is_active {
@@ -4496,8 +4689,24 @@ fn draw_tab_strip(
                 tab_w,
                 tab_h,
                 8.0 * scale,
-                Color::new(255, 255, 255, 255),
+                if is_dragging_this {
+                    Color::new(241, 246, 255, 255)
+                } else {
+                    Color::new(255, 255, 255, 255)
+                },
             );
+            if is_dragging_this {
+                stroke_rounded_rect(
+                    pixmap,
+                    current_x,
+                    tab_y,
+                    tab_w,
+                    tab_h,
+                    8.0 * scale,
+                    1.5 * scale,
+                    Color::new(26, 115, 232, 255),
+                );
+            }
         } else if is_hovered {
             fill_rounded_rect(
                 pixmap,
@@ -4577,8 +4786,8 @@ fn draw_tab_strip(
         );
 
         // Close tab button (live hover feedback)
-        let close_x = current_x + tab_w - 22.0 * scale;
-        let close_y = tab_y + 9.0 * scale;
+        let close_x = (slot.close_x + draw_x_off) * scale;
+        let close_y = slot.close_y * scale;
         let is_close_hovered = hovered_close_tab == Some(idx);
         if is_close_hovered {
             fill_rounded_rect(
@@ -4603,12 +4812,10 @@ fn draw_tab_strip(
                 Color::new(95, 99, 104, 255)
             },
         );
-
-        current_x += tab_w + tab_gap;
     }
 
     // New tab button (+)
-    let plus_x = (current_x + 2.0 * scale).min(width - (CAPTION_AREA_WIDTH + 34.0) * scale);
+    let plus_x = plus_logical_x * scale;
     let plus_y = 8.0 * scale;
     let plus_bg = if hovered_new_tab {
         Color::new(207, 212, 221, 255)
@@ -5241,42 +5448,10 @@ fn is_tab_strip_drag_zone(
 }
 
 /// Hit test for tab strip - returns tab index if hovering over a tab
-fn hit_test_tab(mx: f32, my: f32, tab_count: usize, active_tab: usize, logical_width: f32) -> Option<usize> {
-    if my < 6.0 || my > TAB_STRIP_HEIGHT {
-        return None;
-    }
-
-    if tab_count == 0 {
-        return None;
-    }
-
-    let tab_x_start = 10.0;
-    let tab_y = 6.0;
-    let tab_h = TAB_STRIP_HEIGHT - 6.0;
-    let tab_gap = 2.0;
-    let max_x = logical_width - (CAPTION_AREA_WIDTH + 44.0);
-    let usable_for_tabs = (max_x - 10.0).max(80.0);
-    let max_tab_w = (logical_width * 0.22)
-        .clamp(120.0, 220.0)
-        .min(usable_for_tabs);
-
-    let mut current_x = tab_x_start;
-
-    for idx in 0..tab_count {
-        if current_x + max_tab_w > max_x && idx != active_tab {
-            continue;
-        }
-
-        let tab_w = max_tab_w.min(max_x - current_x).max(60.0);
-
-        if mx >= current_x && mx < current_x + tab_w && my >= tab_y && my < tab_y + tab_h {
-            return Some(idx);
-        }
-
-        current_x += tab_w + tab_gap;
-    }
-
-    None
+fn hit_test_tab(mx: f32, my: f32, tab_count: usize, _active_tab: usize, logical_width: f32) -> Option<usize> {
+    let (slots, _) =
+        tab_drag::compute_tab_slots(tab_count, logical_width, CAPTION_AREA_WIDTH + 44.0);
+    tab_drag::hit_test_tab_slots(mx, my, &slots)
 }
 
 /// Hit test for chrome UI elements (logical coordinates, layered Find Bar Y)
@@ -5285,7 +5460,7 @@ fn hit_test_at(
     my: f32,
     logical_width: f32,
     tab_count: usize,
-    active_tab: usize,
+    _active_tab: usize,
     find_bar_open: bool,
     find_bar_y: f32,
 ) -> Option<ChromeHit> {
@@ -5387,31 +5562,16 @@ fn hit_test_at(
     }
 
     // Tab strip buttons computed with exact same geometry as draw_tab_strip
-    let tab_x_start = 10.0;
-    let tab_y = 6.0;
-    let tab_gap = 2.0;
-    let max_x = logical_width - (CAPTION_AREA_WIDTH + 44.0);
-    let usable_for_tabs = (max_x - 10.0).max(80.0);
-    let max_tab_w = (logical_width * 0.22)
-        .clamp(120.0, 220.0)
-        .min(usable_for_tabs);
-    let mut current_x = tab_x_start;
-
-    for idx in 0..tab_count {
-        if current_x + max_tab_w > max_x && idx != active_tab {
-            continue;
-        }
-        let tab_w = max_tab_w.min(max_x - current_x).max(60.0);
-        let close_x = current_x + tab_w - 22.0;
-        let close_y = tab_y + 9.0;
-        if mx >= close_x && mx < close_x + 16.0 && my >= close_y && my < close_y + 16.0 {
-            return Some(ChromeHit::CloseTab(idx));
-        }
-        current_x += tab_w + tab_gap;
+    let (slots, plus_x) =
+        tab_drag::compute_tab_slots(tab_count, logical_width, CAPTION_AREA_WIDTH + 44.0);
+    if let Some(idx) = tab_drag::hit_test_tab_close_slots(mx, my, &slots) {
+        return Some(ChromeHit::CloseTab(idx));
     }
-
-    let plus_x = (current_x + 2.0).min(logical_width - (CAPTION_AREA_WIDTH + 34.0));
-    if mx >= plus_x && mx < plus_x + 26.0 && my >= 8.0 && my < 34.0 {
+    if mx >= plus_x
+        && mx < plus_x + tab_drag::NEW_TAB_BTN_SIZE
+        && my >= 8.0
+        && my < 8.0 + tab_drag::NEW_TAB_BTN_SIZE
+    {
         return Some(ChromeHit::NewTab);
     }
 
