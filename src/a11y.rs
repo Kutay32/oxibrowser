@@ -1,0 +1,298 @@
+//! AccessKit tabanlı çapraz platform erişilebilirlik ağacı oluşturucu.
+//!
+//! Windows (UI Automation), macOS (NSAccessibility) ve Linux (AT-SPI) ekran
+//! okuyucuları için saf, yan etkisiz ve birim testlenebilir `TreeUpdate` üretir.
+
+use accesskit::{Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+use std::collections::HashSet;
+
+pub const WINDOW_ROOT_ID: u64 = 1;
+pub const TABLIST_ID: u64 = 2;
+pub const BTN_BACK_ID: u64 = 3;
+pub const BTN_FORWARD_ID: u64 = 4;
+pub const BTN_RELOAD_ID: u64 = 5;
+pub const BTN_HOME_ID: u64 = 6;
+pub const BTN_NEW_TAB_ID: u64 = 7;
+pub const BTN_MENU_ID: u64 = 8;
+pub const URL_BAR_ID: u64 = 9;
+pub const TAB_ID_BASE: u64 = 1000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct A11yTabSnapshot {
+    pub id: u32,
+    pub title: String,
+    pub selected: bool,
+    pub bounds: (f64, f64, f64, f64), // x, y, w, h
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChromeA11ySnapshot {
+    pub window_title: String,
+    pub url_value: String,
+    pub url_focused: bool,
+    pub url_bounds: (f64, f64, f64, f64),
+    pub tabs: Vec<A11yTabSnapshot>,
+    pub back_bounds: (f64, f64, f64, f64),
+    pub forward_bounds: (f64, f64, f64, f64),
+    pub reload_bounds: (f64, f64, f64, f64),
+    pub home_bounds: (f64, f64, f64, f64),
+    pub new_tab_bounds: (f64, f64, f64, f64),
+    pub menu_bounds: (f64, f64, f64, f64),
+    pub tablist_bounds: (f64, f64, f64, f64),
+}
+
+/// Sonlu olmayan koordinatları `0.0` yapar, genişlik/yüksekliği negatiften korur
+/// ve her zaman `x1 >= x0`, `y1 >= y0` değişmezini sağlar.
+pub fn sanitize_a11y_rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    let sx = if x.is_finite() { x } else { 0.0 };
+    let sy = if y.is_finite() { y } else { 0.0 };
+    let sw = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    let sh = if h.is_finite() { h.max(0.0) } else { 0.0 };
+    Rect {
+        x0: sx,
+        y0: sy,
+        x1: sx + sw,
+        y1: sy + sh,
+    }
+}
+
+fn button_node(label: &str, bounds: (f64, f64, f64, f64)) -> Node {
+    let mut node = Node::new(Role::Button);
+    node.set_label(label.to_string());
+    node.set_bounds(sanitize_a11y_rect(bounds.0, bounds.1, bounds.2, bounds.3));
+    node
+}
+
+fn allocate_tab_node_id(raw_id: u32, fallback_index: usize, used: &mut HashSet<NodeId>) -> NodeId {
+    let candidate = NodeId(TAB_ID_BASE.saturating_add(raw_id as u64));
+    if used.insert(candidate) {
+        return candidate;
+    }
+    let mut next = TAB_ID_BASE.saturating_add(fallback_index as u64);
+    loop {
+        let id = NodeId(next);
+        if used.insert(id) {
+            return id;
+        }
+        next = next.saturating_add(1);
+    }
+}
+
+/// Tarayıcı kabuğunun anlık görünümünden tam ve geçerli bir AccessKit `TreeUpdate` üretir.
+pub fn build_chrome_a11y_tree(snapshot: &ChromeA11ySnapshot) -> TreeUpdate {
+    let root_id = NodeId(WINDOW_ROOT_ID);
+    let tablist_id = NodeId(TABLIST_ID);
+    let back_id = NodeId(BTN_BACK_ID);
+    let forward_id = NodeId(BTN_FORWARD_ID);
+    let reload_id = NodeId(BTN_RELOAD_ID);
+    let home_id = NodeId(BTN_HOME_ID);
+    let new_tab_id = NodeId(BTN_NEW_TAB_ID);
+    let menu_id = NodeId(BTN_MENU_ID);
+    let url_bar_id = NodeId(URL_BAR_ID);
+
+    let mut used_ids: HashSet<NodeId> = [
+        root_id,
+        tablist_id,
+        back_id,
+        forward_id,
+        reload_id,
+        home_id,
+        new_tab_id,
+        menu_id,
+        url_bar_id,
+    ]
+    .into_iter()
+    .collect();
+
+    let mut tab_ids = Vec::with_capacity(snapshot.tabs.len());
+    let mut tab_nodes = Vec::with_capacity(snapshot.tabs.len());
+    let mut selected_tab_id: Option<NodeId> = None;
+
+    for (idx, tab) in snapshot.tabs.iter().enumerate() {
+        let tab_node_id = allocate_tab_node_id(tab.id, idx, &mut used_ids);
+        let label = if tab.title.trim().is_empty() {
+            "Yeni Sekme".to_string()
+        } else {
+            tab.title.clone()
+        };
+        let mut node = Node::new(Role::Tab);
+        node.set_label(label);
+        node.set_selected(tab.selected);
+        node.set_bounds(sanitize_a11y_rect(
+            tab.bounds.0,
+            tab.bounds.1,
+            tab.bounds.2,
+            tab.bounds.3,
+        ));
+        if tab.selected && selected_tab_id.is_none() {
+            selected_tab_id = Some(tab_node_id);
+        }
+        tab_ids.push(tab_node_id);
+        tab_nodes.push((tab_node_id, node));
+    }
+
+    let mut root = Node::new(Role::Window);
+    let win_title = if snapshot.window_title.trim().is_empty() {
+        "OxiBrowser".to_string()
+    } else {
+        snapshot.window_title.clone()
+    };
+    root.set_label(win_title);
+    root.set_children(vec![
+        tablist_id,
+        back_id,
+        forward_id,
+        reload_id,
+        home_id,
+        new_tab_id,
+        menu_id,
+        url_bar_id,
+    ]);
+
+    let mut tablist = Node::new(Role::TabList);
+    tablist.set_label("Sekmeler".to_string());
+    tablist.set_bounds(sanitize_a11y_rect(
+        snapshot.tablist_bounds.0,
+        snapshot.tablist_bounds.1,
+        snapshot.tablist_bounds.2,
+        snapshot.tablist_bounds.3,
+    ));
+    tablist.set_children(tab_ids);
+
+    let mut url_bar = Node::new(Role::TextInput);
+    url_bar.set_label("Adres çubuğu".to_string());
+    url_bar.set_value(snapshot.url_value.clone());
+    url_bar.set_bounds(sanitize_a11y_rect(
+        snapshot.url_bounds.0,
+        snapshot.url_bounds.1,
+        snapshot.url_bounds.2,
+        snapshot.url_bounds.3,
+    ));
+
+    let focus = if snapshot.url_focused {
+        url_bar_id
+    } else {
+        selected_tab_id.unwrap_or(root_id)
+    };
+
+    let mut nodes = Vec::with_capacity(9 + tab_nodes.len());
+    nodes.push((root_id, root));
+    nodes.push((tablist_id, tablist));
+    nodes.push((back_id, button_node("Geri", snapshot.back_bounds)));
+    nodes.push((forward_id, button_node("İleri", snapshot.forward_bounds)));
+    nodes.push((reload_id, button_node("Yenile", snapshot.reload_bounds)));
+    nodes.push((home_id, button_node("Ana Sayfa", snapshot.home_bounds)));
+    nodes.push((new_tab_id, button_node("Yeni Sekme", snapshot.new_tab_bounds)));
+    nodes.push((menu_id, button_node("Menü", snapshot.menu_bounds)));
+    nodes.push((url_bar_id, url_bar));
+    nodes.extend(tab_nodes);
+
+    TreeUpdate {
+        nodes,
+        tree: Some(TreeInfo::new(root_id)),
+        tree_id: TreeId::ROOT,
+        focus,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_snapshot(tabs: Vec<A11yTabSnapshot>, url_focused: bool) -> ChromeA11ySnapshot {
+        ChromeA11ySnapshot {
+            window_title: "OxiBrowser".to_string(),
+            url_value: "https://example.com".to_string(),
+            url_focused,
+            url_bounds: (194.0, 47.0, 800.0, 32.0),
+            tabs,
+            back_bounds: (12.0, 48.0, 30.0, 30.0),
+            forward_bounds: (48.0, 48.0, 30.0, 30.0),
+            reload_bounds: (84.0, 48.0, 30.0, 30.0),
+            home_bounds: (120.0, 48.0, 30.0, 30.0),
+            new_tab_bounds: (460.0, 8.0, 28.0, 28.0),
+            menu_bounds: (1158.0, 48.0, 30.0, 30.0),
+            tablist_bounds: (0.0, 0.0, 1062.0, 40.0),
+        }
+    }
+
+    #[test]
+    fn empty_tabs_fall_back_to_window_root_focus() {
+        let update = build_chrome_a11y_tree(&sample_snapshot(vec![], false));
+        assert_eq!(update.tree.as_ref().map(|t| t.root), Some(NodeId(WINDOW_ROOT_ID)));
+        assert_eq!(update.tree_id, TreeId::ROOT);
+        assert_eq!(update.focus, NodeId(WINDOW_ROOT_ID));
+        assert_eq!(update.nodes.len(), 9);
+    }
+
+    #[test]
+    fn multiple_tabs_and_duplicate_ids_remain_unique() {
+        let tabs = vec![
+            A11yTabSnapshot {
+                id: 5,
+                title: "   ".to_string(),
+                selected: false,
+                bounds: (8.0, 6.0, 180.0, 34.0),
+            },
+            A11yTabSnapshot {
+                id: 5,
+                title: "Rust".to_string(),
+                selected: true,
+                bounds: (192.0, 6.0, 180.0, 34.0),
+            },
+            A11yTabSnapshot {
+                id: 9,
+                title: "OxiBrowser".to_string(),
+                selected: false,
+                bounds: (376.0, 6.0, 180.0, 34.0),
+            },
+        ];
+        let update = build_chrome_a11y_tree(&sample_snapshot(tabs, false));
+        let unique: HashSet<NodeId> = update.nodes.iter().map(|(id, _)| *id).collect();
+        assert_eq!(unique.len(), update.nodes.len());
+
+        let first_tab = update.nodes.iter().find(|(id, _)| *id == NodeId(TAB_ID_BASE + 5)).unwrap();
+        assert_eq!(first_tab.1.label(), Some("Yeni Sekme"));
+        assert_eq!(first_tab.1.role(), Role::Tab);
+
+        // İkinci sekme duplicate id=5 olsa bile farklı NodeId alır ve selected olduğu için odak alır.
+        assert_ne!(update.focus, NodeId(WINDOW_ROOT_ID));
+        assert_ne!(update.focus, NodeId(URL_BAR_ID));
+        assert_ne!(update.focus, NodeId(TAB_ID_BASE + 5));
+        assert!(unique.contains(&update.focus));
+    }
+
+    #[test]
+    fn url_focus_overrides_selected_tab_focus() {
+        let tabs = vec![A11yTabSnapshot {
+            id: 1,
+            title: "Ana Sayfa".to_string(),
+            selected: true,
+            bounds: (8.0, 6.0, 180.0, 34.0),
+        }];
+        let update = build_chrome_a11y_tree(&sample_snapshot(tabs, true));
+        assert_eq!(update.focus, NodeId(URL_BAR_ID));
+
+        let url_node = update.nodes.iter().find(|(id, _)| *id == NodeId(URL_BAR_ID)).unwrap();
+        assert_eq!(url_node.1.role(), Role::TextInput);
+        assert_eq!(url_node.1.label(), Some("Adres çubuğu"));
+        assert_eq!(url_node.1.value(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn sanitize_a11y_rect_handles_nan_inf_and_negative_sizes() {
+        let r1 = sanitize_a11y_rect(f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -42.0);
+        assert_eq!(r1.x0, 0.0);
+        assert_eq!(r1.y0, 0.0);
+        assert!(r1.x1 >= r1.x0);
+        assert!(r1.y1 >= r1.y0);
+        assert_eq!(r1.x1, 0.0);
+        assert_eq!(r1.y1, 0.0);
+
+        let r2 = sanitize_a11y_rect(10.0, 20.0, 30.0, 40.0);
+        assert_eq!(r2.x0, 10.0);
+        assert_eq!(r2.y0, 20.0);
+        assert_eq!(r2.x1, 40.0);
+        assert_eq!(r2.y1, 60.0);
+    }
+}

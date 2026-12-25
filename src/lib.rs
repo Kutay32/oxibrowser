@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod a11y;
 pub mod adblock;
 pub mod autofill;
 pub mod autofill_banner;

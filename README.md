@@ -12,7 +12,7 @@
 [![Edition](https://img.shields.io/badge/Edition-2021-informational)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#kurulum-ve-derleme)
-[![Tests](https://img.shields.io/badge/Tests-216%20Unit%20%2B%2054%20Pentest-brightgreen)](#test-ve-ci-doğrulama)
+[![Tests](https://img.shields.io/badge/Tests-266%20Unit%20%2B%2059%20Pentest%20%2B%204%20Compat-brightgreen)](#test-ve-ci-doğrulama)
 
 [Özellikler](#-özellikler) • [Mühendislik İlkeleri](#-mühendislik-i̇lkeleri-ne--nasıl--neden) • [Kurulum](#-kurulum-ve-derleme) • [Mimari](#-mimari) • [Kısayollar](#-klavye-kısayolları) • [İç Sayfalar](#-i̇ç-sayfalar-about)
 
@@ -28,7 +28,10 @@ OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünü
 
 ### 🧭 Gezinme & Arayüz (Chrome Refresh UI)
 - **Tüketici Giriş Sayfası & Kategorize Ayarlar:** `about:welcome` başlangıç ekranı, sadeleştirilmiş ayarlar, `Alt + Home` ana sayfa düğmesi ve yerel indirme klasörü seçici.
-- **Çerçevesiz Modern Kabuk:** Windows 11 uyumlu frameless pencere, Material Design vektör ikonları (SVG-path ayrıştırıcı ile pürüzsüz çizim), keskin tipografi ve akıcı geçişler.
+- **Çerçevesiz Modern Kabuk & Tema Sistemi:** Windows 11 uyumlu frameless pencere, `HTMAXBUTTON` Snap Layouts desteği, **Açık / Koyu / Sistem** tema token sistemi + DWM başlık uyumu, Material Design vektör ikonları (SVG-path ayrıştırıcı) ve `cosmic-text 0.19` ile keskin HarfRust/Swash tipografi.
+- **Floating Omnibox & Komut Paleti (`Ctrl+K`):** Odak çalmayan `WS_EX_NOACTIVATE` açılır Omnibox/menü pencereleri, Türkçe uyumlu `Ctrl+K` komut paleti ve `@sekme` / yer imi / geçmiş araması.
+- **Dikey Sekmeler, Sekme Grupları & Split View:** Açılır/kapanır dikey sekme kenar çubuğu, renkli ve daraltılabilir sekme grupları, yan yana bölünmüş görünüm (Split View) ve SSRF korumalı favicon + sekme sesi/sessize alma kontrolleri.
+- **Erişilebilirlik (AccessKit UIA):** `accesskit 0.25` + `accesskit_winit 0.34` ile Windows UIA, macOS NSAccessibility ve Linux AT-SPI için sıfır ek yüklü erişilebilirlik ağacı (`src/a11y.rs`).
 - **Sekme Ergonomisi & Bookmarks Bar:** Çoklu sekme yönetimi, oturum geri yükleme (Session Restore), hızlı yer imi çubuğu ve **3-Nokta Quick-Action Drawer**.
 - **Akıllı Omnibox:** UTF-8 güvenli adres/arama çubuğu, `O(n)` öneri motoru, fare/klavye ile metin seçimi ve AltGr/IME güvenli Türkçe-Q klavye desteği.
 - **Sayfa İçi Bulma (Find Bar):** `Ctrl/Cmd + F` ile hızlı arama, eşleşme vurgulama ve geçiş.
@@ -115,7 +118,7 @@ Projedeki her ana bileşen, ölçülebilir bir güvenlik, performans veya bakım
 | Ağ & TLS | `reqwest 0.12` (`rustls-tls`), `tokio 1`, `url 2.5` |
 | Kriptografi | `ring 0.17`, `base64 0.22`, `zeroize 1`, Win32 `DPAPI` |
 | Veri & İçe Aktarma | `serde`, `serde_json`, `dirs 6`, `rusqlite 0.44` (`bundled`), `zip 2` |
-| Tipografi | `ab_glyph 0.2`, `fontdb 0.16` |
+| Tipografi & Erişilebilirlik | `cosmic-text 0.19`, `accesskit 0.25`, `accesskit_winit 0.34` |
 | Platform Bağlamaları | `windows 0.61`, `objc2 0.6`, `objc2-app-kit 0.3` |
 
 ---
@@ -148,7 +151,7 @@ cargo run -- https://example.com
 
 ## 🧪 Test ve CI Doğrulama
 
-Depo, **216 birim testi** ve **54 penetrasyon/güvenlik testi** olmak üzere toplam **270 otomatik test** (ayrıca **2** canlı TLS/Cloudflare DoH testi) içerir.
+Depo, **266 birim testi**, **59 penetrasyon/güvenlik testi** (Suite 1–12) ve **4 site uyumluluk regresyon testi** olmak üzere toplam **329 otomatik test** (ayrıca **2** canlı TLS/Cloudflare DoH testi) içerir.
 
 ```bash
 # Kütüphane (birim) testleri
@@ -156,6 +159,9 @@ cargo test --lib
 
 # Penetrasyon ve güvenlik test paketi
 cargo test --test pentest_security
+
+# Site uyumluluk regresyon testleri
+cargo test --test site_compat_regression
 
 # Tüm hedeflerin derleme kontrolü
 cargo check --all-targets
@@ -273,6 +279,7 @@ src/
 - **Faz 6 (A–B):** Chrome/Edge salt-okunur içe aktarma (`about:import`), gelişmiş geçmiş/indirilenler, isteğe bağlı yerel hesap ve iç yönlendirme sertleştirmesi.
 - **Faz 7 (A–B):** Yerleşik uBlock Origin Lite (MV3), Cloudflare `1.1.1.1` DoH, tüketici giriş sayfası (`about:welcome`), kategorize ayarlar, `Alt + Home` ana sayfa düğmesi ve yerel indirme klasörü seçici.
 - **Faz 8 (A–D, `v0.2.0`):** Çerez yönetişimi ve canlı WebView2 izleyici çerez temizleyici, Tracker Guard (GPC/DNT, Privacy Sandbox kapatma, 3P çerez engelleme), gizli sekme izolasyonu, Suite 11 pentestler ve canlı Wikipedia / `1.1.1.1/help` / Google / YouTube uyumluluk doğrulaması.
+- **Faz 11 (A–E):** `cosmic-text 0.19` keskin tipografi, Açık/Koyu/Sistem tema + DWM uyumu, Windows 11 Snap Layouts (`HTMAXBUTTON`), `WS_EX_NOACTIVATE` floating Omnibox/menü, `Ctrl+K` Komut Paleti, SSRF korumalı favicon & sekme ses kontrolü, Dikey Sekmeler, Sekme Grupları, Split View, `accesskit 0.25` UIA erişilebilirlik ağacı (`src/a11y.rs`) ve Pentest Süiti 12.
 
 ---
 

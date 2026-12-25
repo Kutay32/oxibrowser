@@ -3,10 +3,12 @@
 OxiBrowser is licensed under the **MIT License** (see [LICENSE](LICENSE)).
 Generated from `cargo metadata --format-version 1` after dependency cleanup.
 
-## Direct Dependencies (26 entries)
+## Direct Dependencies (28 entries)
 
 | Crate | Version | SPDX License | Repository |
 |---|---|---|---|
+| `accesskit` | `0.25.2` | `MIT OR Apache-2.0` | https://github.com/AccessKit/accesskit |
+| `accesskit_winit` | `0.34.3` | `Apache-2.0` | https://github.com/AccessKit/accesskit |
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
 | `base64` | `0.23.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
 | `cosmic-text` | `0.19.0` | `MIT OR Apache-2.0` | https://github.com/pop-os/cosmic-text |
@@ -34,7 +36,7 @@ Generated from `cargo metadata --format-version 1` after dependency cleanup.
 | `zeroize` | `1.9.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
 | `zip` | `2` | `MIT` | https://github.com/zip-rs/zip2 |
 
-## Transitive Dependency License Summary (482 external crates across all targets)
+## Transitive Dependency License Summary (543 external crates across all targets)
 
 | Count | SPDX License Expression |
 |---:|---|
@@ -72,6 +74,7 @@ Generated from `cargo metadata --format-version 1` after dependency cleanup.
 
 > Note: Unused `cssparser` (MPL-2.0), `image`, `raw-window-handle`, and `unicode-linebreak` were removed from `Cargo.toml`.
 > Note: Direct dependencies `ab_glyph` (`0.2.33`, `Apache-2.0`) and `fontdb` (`0.16.2`, `MIT`) were replaced by `cosmic-text` (`0.19.0`, `MIT OR Apache-2.0`), which brings `harfrust`, `swash`, `skrifa`, and `fontdb` (`0.23.0`) transitively.
+> Note: Direct dependencies `accesskit` (`0.25.2`, `MIT OR Apache-2.0`) and `accesskit_winit` (`0.34.3`, `Apache-2.0`) were added for cross-platform accessibility (Windows UIA, macOS NSAccessibility, Linux AT-SPI via default `async-io`). Total external crates across all targets: `543` (`cargo metadata --format-version 1 --locked`).
 > Note: Transitive `self_cell` (`1.3.0`) is dual-licensed `Apache-2.0 OR GPL-2.0-only`; OxiBrowser elects the permissive `Apache-2.0` license.
 > Note: Transitive `r-efi` (`7.2.0`) is multi-licensed `MIT OR Apache-2.0 OR LGPL-2.1-or-later`; OxiBrowser elects `MIT`/`Apache-2.0`.
 > Note: `ring` uses a permissive OpenSSL/ISC-style multi-license; inspect the crate's `LICENSE` file before commercial redistribution.
