@@ -3774,9 +3774,9 @@ fn draw_tab_strip(
         icons::draw_icon(
             pixmap,
             "close",
-            close_x + 4.0 * scale,
-            close_y + 4.0 * scale,
-            8.0 * scale,
+            close_x + 2.0 * scale,
+            close_y + 2.0 * scale,
+            12.0 * scale,
             if is_close_hovered {
                 Color::new(31, 31, 31, 255)
             } else {

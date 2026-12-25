@@ -219,9 +219,9 @@ pub fn draw_omnibox(
         crate::icons::draw_icon(
             pixmap,
             icon_name,
-            18.0 * scale,
-            (row_y + 7.0) * scale,
-            14.0 * scale,
+            16.0 * scale,
+            (row_y + 6.0) * scale,
+            16.0 * scale,
             badge_color,
         );
 

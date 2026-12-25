@@ -12,6 +12,124 @@ fn make_stroke(width: f32) -> Stroke {
     }
 }
 
+/// Google Material Design Icons (Apache-2.0), 24x24 viewBox, dolgulu yollar.
+const MATERIAL: &[(&str, &str)] = &[
+    ("back", "M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"),
+    ("forward", "M12 4l-1.41 1.41L16.17 11H4v2h12.17l-5.58 5.59L12 20l8-8-8-8z"),
+    ("refresh", "M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"),
+    ("search", "M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"),
+    ("star", "M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"),
+    ("star_outline", "M22 9.24l-7.19-.62L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21 12 17.27 18.18 21l-1.63-7.03L22 9.24zM12 15.4l-3.76 2.27 1-4.28-3.32-2.88 4.38-.38L12 6.1l1.71 4.04 4.38.38-3.32 2.88 1 4.28L12 15.4z"),
+    ("lock", "M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"),
+    ("key", "M22 19h-6v-4h-2.68c-1.14 2.42-3.6 4-6.32 4-3.86 0-7-3.14-7-7s3.14-7 7-7c2.72 0 5.17 1.58 6.32 4H24v6h-2v4zm-4-2h2v-4h2v-2H11.94l-.23-.67C11.01 8.34 9.11 7 7 7c-2.76 0-5 2.24-5 5s2.24 5 5 5c2.11 0 4.01-1.34 4.71-3.33l.23-.67H18v4zM7 15c-1.65 0-3-1.35-3-3s1.35-3 3-3 3 1.35 3 3-1.35 3-3 3zm0-4c-.55 0-1 .45-1 1s.45 1 1 1 1-.45 1-1-.45-1-1-1z"),
+    ("settings", "M19.43 12.98c.04-.32.07-.64.07-.98 0-.34-.03-.66-.07-.98l2.11-1.65c.19-.15.24-.42.12-.64l-2-3.46c-.09-.16-.26-.25-.44-.25-.06 0-.12.01-.17.03l-2.49 1c-.52-.4-1.08-.73-1.69-.98l-.38-2.65C14.46 2.18 14.25 2 14 2h-4c-.25 0-.46.18-.49.42l-.38 2.65c-.61.25-1.17.59-1.69.98l-2.49-1c-.06-.02-.12-.03-.18-.03-.17 0-.34.09-.43.25l-2 3.46c-.13.22-.07.49.12.64l2.11 1.65c-.04.32-.07.65-.07.98 0 .33.03.66.07.98l-2.11 1.65c-.19.15-.24.42-.12.64l2 3.46c.09.16.26.25.44.25.06 0 .12-.01.17-.03l2.49-1c.52.4 1.08.73 1.69.98l.38 2.65c.03.24.24.42.49.42h4c.25 0 .46-.18.49-.42l.38-2.65c.61-.25 1.17-.59 1.69-.98l2.49 1c.06.02.12.03.18.03.17 0 .34-.09.43-.25l2-3.46c.12-.22.07-.49-.12-.64l-2.11-1.65zm-1.98-1.71c.04.31.05.52.05.73 0 .21-.02.43-.05.73l-.14 1.13.89.7 1.08.84-.7 1.21-1.27-.51-1.04-.42-.9.68c-.43.32-.84.56-1.25.73l-1.06.43-.16 1.13-.2 1.35h-1.4l-.19-1.35-.16-1.13-1.06-.43c-.43-.18-.83-.41-1.23-.71l-.91-.7-1.06.43-1.27.51-.7-1.21 1.08-.84.89-.7-.14-1.13c-.03-.31-.05-.54-.05-.74s.02-.43.05-.73l.14-1.13-.89-.7-1.08-.84.7-1.21 1.27.51 1.04.42.9-.68c.43-.32.84-.56 1.25-.73l1.06-.43.16-1.13.2-1.35h1.39l.19 1.35.16 1.13 1.06.43c.43.18.83.41 1.23.71l.91.7 1.06-.43 1.27-.51.7 1.21-1.07.85-.89.7.14 1.13zM12 8c-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4-1.79-4-4-4zm0 6c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"),
+    ("history", "M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.25 2.52.77-1.28-3.52-2.09V8z"),
+    ("download", "M18 15v3H6v-3H4v3c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2v-3h-2zM17 11l-1.41-1.41L13 12.17V4h-2v8.17L8.41 9.59 7 11l5 5 5-5z"),
+    ("globe", "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zm6.93 6h-2.95c-.32-1.25-.78-2.45-1.38-3.56 1.84.63 3.37 1.91 4.33 3.56zM12 4.04c.83 1.2 1.48 2.53 1.91 3.96h-3.82c.43-1.43 1.08-2.76 1.91-3.96zM4.26 14C4.1 13.36 4 12.69 4 12s.1-1.36.26-2h3.38c-.08.66-.14 1.32-.14 2s.06 1.34.14 2H4.26zm.82 2h2.95c.32 1.25.78 2.45 1.38 3.56-1.84-.63-3.37-1.9-4.33-3.56zm2.95-8H5.08c.96-1.66 2.49-2.93 4.33-3.56C8.81 5.55 8.35 6.75 8.03 8zM12 19.96c-.83-1.2-1.48-2.53-1.91-3.96h3.82c-.43 1.43-1.08 2.76-1.91 3.96zM14.34 14H9.66c-.09-.66-.16-1.32-.16-2s.07-1.35.16-2h4.68c.09.65.16 1.32.16 2s-.07 1.34-.16 2zm.25 5.56c.6-1.11 1.06-2.31 1.38-3.56h2.95c-.96 1.65-2.49 2.93-4.33 3.56zM16.36 14c.08-.66.14-1.32.14-2s-.06-1.34-.14-2h3.38c.16.64.26 1.31.26 2s-.1 1.36-.26 2h-3.38z"),
+    ("menu", "M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"),
+    ("close", "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z"),
+    ("plus", "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"),
+    ("sync", "M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"),
+    ("extension", "M10.5 4.5c.28 0 .5.22.5.5v2h6v6h2c.28 0 .5.22.5.5s-.22.5-.5.5h-2v6h-2.12c-.68-1.75-2.39-3-4.38-3s-3.7 1.25-4.38 3H4v-2.12c1.75-.68 3-2.39 3-4.38 0-1.99-1.24-3.7-2.99-4.38L4 7h6V5c0-.28.22-.5.5-.5m0-2C9.12 2.5 8 3.62 8 5H4c-1.1 0-1.99.9-1.99 2v3.8h.29c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-.3c0-1.49 1.21-2.7 2.7-2.7s2.7 1.21 2.7 2.7v.3H17c1.1 0 2-.9 2-2v-4c1.38 0 2.5-1.12 2.5-2.5S20.38 11 19 11V7c0-1.1-.9-2-2-2h-4c0-1.38-1.12-2.5-2.5-2.5z"),
+];
+
+fn next_num(b: &[u8], i: &mut usize) -> Option<f32> {
+    while *i < b.len() && (b[*i].is_ascii_whitespace() || b[*i] == b',') {
+        *i += 1;
+    }
+    let start = *i;
+    if *i < b.len() && (b[*i] == b'-' || b[*i] == b'+') {
+        *i += 1;
+    }
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        *i += 1;
+    }
+    if *i < b.len() && b[*i] == b'.' {
+        *i += 1;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+    }
+    std::str::from_utf8(&b[start..*i]).ok()?.parse().ok()
+}
+
+/// SVG path verisini (M L H V C S Z, mutlak/göreli) tiny-skia yoluna çevirir.
+fn parse_svg_path(d: &str) -> Option<tiny_skia::Path> {
+    let b = d.as_bytes();
+    let (mut i, mut cmd) = (0usize, b'M');
+    let (mut cx, mut cy, mut sx, mut sy) = (0f32, 0f32, 0f32, 0f32);
+    let mut last_ctrl: Option<(f32, f32)> = None;
+    let mut pb = PathBuilder::new();
+    loop {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if b[i].is_ascii_alphabetic() {
+            cmd = b[i];
+            i += 1;
+            if cmd == b'z' || cmd == b'Z' {
+                pb.close();
+                (cx, cy, last_ctrl) = (sx, sy, None);
+                continue;
+            }
+        }
+        let rel = cmd.is_ascii_lowercase();
+        let (ox, oy) = if rel { (cx, cy) } else { (0.0, 0.0) };
+        match cmd.to_ascii_uppercase() {
+            b'M' | b'L' => {
+                let (x, y) = (ox + next_num(b, &mut i)?, oy + next_num(b, &mut i)?);
+                if cmd.eq_ignore_ascii_case(&b'M') {
+                    pb.move_to(x, y);
+                    (sx, sy) = (x, y);
+                    cmd = if rel { b'l' } else { b'L' };
+                } else {
+                    pb.line_to(x, y);
+                }
+                (cx, cy, last_ctrl) = (x, y, None);
+            }
+            b'H' => {
+                cx = ox + next_num(b, &mut i)?;
+                pb.line_to(cx, cy);
+                last_ctrl = None;
+            }
+            b'V' => {
+                cy = oy + next_num(b, &mut i)?;
+                pb.line_to(cx, cy);
+                last_ctrl = None;
+            }
+            b'C' | b'S' => {
+                let (x1, y1) = if cmd.eq_ignore_ascii_case(&b'C') {
+                    (ox + next_num(b, &mut i)?, oy + next_num(b, &mut i)?)
+                } else {
+                    last_ctrl.map_or((cx, cy), |(lx, ly)| (2.0 * cx - lx, 2.0 * cy - ly))
+                };
+                let (x2, y2) = (ox + next_num(b, &mut i)?, oy + next_num(b, &mut i)?);
+                let (x, y) = (ox + next_num(b, &mut i)?, oy + next_num(b, &mut i)?);
+                pb.cubic_to(x1, y1, x2, y2, x, y);
+                (cx, cy, last_ctrl) = (x, y, Some((x2, y2)));
+            }
+            _ => return None,
+        }
+    }
+    pb.finish()
+}
+
+fn material_path(name: &str) -> Option<&'static tiny_skia::Path> {
+    static CACHE: std::sync::OnceLock<std::collections::HashMap<&'static str, tiny_skia::Path>> =
+        std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            MATERIAL
+                .iter()
+                .filter_map(|&(n, d)| parse_svg_path(d).map(|p| (n, p)))
+                .collect()
+        })
+        .get(name)
+}
+
 pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, color: Color) {
     let s = size;
     let mut paint = Paint::default();
@@ -21,109 +139,16 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
         (color.b * 255.0) as u8,
         (color.a * 255.0) as u8,
     );
+    if let Some(path) = material_path(icon) {
+        // Material canlı alanı 2..22 (20 birim): `size` bu 20 birime eşlenir.
+        let k = s / 20.0;
+        let t = Transform::from_row(k, 0.0, 0.0, k, x - 2.0 * k, y - 2.0 * k);
+        pixmap.fill_path(path, &paint, FillRule::Winding, t, None);
+        return;
+    }
     let stroke = make_stroke(s * 0.1);
 
     match icon {
-        "back" => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(x + s * 0.65, y + s * 0.15);
-            pb.line_to(x + s * 0.3, y + s * 0.5);
-            pb.line_to(x + s * 0.65, y + s * 0.85);
-            pb.move_to(x + s * 0.3, y + s * 0.5);
-            pb.line_to(x + s * 0.85, y + s * 0.5);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "forward" => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(x + s * 0.35, y + s * 0.15);
-            pb.line_to(x + s * 0.7, y + s * 0.5);
-            pb.line_to(x + s * 0.35, y + s * 0.85);
-            pb.move_to(x + s * 0.7, y + s * 0.5);
-            pb.line_to(x + s * 0.15, y + s * 0.5);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "refresh" => {
-            let cx = x + s * 0.5;
-            let cy = y + s * 0.5;
-            let r = s * 0.31;
-            let mut pb = PathBuilder::new();
-            // Crisp 290-degree clockwise circular arc
-            let start_deg: f32 = -30.0;
-            let sweep_deg: f32 = 290.0;
-            let steps = 20;
-            let mut end_x = cx;
-            let mut end_y = cy;
-            for i in 0..=steps {
-                let deg = start_deg + sweep_deg * (i as f32 / steps as f32);
-                let rad = deg.to_radians();
-                let px = cx + r * rad.cos();
-                let py = cy + r * rad.sin();
-                if i == 0 {
-                    pb.move_to(px, py);
-                } else {
-                    pb.line_to(px, py);
-                }
-                end_x = px;
-                end_y = py;
-            }
-            // Arrowhead pointing clockwise at the arc end
-            pb.move_to(end_x - s * 0.04, end_y - s * 0.14);
-            pb.line_to(end_x + s * 0.02, end_y + s * 0.02);
-            pb.line_to(end_x + s * 0.15, end_y - s * 0.04);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "close" => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(x + s * 0.25, y + s * 0.25);
-            pb.line_to(x + s * 0.75, y + s * 0.75);
-            pb.move_to(x + s * 0.75, y + s * 0.25);
-            pb.line_to(x + s * 0.25, y + s * 0.75);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "plus" => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(x + s * 0.5, y + s * 0.2);
-            pb.line_to(x + s * 0.5, y + s * 0.8);
-            pb.move_to(x + s * 0.2, y + s * 0.5);
-            pb.line_to(x + s * 0.8, y + s * 0.5);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "star" | "star_outline" => {
-            let cx = x + s * 0.5;
-            let cy = y + s * 0.5;
-            let outer_r = s * 0.42;
-            let inner_r = s * 0.2;
-            let mut pb = PathBuilder::new();
-            for i in 0..10 {
-                let angle = std::f32::consts::PI / 2.0 + (i as f32) * std::f32::consts::PI / 5.0;
-                let r = if i % 2 == 0 { outer_r } else { inner_r };
-                let px = cx + r * angle.cos();
-                let py = cy - r * angle.sin();
-                if i == 0 {
-                    pb.move_to(px, py);
-                } else {
-                    pb.line_to(px, py);
-                }
-            }
-            pb.close();
-            if let Some(p) = pb.finish() {
-                if icon == "star" {
-                    pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-                } else {
-                    pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-                }
-            }
-        }
         "user" => {
             let cx = x + s * 0.5;
             let cy = y + s * 0.5;
@@ -150,97 +175,6 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
                 pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
             }
         }
-        "menu" => {
-            let mut pb = PathBuilder::new();
-            for i in 0..3 {
-                let dy = y + s * (0.25 + i as f32 * 0.25);
-                pb.move_to(x + s * 0.2, dy);
-                pb.line_to(x + s * 0.8, dy);
-            }
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "lock" => {
-            let cx = x + s * 0.5;
-            let cy = y + s * 0.55;
-            let mut pb = PathBuilder::new();
-            // Lock body
-            pb.move_to(cx - s * 0.25, cy);
-            pb.line_to(cx - s * 0.25, cy + s * 0.35);
-            pb.line_to(cx + s * 0.25, cy + s * 0.35);
-            pb.line_to(cx + s * 0.25, cy);
-            pb.close();
-            if let Some(p) = pb.finish() {
-                pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-            }
-            // Lock shackle
-            let mut pb2 = PathBuilder::new();
-            pb2.move_to(cx - s * 0.15, cy);
-            pb2.line_to(cx - s * 0.15, cy - s * 0.15);
-            pb2.quad_to(cx, cy - s * 0.35, cx + s * 0.15, cy - s * 0.15);
-            pb2.line_to(cx + s * 0.15, cy);
-            if let Some(p) = pb2.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "search" => {
-            let cx = x + s * 0.4;
-            let cy = y + s * 0.4;
-            let r = s * 0.28;
-            let k = r * 0.55;
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx, cy - r);
-            pb.quad_to(cx + k, cy - r, cx + r, cy - k);
-            pb.quad_to(cx + r, cy, cx + r, cy + k);
-            pb.quad_to(cx + r, cy + r, cx + k, cy + r);
-            pb.quad_to(cx, cy + r, cx - k, cy + r);
-            pb.quad_to(cx - r, cy + r, cx - r, cy + k);
-            pb.quad_to(cx - r, cy, cx - r, cy - k);
-            pb.quad_to(cx - k, cy - r, cx, cy - r);
-            pb.close();
-            pb.move_to(cx + r * 0.7, cy + r * 0.7);
-            pb.line_to(cx + s * 0.85, cy + s * 0.85);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "download" => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(x + s * 0.5, y + s * 0.15);
-            pb.line_to(x + s * 0.5, y + s * 0.65);
-            pb.move_to(x + s * 0.3, y + s * 0.45);
-            pb.line_to(x + s * 0.5, y + s * 0.65);
-            pb.line_to(x + s * 0.7, y + s * 0.45);
-            pb.move_to(x + s * 0.2, y + s * 0.75);
-            pb.line_to(x + s * 0.8, y + s * 0.75);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "history" => {
-            let cx = x + s * 0.5;
-            let cy = y + s * 0.5;
-            let r = s * 0.35;
-            let k = r * 0.55;
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx, cy - r);
-            pb.quad_to(cx + k, cy - r, cx + r, cy - k);
-            pb.quad_to(cx + r, cy, cx + r, cy + k);
-            pb.quad_to(cx + r, cy + r, cx + k, cy + r);
-            pb.quad_to(cx, cy + r, cx - k, cy + r);
-            pb.quad_to(cx - r, cy + r, cx - r, cy + k);
-            pb.quad_to(cx - r, cy, cx - r, cy - k);
-            pb.quad_to(cx - k, cy - r, cx, cy - r);
-            pb.close();
-            pb.move_to(cx, cy);
-            pb.line_to(cx, cy - r * 0.6);
-            pb.move_to(cx, cy);
-            pb.line_to(cx + r * 0.5, cy);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
         "bookmark" => {
             let mut pb = PathBuilder::new();
             pb.move_to(x + s * 0.2, y + s * 0.1);
@@ -251,66 +185,6 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
             pb.close();
             if let Some(p) = pb.finish() {
                 pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-            }
-        }
-        "globe" => {
-            let cx = x + s * 0.5;
-            let cy = y + s * 0.5;
-            let r = s * 0.38;
-            let k = r * 0.55;
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx, cy - r);
-            pb.quad_to(cx + k, cy - r, cx + r, cy - k);
-            pb.quad_to(cx + r, cy, cx + r, cy + k);
-            pb.quad_to(cx + r, cy + r, cx + k, cy + r);
-            pb.quad_to(cx, cy + r, cx - k, cy + r);
-            pb.quad_to(cx - r, cy + r, cx - r, cy + k);
-            pb.quad_to(cx - r, cy, cx - r, cy - k);
-            pb.quad_to(cx - k, cy - r, cx, cy - r);
-            pb.close();
-            pb.move_to(cx - r, cy);
-            pb.line_to(cx + r, cy);
-            // Vertical ellipse approximation
-            let vr = r * 0.5;
-            let vk = vr * 0.55;
-            pb.move_to(cx, cy - r);
-            pb.quad_to(cx + vk, cy - r, cx + vr, cy - r + vk);
-            pb.quad_to(cx + vr, cy, cx + vr, cy + r - vk);
-            pb.quad_to(cx + vk, cy + r, cx, cy + r);
-            pb.quad_to(cx - vk, cy + r, cx - vr, cy + r - vk);
-            pb.quad_to(cx - vr, cy, cx - vr, cy - r + vk);
-            pb.quad_to(cx - vk, cy - r, cx, cy - r);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "settings" => {
-            let cx = x + s * 0.5;
-            let cy = y + s * 0.5;
-            let r = s * 0.24;
-            let outer = s * 0.38;
-            let thin = make_stroke((s * 0.085).max(1.0));
-            let mut pb = PathBuilder::new();
-            // Center gear circle
-            let k = r * 0.55;
-            pb.move_to(cx, cy - r);
-            pb.quad_to(cx + k, cy - r, cx + r, cy - k);
-            pb.quad_to(cx + r, cy, cx + r, cy + k);
-            pb.quad_to(cx + r, cy + r, cx + k, cy + r);
-            pb.quad_to(cx, cy + r, cx - k, cy + r);
-            pb.quad_to(cx - r, cy + r, cx - r, cy + k);
-            pb.quad_to(cx - r, cy, cx - r, cy - k);
-            pb.quad_to(cx - k, cy - r, cx, cy - r);
-            pb.close();
-            // 6 radial ticks
-            for i in 0..6 {
-                let angle = (i as f32) * std::f32::consts::PI / 3.0;
-                let (sin_a, cos_a) = angle.sin_cos();
-                pb.move_to(cx + r * cos_a, cy + r * sin_a);
-                pb.line_to(cx + outer * cos_a, cy + outer * sin_a);
-            }
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &thin, Transform::identity(), None);
             }
         }
         "win_minimize" => {
@@ -384,31 +258,6 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
                 pixmap.stroke_path(&p, &paint, &thin, Transform::identity(), None);
             }
         }
-        "key" => {
-            let cx = x + s * 0.35;
-            let cy = y + s * 0.35;
-            let r = s * 0.22;
-            let k = r * 0.55;
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx, cy - r);
-            pb.quad_to(cx + k, cy - r, cx + r, cy - k);
-            pb.quad_to(cx + r, cy, cx + r, cy + k);
-            pb.quad_to(cx + r, cy + r, cx + k, cy + r);
-            pb.quad_to(cx, cy + r, cx - k, cy + r);
-            pb.quad_to(cx - r, cy + r, cx - r, cy + k);
-            pb.quad_to(cx - r, cy, cx - r, cy - k);
-            pb.quad_to(cx - k, cy - r, cx, cy - r);
-            pb.close();
-            pb.move_to(cx + r * 0.7, cy + r * 0.7);
-            pb.line_to(x + s * 0.85, y + s * 0.85);
-            pb.move_to(x + s * 0.7, y + s * 0.7);
-            pb.line_to(x + s * 0.75, y + s * 0.65);
-            pb.move_to(x + s * 0.8, y + s * 0.75);
-            pb.line_to(x + s * 0.85, y + s * 0.7);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
         "cookie" => {
             let cx = x + s * 0.5;
             let cy = y + s * 0.5;
@@ -448,42 +297,6 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
                 if let Some(p) = pb2.finish() {
                     pixmap.fill_path(&p, &fill_paint, FillRule::Winding, Transform::identity(), None);
                 }
-            }
-        }
-        "sync" => {
-            let cx = x + s * 0.5;
-            let cy = y + s * 0.5;
-            let r = s * 0.3;
-            let mut pb = PathBuilder::new();
-            // Top arc
-            pb.move_to(cx - r * 0.7, cy - r * 0.3);
-            pb.quad_to(cx, cy - r * 0.8, cx + r * 0.7, cy - r * 0.3);
-            pb.move_to(cx + r * 0.4, cy - r * 0.5);
-            pb.line_to(cx + r * 0.7, cy - r * 0.3);
-            pb.line_to(cx + r * 0.4, cy - r * 0.1);
-            // Bottom arc
-            pb.move_to(cx + r * 0.7, cy + r * 0.3);
-            pb.quad_to(cx, cy + r * 0.8, cx - r * 0.7, cy + r * 0.3);
-            pb.move_to(cx - r * 0.4, cy + r * 0.1);
-            pb.line_to(cx - r * 0.7, cy + r * 0.3);
-            pb.line_to(cx - r * 0.4, cy + r * 0.5);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-            }
-        }
-        "extension" => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(x + s * 0.2, y + s * 0.2);
-            pb.line_to(x + s * 0.8, y + s * 0.2);
-            pb.line_to(x + s * 0.8, y + s * 0.8);
-            pb.line_to(x + s * 0.2, y + s * 0.8);
-            pb.close();
-            pb.move_to(x + s * 0.5, y + s * 0.2);
-            pb.line_to(x + s * 0.5, y + s * 0.8);
-            pb.move_to(x + s * 0.2, y + s * 0.5);
-            pb.line_to(x + s * 0.8, y + s * 0.5);
-            if let Some(p) = pb.finish() {
-                pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
             }
         }
         "devtools" => {
@@ -639,6 +452,18 @@ pub fn create_app_icon_rgba(size: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_material_icon_parses_and_fits_the_24_unit_viewbox() {
+        for &(name, d) in MATERIAL {
+            let path = parse_svg_path(d).unwrap_or_else(|| panic!("{name} ayrıştırılamadı"));
+            let b = path.bounds();
+            assert!(
+                b.left() >= -0.1 && b.top() >= -0.1 && b.right() <= 24.1 && b.bottom() <= 24.1,
+                "{name} viewBox dışında: {b:?}"
+            );
+        }
+    }
 
     fn count_non_transparent(pixmap: &Pixmap) -> usize {
         pixmap
