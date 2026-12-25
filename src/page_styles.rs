@@ -27,8 +27,10 @@ p { margin: 0 0 18px 0; color: #64748b; font-size: 14px; }
 ul { list-style: none; margin: 0; padding: 0; background: #ffffff; border: 1px solid #d7dee8; border-radius: 8px; overflow: hidden; }
 li { padding: 12px 16px; border-bottom: 1px solid #e5e7eb; }
 li:last-child { border-bottom: 0; }
-a, strong { display: block; color: #0f766e; text-decoration: none; font-size: 15px; }
+li > a, li > strong { display: block; color: #0f766e; text-decoration: none; font-size: 15px; }
+a { color: #0f766e; text-decoration: none; font-weight: 600; }
 a:hover { text-decoration: underline; }
+.footer-links { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 16px; }
 small { display: block; margin-top: 4px; color: #64748b; word-break: break-all; font-size: 12.5px; }
 .badge-ok { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
 .badge-warn { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
