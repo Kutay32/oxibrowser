@@ -9,15 +9,23 @@ pub fn parse_html_simple(html: &str) -> Node {
     parser.parse()
 }
 
+/// Derin iç içe HTML belgelerinde stack overflow (DoS) riskini önleyen maksimum özyineleme derinliği.
+const MAX_HTML_DEPTH: usize = 256;
+
 /// Basit HTML parser
 struct SimpleHtmlParser<'a> {
     input: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> SimpleHtmlParser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self {
+            input,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn remaining(&self) -> &'a str {
@@ -183,6 +191,11 @@ impl<'a> SimpleHtmlParser<'a> {
             return node;
         }
 
+        if self.depth >= MAX_HTML_DEPTH {
+            return node;
+        }
+        self.depth += 1;
+
         let closing_tag = format!("</{}", tag_name);
         loop {
             if self.pos >= self.input.len() {
@@ -220,6 +233,7 @@ impl<'a> SimpleHtmlParser<'a> {
             }
         }
 
+        self.depth -= 1;
         node
     }
 
