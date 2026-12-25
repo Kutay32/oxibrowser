@@ -171,6 +171,10 @@ pub struct BrowserSettings {
     pub memory_saver_enabled: bool,
     #[serde(default = "default_tab_sleep_minutes")]
     pub tab_sleep_minutes: u16,
+    #[serde(default)]
+    pub dns_provider: crate::dns::DnsProvider,
+    #[serde(default = "default_true")]
+    pub adblock_ubol_enabled: bool,
 }
 
 impl Default for BrowserSettings {
@@ -186,6 +190,8 @@ impl Default for BrowserSettings {
             hw_accel_profile: crate::hw_accel::HwAccelProfile::Auto,
             memory_saver_enabled: true,
             tab_sleep_minutes: default_tab_sleep_minutes(),
+            dns_provider: crate::dns::DnsProvider::Cloudflare,
+            adblock_ubol_enabled: true,
         }
     }
 }
@@ -482,6 +488,8 @@ pub struct Browser {
     pub live_webview_count: usize,
     pub sleeping_tab_count: usize,
     pub pending_sleep_now: bool,
+    pub ubol_status: crate::adblock::UbolStatus,
+    pub pending_ubol_install: bool,
 }
 
 impl Browser {
@@ -491,6 +499,17 @@ impl Browser {
 
     pub fn with_profile(profile: ProfileStore) -> Self {
         let vault_locker = crate::vault_locker::VaultLocker::load_for_profile(&profile.path);
+        let profile_dir = profile
+            .path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let ubol_status = match crate::adblock::detect_installed_ubol(&profile_dir) {
+            Some((_, meta)) => crate::adblock::UbolStatus::Installed(meta),
+            None => crate::adblock::UbolStatus::NotInstalled,
+        };
+        let mut shield = crate::shield::PrivacyShield::new();
+        shield.enabled = profile.data.settings.adblock_ubol_enabled;
         Self {
             tabs: Vec::new(),
             active_tab: 0,
@@ -519,12 +538,44 @@ impl Browser {
             import_ui_feedback: None,
             vault_search_query: String::new(),
             vault_generated_password: String::new(),
-            shield: crate::shield::PrivacyShield::new(),
+            shield,
             closed_tabs: Vec::new(),
             live_webview_count: 0,
             sleeping_tab_count: 0,
             pending_sleep_now: false,
+            ubol_status,
+            pending_ubol_install: false,
         }
+    }
+
+    pub fn profile_dir(&self) -> PathBuf {
+        self.profile
+            .path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn set_dns_provider(&mut self, provider: crate::dns::DnsProvider) {
+        self.profile.data.settings.dns_provider = provider;
+        let webview_dir = self.profile_dir().join("webview2-data");
+        let _ = crate::dns::apply_doh_to_webview_local_state(&webview_dir, provider);
+        let _ = self.profile.save();
+        self.status_message = format!("DNS: {} (yeni açılışta tam uygulanır)", provider.label_tr());
+    }
+
+    pub fn toggle_ubol_adblock(&mut self) -> bool {
+        let next = !self.profile.data.settings.adblock_ubol_enabled;
+        self.profile.data.settings.adblock_ubol_enabled = next;
+        self.shield.enabled = next;
+        let _ = crate::adblock::sync_active_extensions_dir(&self.profile_dir(), next);
+        let _ = self.profile.save();
+        self.status_message = if next {
+            "Reklam engelleyici (uBlock Origin Lite + OxiShield) açıldı.".to_string()
+        } else {
+            "Reklam engelleyici kapatıldı (tehlikeli şemalar hâlâ engellenir).".to_string()
+        };
+        next
     }
 
     /// Yeni sekme aç
@@ -1046,6 +1097,27 @@ impl Browser {
                 self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
             }
             return self.finish_internal_action("about:downloads");
+        }
+
+        if let Some(dns_key) = url.strip_prefix("about:set-dns-") {
+            if let Some(provider) = crate::dns::DnsProvider::from_key(dns_key) {
+                self.set_dns_provider(provider);
+            } else {
+                self.status_message = "Geçersiz DNS sağlayıcısı.".to_string();
+            }
+            return self.finish_internal_action("about:settings");
+        }
+
+        if url == "about:adblock-toggle" {
+            self.toggle_ubol_adblock();
+            return self.finish_internal_action("about:settings");
+        }
+
+        if url == "about:adblock-install" {
+            self.pending_ubol_install = true;
+            self.ubol_status = crate::adblock::UbolStatus::Installing;
+            self.status_message = "uBlock Origin Lite indiriliyor...".to_string();
+            return self.finish_internal_action("about:settings");
         }
 
         if let Some(idx_str) = url.strip_prefix("about:show-download-") {

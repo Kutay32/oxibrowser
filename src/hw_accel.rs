@@ -87,6 +87,43 @@ impl HwAccelProfile {
     }
 }
 
+/// Donanım hızlandırma ve Güvenli DNS (DoH) bayraklarını tek bir `--enable-features=...`
+/// bayrağında birleştirir (Chromium tekrarlanan `--enable-features` bayraklarını ezer).
+pub fn build_browser_launch_args(
+    hw: HwAccelProfile,
+    dns: crate::dns::DnsProvider,
+) -> String {
+    let base = hw.additional_browser_args();
+    let Some(template) = dns.doh_template() else {
+        return base;
+    };
+
+    let mut other_tokens: Vec<&str> = Vec::new();
+    let mut enabled_features: Vec<&str> = Vec::new();
+    for token in base.split_whitespace() {
+        if let Some(list) = token.strip_prefix("--enable-features=") {
+            for feat in list.split(',').filter(|s| !s.is_empty()) {
+                enabled_features.push(feat);
+            }
+        } else {
+            other_tokens.push(token);
+        }
+    }
+
+    if !enabled_features.contains(&"dns-over-https<DoHTrial") {
+        enabled_features.push("dns-over-https<DoHTrial");
+    }
+
+    let encoded = crate::dns::encode_doh_field_trial_param(template);
+    let mut out = other_tokens.join(" ");
+    out.push_str(" --enable-features=");
+    out.push_str(&enabled_features.join(","));
+    out.push_str(&format!(
+        " --force-fieldtrials=DoHTrial/Group1 --force-fieldtrial-params=DoHTrial.Group1:server/{encoded}/method/POST"
+    ));
+    out
+}
+
 /// Memory Saver: uyutulması gereken boşta kalan arka plan sekmelerini seçer.
 ///
 /// `candidates` öğeleri: `(tab_id, pinned, loading, idle_secs)`.
@@ -345,5 +382,27 @@ mod tests {
         assert_eq!(disk, r#"{"seq":49}"#);
 
         drop(writer);
+    }
+
+    #[test]
+    fn build_browser_launch_args_merges_single_enable_features_for_all_combos() {
+        for hw in HwAccelProfile::ALL {
+            for dns in crate::dns::DnsProvider::ALL {
+                let args = build_browser_launch_args(hw, dns);
+                assert!(args.contains(WRY_DEFAULT_DISABLE_FEATURES));
+                assert_eq!(args.matches("--disable-features=").count(), 1);
+                assert!(
+                    args.matches("--enable-features=").count() <= 1,
+                    "Tekrarlanan --enable-features tespit edildi ({hw:?}, {dns:?}): {args}"
+                );
+                if let Some(tpl) = dns.doh_template() {
+                    let encoded = crate::dns::encode_doh_field_trial_param(tpl);
+                    assert!(args.contains("dns-over-https<DoHTrial"));
+                    assert!(args.contains(&format!("server/{encoded}/method/POST")));
+                } else {
+                    assert!(!args.contains("DoHTrial"));
+                }
+            }
+        }
     }
 }

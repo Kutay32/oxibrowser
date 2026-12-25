@@ -86,11 +86,56 @@ impl BrowserUI {
         let event_loop =
             EventLoop::new().map_err(|e| format!("Event loop oluşturulamadı: {}", e))?;
 
-        let launch_hw_args = self
+        let (profile_dir, hw_profile, dns_provider, ubol_enabled) = self
             .browser
             .lock()
-            .map(|b| b.profile.data.settings.hw_accel_profile.additional_browser_args())
-            .unwrap_or_else(|_| crate::hw_accel::HwAccelProfile::Auto.additional_browser_args());
+            .map(|b| {
+                (
+                    b.profile_dir(),
+                    b.profile.data.settings.hw_accel_profile,
+                    b.profile.data.settings.dns_provider,
+                    b.profile.data.settings.adblock_ubol_enabled,
+                )
+            })
+            .unwrap_or_else(|_| {
+                (
+                    std::env::temp_dir().join("oxibrowser-fallback"),
+                    crate::hw_accel::HwAccelProfile::Auto,
+                    crate::dns::DnsProvider::Cloudflare,
+                    true,
+                )
+            });
+
+        let webview_data_dir = profile_dir.join("webview2-data");
+        let _ = crate::dns::apply_doh_to_webview_local_state(&webview_data_dir, dns_provider);
+        let launch_hw_args = crate::hw_accel::build_browser_launch_args(hw_profile, dns_provider);
+        let active_extensions_dir =
+            crate::adblock::sync_active_extensions_dir(&profile_dir, ubol_enabled);
+        let web_context = wry::WebContext::new(Some(webview_data_dir));
+        let pending_ubol_result: Arc<
+            Mutex<Option<Result<crate::adblock::UbolMetadata, String>>>,
+        > = Arc::new(Mutex::new(None));
+        let mut ubol_install_running = false;
+
+        if ubol_enabled
+            && active_extensions_dir.is_none()
+            && std::env::var_os("OXIBROWSER_OFFLINE").is_none()
+        {
+            if let Ok(mut b) = self.browser.lock() {
+                b.ubol_status = crate::adblock::UbolStatus::Installing;
+            }
+            ubol_install_running = true;
+            let p_dir = profile_dir.clone();
+            let slot = pending_ubol_result.clone();
+            let _ = std::thread::Builder::new()
+                .name("oxibrowser-ubol-setup".to_string())
+                .spawn(move || {
+                    let res = crate::adblock::install_or_update_ubol(&p_dir);
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(res);
+                    }
+                });
+        }
 
         let mut app = BrowserApp {
             ui: self.browser.clone(),
@@ -104,6 +149,10 @@ impl BrowserUI {
             webviews: HashMap::new(),
             last_autofill_keys: HashMap::new(),
             launch_hw_args,
+            web_context,
+            active_extensions_dir,
+            ubol_install_running,
+            pending_ubol_result,
             tab_last_active: HashMap::new(),
             last_sleep_sweep: Instant::now(),
             scroll_target: 0.0,
@@ -166,6 +215,10 @@ struct BrowserApp {
     webviews: HashMap<u32, WebView>,
     last_autofill_keys: HashMap<u32, String>,
     launch_hw_args: String,
+    web_context: wry::WebContext,
+    active_extensions_dir: Option<PathBuf>,
+    ubol_install_running: bool,
+    pending_ubol_result: Arc<Mutex<Option<Result<crate::adblock::UbolMetadata, String>>>>,
     tab_last_active: HashMap<u32, Instant>,
     last_sleep_sweep: Instant,
     scroll_target: f32,
@@ -1354,6 +1407,7 @@ impl ApplicationHandler for BrowserApp {
         self.drain_pending_shortcuts();
         self.drain_pending_vault_actions();
         self.drain_pending_copy_texts();
+        self.poll_ubol_background_tasks();
         let auto_locked = {
             let mut browser = self.lock_browser();
             browser.vault_locker.check_auto_lock()
@@ -1686,15 +1740,15 @@ impl BrowserApp {
         slept
     }
 
-    fn create_webview_for_tab(&self, window: &Arc<Window>, tab_id: u32) -> Result<WebView, String> {
-        let (target, incognito) = {
+    fn create_webview_for_tab(&mut self, window: &Arc<Window>, tab_id: u32) -> Result<WebView, String> {
+        let (target, incognito, adblock_enabled) = {
             let browser = self.lock_browser();
             let tab = browser.tab(tab_id);
             let incog = tab.map(|t| t.incognito).unwrap_or(false);
             let tgt = tab
                 .map(|t| browser.navigation_target_for_url(&t.url))
                 .unwrap_or_else(|| NavigationTarget::Url("https://example.com".to_string()));
-            (tgt, incog)
+            (tgt, incog, browser.profile.data.settings.adblock_ubol_enabled)
         };
 
         let browser_for_nav = self.ui.clone();
@@ -1712,14 +1766,31 @@ impl BrowserApp {
         let webview_focus_for_ipc = self.pending_webview_focus.clone();
         let find_results_for_ipc = self.pending_find_results.clone();
 
-        let init_script = format!(
-            "{}\n{}",
-            password_capture_script(),
-            shortcut_forwarder_script()
-        );
+        let init_script = if adblock_enabled {
+            format!(
+                "{}\n{}\n{}",
+                password_capture_script(),
+                shortcut_forwarder_script(),
+                crate::adblock::cosmetic_adblock_script()
+            )
+        } else {
+            format!(
+                "{}\n{}",
+                password_capture_script(),
+                shortcut_forwarder_script()
+            )
+        };
 
-        let mut builder = WebViewBuilder::new()
-            .with_bounds(self.current_webview_bounds())
+        let bounds = self.current_webview_bounds();
+        let launch_args = self.launch_hw_args.clone();
+        let active_ext_dir = if adblock_enabled {
+            self.active_extensions_dir.clone()
+        } else {
+            None
+        };
+
+        let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
+            .with_bounds(bounds)
             .with_background_color((255, 255, 255, 255))
             .with_devtools(true)
             .with_incognito(incognito)
@@ -1895,7 +1966,12 @@ impl BrowserApp {
         #[cfg(target_os = "windows")]
         {
             use wry::WebViewBuilderExtWindows;
-            builder = builder.with_additional_browser_args(self.launch_hw_args.clone());
+            builder = builder
+                .with_additional_browser_args(launch_args)
+                .with_browser_extensions_enabled(true);
+            if let Some(ext_dir) = active_ext_dir {
+                builder = builder.with_extensions_path(ext_dir);
+            }
         }
 
         builder
@@ -2634,6 +2710,81 @@ impl BrowserApp {
         };
         for (tab_id, url) in pending {
             self.navigate_tab(tab_id, &url);
+        }
+    }
+
+    fn poll_ubol_background_tasks(&mut self) {
+        let maybe_install = {
+            let mut browser = self.lock_browser();
+            if browser.pending_ubol_install && !self.ubol_install_running {
+                browser.pending_ubol_install = false;
+                browser.ubol_status = crate::adblock::UbolStatus::Installing;
+                Some(browser.profile_dir())
+            } else {
+                None
+            }
+        };
+        if let Some(profile_dir) = maybe_install {
+            self.ubol_install_running = true;
+            let slot = self.pending_ubol_result.clone();
+            let _ = std::thread::Builder::new()
+                .name("oxibrowser-ubol-setup".to_string())
+                .spawn(move || {
+                    let res = crate::adblock::install_or_update_ubol(&profile_dir);
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(res);
+                    }
+                });
+        }
+
+        let finished = match self.pending_ubol_result.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
+        if let Some(result) = finished {
+            self.ubol_install_running = false;
+            let (new_active_dir, refresh_target) = {
+                let mut browser = self.lock_browser();
+                let profile_dir = browser.profile_dir();
+                let enabled = browser.profile.data.settings.adblock_ubol_enabled;
+                let updated_dir = match result {
+                    Ok(meta) => {
+                        browser.status_message = format!(
+                            "uBlock Origin Lite v{} kuruldu (yeni sekmelerde etkin).",
+                            meta.version
+                        );
+                        browser.ubol_status = crate::adblock::UbolStatus::Installed(meta);
+                        Some(crate::adblock::sync_active_extensions_dir(
+                            &profile_dir,
+                            enabled,
+                        ))
+                    }
+                    Err(err) => {
+                        browser.status_message =
+                            format!("uBlock Origin Lite kurulamadı: {err}");
+                        browser.ubol_status = crate::adblock::UbolStatus::Error(err);
+                        None
+                    }
+                };
+                let active_url = browser.active_tab().map(|t| t.url.clone());
+                let tgt = match active_url.as_deref() {
+                    Some(u @ ("about:settings" | "about:welcome")) => Some((
+                        browser.active_tab_id(),
+                        browser.navigation_target_for_url(u),
+                    )),
+                    _ => None,
+                };
+                (updated_dir, tgt)
+            };
+            if let Some(dir) = new_active_dir {
+                self.active_extensions_dir = dir;
+            }
+            if let Some((Some(tab_id), target)) = refresh_target {
+                if let Some(wv) = self.webviews.get(&tab_id) {
+                    apply_navigation_target(wv, target);
+                }
+            }
+            self.request_redraw();
         }
     }
 
