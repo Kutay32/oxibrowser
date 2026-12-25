@@ -1,19 +1,34 @@
 /// Built-in internal page stylesheets for OxiBrowser (`about:*` and error pages).
 
-/// Compact stylesheet for `about:welcome` so the entire page fits cleanly inside
-/// a `1200x800` window without a vertical scrollbar.
+/// Calm consumer Start Page stylesheet (`about:welcome`) fitting cleanly inside `1200x800`.
 pub fn welcome_css() -> &'static str {
     r#"
-body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 14px 24px; background: #f8fafc; color: #1f2937; }
-.container { max-width: 820px; margin: 0 auto; background: #ffffff; padding: 18px 24px; border: 1px solid #d7dee8; border-radius: 10px; }
-h1 { margin: 0 0 4px 0; color: #0f766e; font-size: 28px; }
-p { margin: 6px 0; font-size: 14px; line-height: 1.45; color: #334155; }
-a { color: #0f766e; font-weight: 600; text-decoration: none; }
-a:hover { text-decoration: underline; }
-.feature { margin: 8px 0; padding: 9px 12px; border-left: 4px solid #0f766e; background: #f0fdfa; border-radius: 4px; }
-.feature h3 { margin: 0 0 3px 0; color: #115e59; font-size: 15px; }
-.feature p { margin: 0; font-size: 13.5px; line-height: 1.4; }
-.shortcut { display: inline-block; background: #f1f5f9; border: 1px solid #cbd5e1; padding: 1px 6px; border-radius: 4px; font-size: 12px; font-family: monospace; }
+body { font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; background: #f8fafc; color: #1f2937; }
+.start-shell { max-width: 780px; margin: 0 auto; padding: 36px 24px 24px 24px; }
+.start-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 52px; }
+.start-brand { display: flex; align-items: center; gap: 10px; }
+.start-logo { display: inline-block; width: 26px; height: 26px; border-radius: 7px; background: #0f766e; color: #ffffff; font-size: 14px; font-weight: 700; text-align: center; line-height: 26px; }
+.start-wordmark { font-size: 15px; font-weight: 700; color: #0f172a; letter-spacing: -0.01em; }
+.start-clock { font-size: 13px; color: #64748b; margin-left: 6px; }
+.start-pills { display: flex; align-items: center; gap: 8px; }
+.status-pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; text-decoration: none; }
+.status-pill-muted { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
+.status-pill:hover { text-decoration: none; background: #d1fae5; }
+.start-hero { text-align: center; margin-bottom: 34px; }
+.start-greeting { margin: 0 0 18px 0; font-size: 32px; font-weight: 600; color: #0f172a; letter-spacing: -0.02em; }
+.search-form { display: flex; align-items: center; max-width: 600px; margin: 0 auto; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 26px; padding: 6px 8px 6px 18px; }
+.search-form input { flex: 1; border: 0; outline: 0; background: transparent; font-size: 15px; color: #0f172a; padding: 8px 6px; font-family: inherit; }
+.search-form button { border: 0; border-radius: 20px; background: #0f766e; color: #ffffff; font-size: 13.5px; font-weight: 600; padding: 9px 18px; cursor: pointer; font-family: inherit; }
+.search-form button:hover { background: #115e59; }
+.shortcut-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; max-width: 640px; margin: 0 auto 44px auto; }
+.shortcut-tile { display: block; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 10px; text-align: center; text-decoration: none; color: #0f172a; }
+.shortcut-tile:hover { border-color: #0f766e; background: #f0fdfa; text-decoration: none; }
+.shortcut-icon { display: inline-block; width: 38px; height: 38px; border-radius: 10px; line-height: 38px; font-size: 16px; font-weight: 700; color: #ffffff; margin-bottom: 8px; }
+.shortcut-title { display: block; font-size: 13px; font-weight: 600; color: #1e293b; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.shortcut-host { display: block; font-size: 11.5px; color: #64748b; margin-top: 2px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.start-footer { display: flex; justify-content: center; gap: 22px; padding-top: 14px; border-top: 1px solid #e2e8f0; }
+.start-footer a { color: #475569; font-size: 13px; font-weight: 600; text-decoration: none; }
+.start-footer a:hover { color: #0f766e; text-decoration: underline; }
 "#
 }
 
@@ -41,6 +56,17 @@ small { display: block; margin-top: 4px; color: #64748b; word-break: break-all; 
 .btn-primary:hover { background: #115e59; }
 .group-hdr { background: #f1f5f9; font-weight: 700; color: #334155; font-size: 13px; padding: 8px 16px; }
 .item-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; font-size: 12.5px; }
+.section-hdr { background: #f1f5f9; font-weight: 700; color: #1e293b; font-size: 13px; padding: 9px 16px; }
+.pill-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.pill-link { display: inline-block; padding: 5px 11px; border-radius: 999px; font-size: 12.5px; font-weight: 600; background: #f8fafc; color: #334155; border: 1px solid #cbd5e1; text-decoration: none; }
+.pill-link:hover { background: #e2e8f0; text-decoration: none; }
+.pill-active { background: #0f766e; color: #ffffff; border-color: #0f766e; }
+.pill-active:hover { background: #115e59; color: #ffffff; }
+.btn-secondary { cursor: pointer; border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; border-radius: 6px; padding: 7px 13px; font-size: 13px; font-weight: 600; font-family: inherit; }
+.btn-secondary:hover { background: #e2e8f0; }
+.adv-box { margin-top: 16px; background: #ffffff; border: 1px solid #d7dee8; border-radius: 8px; padding: 12px 16px; }
+.adv-box summary { cursor: pointer; font-weight: 700; color: #334155; font-size: 14px; }
+.adv-grid { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 12px; font-size: 13.5px; }
 "#
 }
 
