@@ -45,6 +45,53 @@ pub fn focus_parent_window(window: &winit::window::Window) {
     window.focus_window();
 }
 
+/// Windows 11 çerçevesiz (frameless) pencereye yerel yuvarlatılmış köşe ve ince kenarlık uygular.
+/// Not: `DwmExtendFrameIntoClientArea` bilinçli olarak çağrılmaz (softbuffer XRGB alpha=0 glass bleed önlenir).
+pub fn apply_win11_frameless_style(window: &winit::window::Window) {
+    #[cfg(windows)]
+    {
+        #[link(name = "dwmapi")]
+        extern "system" {
+            fn DwmSetWindowAttribute(
+                hwnd: *mut core::ffi::c_void,
+                dw_attribute: u32,
+                pv_attribute: *const core::ffi::c_void,
+                cb_attribute: u32,
+            ) -> i32;
+        }
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: u32 = 2;
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const WIN11_BORDER_COLOR: u32 = 0x00D8D4D0;
+
+        if let Ok(raw) = window.window_handle() {
+            if let RawWindowHandle::Win32(handle) = raw.as_raw() {
+                let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
+                unsafe {
+                    let corner_pref = DWMWCP_ROUND;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_WINDOW_CORNER_PREFERENCE,
+                        (&corner_pref as *const u32).cast(),
+                        core::mem::size_of::<u32>() as u32,
+                    );
+                    let border_color = WIN11_BORDER_COLOR;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_BORDER_COLOR,
+                        (&border_color as *const u32).cast(),
+                        core::mem::size_of::<u32>() as u32,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}
+
 /// Sistem panosundan UTF-16 metin okur (Windows). Diğer platformlarda `None` döner.
 pub fn clipboard_get_text() -> Option<String> {
     #[cfg(windows)]

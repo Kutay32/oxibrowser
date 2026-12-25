@@ -23,13 +23,16 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowAttributes};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes};
 use wry::dpi::{LogicalPosition as WryLogicalPosition, LogicalSize as WryLogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect as WryRect, WebView, WebViewBuilder};
 
-const TAB_STRIP_HEIGHT: f32 = 42.0;
-const TOOLBAR_HEIGHT: f32 = 50.0;
+const TAB_STRIP_HEIGHT: f32 = 40.0;
+const TOOLBAR_HEIGHT: f32 = 46.0;
 const CHROME_HEIGHT: f32 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + 1.0;
+const CAPTION_BTN_WIDTH: f32 = 46.0;
+const CAPTION_AREA_WIDTH: f32 = CAPTION_BTN_WIDTH * 3.0;
+const RESIZE_BORDER: f32 = 6.0;
 const SCROLLBAR_WIDTH: f32 = 8.0;
 const SCROLL_EASE_SECONDS: f32 = 0.10;
 const MAX_VAULT_COPY_BYTES: usize = 8192;
@@ -49,6 +52,9 @@ enum ChromeHit {
     Vault,
     Profile,
     Menu,
+    WinMinimize,
+    WinMaximize,
+    WinClose,
     FindInput,
     FindPrev,
     FindNext,
@@ -132,6 +138,11 @@ impl BrowserUI {
             pending_find_results: Arc::new(Mutex::new(None)),
             pending_https_upgrades: Arc::new(Mutex::new(Vec::new())),
             last_window_title: String::new(),
+            last_titlebar_click: None,
+            anim_last_frame: None,
+            loading_phase: 0.0,
+            close_hover_alpha: 0.0,
+            is_maximized: false,
         };
 
         event_loop
@@ -189,6 +200,11 @@ struct BrowserApp {
     pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
     pending_https_upgrades: Arc<Mutex<Vec<(u32, String)>>>,
     last_window_title: String,
+    last_titlebar_click: Option<(Instant, f32, f32)>,
+    anim_last_frame: Option<Instant>,
+    loading_phase: f32,
+    close_hover_alpha: f32,
+    is_maximized: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -227,6 +243,7 @@ struct ChromeSnapshot {
     vault_state: crate::vault_locker::VaultLockState,
     bookmarks_bar_open: bool,
     bookmarks: Vec<crate::browser::Bookmark>,
+    is_maximized: bool,
 }
 
 #[derive(Clone)]
@@ -297,12 +314,13 @@ impl ApplicationHandler for BrowserApp {
             .with_position(winit::dpi::LogicalPosition::new(100.0, 50.0))
             .with_visible(true)
             .with_resizable(true)
-            .with_decorations(true);
+            .with_decorations(false);
 
         let window = event_loop
             .create_window(window_attrs)
             .expect("Pencere oluşturulamadı");
         window.set_ime_allowed(true);
+        crate::win_focus::apply_win11_frameless_style(&window);
 
         let window = Arc::new(window);
 
@@ -342,6 +360,9 @@ impl ApplicationHandler for BrowserApp {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
+                if let Some(ref window) = self.window {
+                    self.is_maximized = window.is_maximized();
+                }
                 if size.width > 0 && size.height > 0 {
                     self.pixmap = Pixmap::new(size.width, size.height);
                     if let Some(ref mut p) = self.pixmap {
@@ -370,12 +391,17 @@ impl ApplicationHandler for BrowserApp {
                 let prev_hovered_bookmark = self.hovered_bookmark_url.clone();
                 let prev_hovered_autofill = self.hovered_autofill_btn;
                 self.cursor_pos = position;
-                let logical_width = self
+                let (logical_width, logical_height) = self
                     .window
                     .as_ref()
-                    .map(|w| w.inner_size().width)
-                    .unwrap_or(1024) as f32
-                    / self.scale_factor as f32;
+                    .map(|w| {
+                        let s = w.inner_size();
+                        (
+                            s.width as f32 / self.scale_factor as f32,
+                            s.height as f32 / self.scale_factor as f32,
+                        )
+                    })
+                    .unwrap_or((1024.0, 768.0));
                 self.window_width = logical_width;
 
                 // Convert physical cursor position to logical coordinates
@@ -482,6 +508,41 @@ impl ApplicationHandler for BrowserApp {
                     None
                 };
 
+                // Update native cursor icon
+                if let Some(ref window) = self.window {
+                    let cursor_icon = if let Some(dir) = hit_test_resize_edge(
+                        logical_mx,
+                        logical_my,
+                        logical_width,
+                        logical_height,
+                        self.is_maximized,
+                    ) {
+                        match dir {
+                            ResizeDirection::NorthWest => CursorIcon::NwResize,
+                            ResizeDirection::North => CursorIcon::NResize,
+                            ResizeDirection::NorthEast => CursorIcon::NeResize,
+                            ResizeDirection::West => CursorIcon::WResize,
+                            ResizeDirection::East => CursorIcon::EResize,
+                            ResizeDirection::SouthWest => CursorIcon::SwResize,
+                            ResizeDirection::South => CursorIcon::SResize,
+                            ResizeDirection::SouthEast => CursorIcon::SeResize,
+                        }
+                    } else if matches!(hit, Some(ChromeHit::UrlBar | ChromeHit::FindInput)) {
+                        CursorIcon::Text
+                    } else if hit.is_some()
+                        || self.hovered_tab_index.is_some()
+                        || self.hovered_menu_action.is_some()
+                        || self.hovered_bookmark_url.is_some()
+                        || self.hovered_omnibox_row.is_some()
+                        || self.hovered_autofill_btn.is_some()
+                    {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    };
+                    window.set_cursor(cursor_icon);
+                }
+
                 if self.hovered_tab_index != prev_hovered_tab
                     || self.hovered_close_tab != prev_hovered_close
                     || self.hovered_new_tab != prev_hovered_new
@@ -572,14 +633,29 @@ impl ApplicationHandler for BrowserApp {
 
                     // Convert physical coordinates to logical coordinates for HiDPI accuracy
                     let scale = self.scale_factor as f32;
-                    let logical_width = self
+                    let (logical_width, logical_height) = self
                         .window
                         .as_ref()
-                        .map(|w| w.inner_size().width)
-                        .unwrap_or(1024) as f32
-                        / scale;
+                        .map(|w| {
+                            let s = w.inner_size();
+                            (s.width as f32 / scale, s.height as f32 / scale)
+                        })
+                        .unwrap_or((1024.0, 768.0));
                     let logical_mx = self.cursor_pos.x as f32 / scale;
                     let logical_my = self.cursor_pos.y as f32 / scale;
+
+                    if let Some(dir) = hit_test_resize_edge(
+                        logical_mx,
+                        logical_my,
+                        logical_width,
+                        logical_height,
+                        self.is_maximized,
+                    ) {
+                        if let Some(ref window) = self.window {
+                            let _ = window.drag_resize_window(dir);
+                        }
+                        return;
+                    }
                     let (tab_count, active_idx, bookmarks_bar_open, bookmarks) = {
                         let browser = self.lock_browser();
                         (
@@ -786,6 +862,26 @@ impl ApplicationHandler for BrowserApp {
                         Some(ChromeHit::Menu) => {
                             self.toggle_menu();
                         }
+                        Some(ChromeHit::WinMinimize) => {
+                            if let Some(ref window) = self.window {
+                                window.set_minimized(true);
+                            }
+                        }
+                        Some(ChromeHit::WinMaximize) => {
+                            if let Some(ref window) = self.window {
+                                let next = !window.is_maximized();
+                                window.set_maximized(next);
+                                self.is_maximized = next;
+                            }
+                            self.request_redraw();
+                        }
+                        Some(ChromeHit::WinClose) => {
+                            if let Ok(mut browser) = self.ui.lock() {
+                                browser.persist_session();
+                                browser.profile.flush();
+                            }
+                            event_loop.exit();
+                        }
                         Some(ChromeHit::AutofillApprove) => {
                             let active_info = self
                                 .active_autofill_banner
@@ -872,6 +968,36 @@ impl ApplicationHandler for BrowserApp {
                                 };
                                 if let Some(id) = tab_id {
                                     self.switch_to_tab_by_id(id);
+                                }
+                            } else if is_tab_strip_drag_zone(
+                                logical_mx,
+                                logical_my,
+                                logical_width,
+                                tab_count,
+                                active_idx,
+                            ) {
+                                let now = Instant::now();
+                                let is_double = self
+                                    .last_titlebar_click
+                                    .map(|(t, px, py)| {
+                                        now.duration_since(t).as_millis() < 400
+                                            && (logical_mx - px).abs() < 6.0
+                                            && (logical_my - py).abs() < 6.0
+                                    })
+                                    .unwrap_or(false);
+                                if is_double {
+                                    self.last_titlebar_click = None;
+                                    if let Some(ref window) = self.window {
+                                        let next = !window.is_maximized();
+                                        window.set_maximized(next);
+                                        self.is_maximized = next;
+                                    }
+                                    self.request_redraw();
+                                } else {
+                                    self.last_titlebar_click = Some((now, logical_mx, logical_my));
+                                    if let Some(ref window) = self.window {
+                                        let _ = window.drag_window();
+                                    }
                                 }
                             } else {
                                 let page_click = logical_my >= self.top_chrome_height();
@@ -1281,10 +1407,15 @@ impl ApplicationHandler for BrowserApp {
             .lock()
             .map(|browser| browser.loading)
             .unwrap_or(false);
-        if self.needs_redraw || self.scroll_animating || browser_loading {
+        let close_hovered = self.hovered_toolbar_btn == Some(ChromeHit::WinClose);
+        let close_hover_target = if close_hovered { 1.0 } else { 0.0 };
+        let close_hover_animating = (self.close_hover_alpha - close_hover_target).abs() > 0.01;
+        if self.needs_redraw || self.scroll_animating || browser_loading || close_hover_animating {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
+        } else {
+            self.anim_last_frame = None;
         }
     }
 }
@@ -1386,6 +1517,7 @@ impl BrowserApp {
             MenuAction::ZoomIn => self.zoom_active(ZoomChange::In),
             MenuAction::Security => self.navigate_active("about:security"),
             MenuAction::Shield => self.navigate_active("about:shield"),
+            MenuAction::Performance => self.navigate_active("about:performance"),
             MenuAction::Settings => self.navigate_active("about:settings"),
         }
         self.request_redraw();
@@ -2649,6 +2781,7 @@ impl BrowserApp {
             }
             self.advance_scroll_animation(&mut browser);
             let mut chrome = ChromeSnapshot::from_browser(&browser);
+            chrome.is_maximized = self.is_maximized;
             if chrome.url_bar_focused {
                 chrome.url_bar_text = self.url_input.text.clone();
                 chrome.url_selection = self.url_input.selection_range();
@@ -2715,6 +2848,30 @@ impl BrowserApp {
             pixmap.fill(page_background.to_tiny_skia());
             draw_empty_page(pixmap, width, height, top_chrome, page_background, scale);
         }
+        let now = Instant::now();
+        let dt = self
+            .anim_last_frame
+            .map(|last| now.duration_since(last).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.001, 0.050);
+        self.anim_last_frame = Some(now);
+
+        if chrome.loading {
+            self.loading_phase = (self.loading_phase + dt * 1.4).fract();
+        } else {
+            self.loading_phase = 0.0;
+        }
+        let close_target = if self.hovered_toolbar_btn == Some(ChromeHit::WinClose) {
+            1.0
+        } else {
+            0.0
+        };
+        let lerp_t = 1.0 - (-dt * 18.0).exp();
+        self.close_hover_alpha += (close_target - self.close_hover_alpha) * lerp_t;
+        if (self.close_hover_alpha - close_target).abs() <= 0.005 {
+            self.close_hover_alpha = close_target;
+        }
+
         draw_chrome_shell(
             pixmap,
             width,
@@ -2724,6 +2881,8 @@ impl BrowserApp {
             self.hovered_new_tab,
             self.hovered_toolbar_btn,
             &self.hovered_link_url,
+            self.loading_phase,
+            self.close_hover_alpha,
             scale,
             logical_width,
         );
@@ -2906,6 +3065,7 @@ impl ChromeSnapshot {
             } else {
                 Vec::new()
             },
+            is_maximized: false,
         }
     }
 }
@@ -3392,6 +3552,8 @@ fn draw_chrome_shell(
     hovered_new_tab: bool,
     hovered_toolbar_btn: Option<ChromeHit>,
     hovered_link_url: &Option<String>,
+    loading_phase: f32,
+    close_hover_alpha: f32,
     scale: f32,
     logical_width: f32,
 ) {
@@ -3403,6 +3565,8 @@ fn draw_chrome_shell(
         hovered_tab_index,
         hovered_close_tab,
         hovered_new_tab,
+        hovered_toolbar_btn,
+        close_hover_alpha,
         scale,
         logical_width,
     );
@@ -3413,8 +3577,27 @@ fn draw_chrome_shell(
         (CHROME_HEIGHT - 1.0) * scale,
         width,
         1.0 * scale,
-        Color::new(218, 220, 224, 255),
+        Color::new(225, 227, 232, 255),
     );
+
+    if chrome.loading {
+        let bar_w = (width * 0.28).max(80.0 * scale);
+        let travel = width + bar_w;
+        let bar_x = (loading_phase * travel) - bar_w;
+        let clamped_x = bar_x.max(0.0);
+        let clamped_right = (bar_x + bar_w).min(width);
+        let clamped_w = clamped_right - clamped_x;
+        if clamped_w > 0.0 {
+            crate::render::fill_solid_rect(
+                pixmap,
+                clamped_x,
+                (CHROME_HEIGHT - 2.0) * scale,
+                clamped_w,
+                2.0 * scale,
+                Color::new(26, 115, 232, 255),
+            );
+        }
+    }
 
     // Show hovered link URL at bottom
     if let Some(link_url) = hovered_link_url {
@@ -3434,6 +3617,12 @@ fn draw_chrome_shell(
     }
 }
 
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
+    (a as f32 + (b as f32 - a as f32) * t).round() as u8
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_tab_strip(
     pixmap: &mut Pixmap,
     width: f32,
@@ -3441,29 +3630,34 @@ fn draw_tab_strip(
     hovered_tab_index: Option<usize>,
     hovered_close_tab: Option<usize>,
     hovered_new_tab: bool,
+    hovered_toolbar_btn: Option<ChromeHit>,
+    close_hover_alpha: f32,
     scale: f32,
     logical_width: f32,
 ) {
-    // Tab strip background - darker top bar like Chrome
+    let strip_bg = Color::new(223, 227, 235, 255); // #dfe3eb Windows 11 Chrome Refresh
     crate::render::fill_solid_rect(
         pixmap,
         0.0,
         0.0,
         width,
         TAB_STRIP_HEIGHT * scale,
-        Color::new(222, 225, 230, 255),
+        strip_bg,
     );
 
-    let tab_x_start = 12.0 * scale;
+    let tab_x_start = 10.0 * scale;
     let tab_y = 6.0 * scale;
-    let tab_h = 34.0 * scale;
+    let tab_h = (TAB_STRIP_HEIGHT - 6.0) * scale; // 34px, merges seamlessly into toolbar
     let tab_gap = 2.0 * scale;
-    let max_tab_w = (logical_width * 0.25)
+    let max_x = width - (CAPTION_AREA_WIDTH + 44.0) * scale;
+    let usable_for_tabs = (max_x / scale - 10.0).max(80.0);
+    let max_tab_w = (logical_width * 0.22)
         .clamp(120.0, 220.0)
-        .min((logical_width - 86.0).max(80.0)) * scale;
+        .min(usable_for_tabs)
+        * scale;
 
     let mut current_x = tab_x_start;
-    let max_x = width - 56.0 * scale;
+    let tab_count = chrome.tabs.len();
 
     for (idx, tab_info) in chrome.tabs.iter().enumerate() {
         if current_x + max_tab_w > max_x && idx != chrome.active_tab_index {
@@ -3474,26 +3668,49 @@ fn draw_tab_strip(
         let is_active = idx == chrome.active_tab_index;
         let is_hovered = hovered_tab_index == Some(idx);
 
-        // Tab background
-        let tab_bg = if is_active {
-            Color::new(255, 255, 255, 255)
-        } else if is_hovered {
-            Color::new(238, 240, 244, 255)
-        } else {
-            Color::new(215, 218, 224, 255)
-        };
-
         if is_active {
-            fill_rounded_rect_top(pixmap, current_x, tab_y, tab_w, tab_h, 10.0 * scale, tab_bg);
-        } else {
-            fill_rounded_rect(pixmap, current_x, tab_y + 4.0 * scale, tab_w, tab_h - 4.0 * scale, 8.0 * scale, tab_bg);
+            fill_rounded_rect_top(
+                pixmap,
+                current_x,
+                tab_y,
+                tab_w,
+                tab_h,
+                8.0 * scale,
+                Color::new(255, 255, 255, 255),
+            );
+        } else if is_hovered {
+            fill_rounded_rect(
+                pixmap,
+                current_x + 2.0 * scale,
+                tab_y + 2.0 * scale,
+                (tab_w - 4.0 * scale).max(20.0 * scale),
+                tab_h - 6.0 * scale,
+                8.0 * scale,
+                Color::new(209, 214, 224, 255), // #d1d6e0
+            );
         }
 
-        // Tab favicon (colored circle; pinned tabs show teal ring/dot)
+        // Crisp vertical divider between inactive adjacent tabs
+        if !is_active && idx + 1 < tab_count {
+            let next_active = idx + 1 == chrome.active_tab_index;
+            let next_hovered = hovered_tab_index == Some(idx + 1);
+            if !is_hovered && !next_active && !next_hovered {
+                crate::render::fill_solid_rect(
+                    pixmap,
+                    current_x + tab_w + 0.5 * scale,
+                    tab_y + 9.0 * scale,
+                    1.0 * scale,
+                    16.0 * scale,
+                    Color::new(188, 194, 204, 255), // #bcc2cc
+                );
+            }
+        }
+
+        // Tab favicon
         let favicon_color = if tab_info.incognito {
-            Color::new(128, 128, 128, 255)
+            Color::new(95, 99, 104, 255)
         } else if tab_info.loading {
-            Color::new(251, 188, 4, 255)
+            Color::new(26, 115, 232, 255)
         } else if tab_info.pinned {
             Color::new(0, 150, 136, 255)
         } else {
@@ -3508,8 +3725,6 @@ fn draw_tab_strip(
             7.0 * scale,
             favicon_color,
         );
-
-        // Loading spinner indicator
         if tab_info.loading {
             fill_rounded_rect(
                 pixmap,
@@ -3523,12 +3738,12 @@ fn draw_tab_strip(
         }
 
         // Tab title
-        let title_max_w = tab_w - 52.0 * scale;
+        let title_max_w = (tab_w - 52.0 * scale).max(0.0);
         let tab_title = fit_text_exact(&tab_info.title, 12.0, title_max_w / scale);
         let title_color = if is_active {
-            Color::new(32, 33, 36, 255)
+            Color::new(31, 31, 31, 255)
         } else {
-            Color::new(95, 99, 104, 255)
+            Color::new(71, 75, 82, 255)
         };
         crate::render::draw_ui_text(
             pixmap,
@@ -3543,44 +3758,53 @@ fn draw_tab_strip(
 
         // Close tab button (live hover feedback)
         let close_x = current_x + tab_w - 22.0 * scale;
-        let close_y = tab_y + 8.0 * scale;
+        let close_y = tab_y + 9.0 * scale;
         let is_close_hovered = hovered_close_tab == Some(idx);
-        let close_bg = if is_close_hovered {
-            Color::new(220, 220, 220, 255)
-        } else if is_active {
-            Color::new(240, 240, 240, 255)
-        } else {
-            Color::new(215, 218, 224, 255)
-        };
-        fill_rounded_rect(pixmap, close_x, close_y, 16.0 * scale, 16.0 * scale, 8.0 * scale, close_bg);
+        if is_close_hovered {
+            fill_rounded_rect(
+                pixmap,
+                close_x,
+                close_y,
+                16.0 * scale,
+                16.0 * scale,
+                8.0 * scale,
+                Color::new(212, 216, 222, 255),
+            );
+        }
         icons::draw_icon(
             pixmap,
             "close",
             close_x + 4.0 * scale,
             close_y + 4.0 * scale,
             8.0 * scale,
-            Color::new(95, 99, 104, 255),
+            if is_close_hovered {
+                Color::new(31, 31, 31, 255)
+            } else {
+                Color::new(95, 99, 104, 255)
+            },
         );
 
         current_x += tab_w + tab_gap;
     }
 
-    // New tab button (+) (live hover feedback)
-    let plus_x = current_x.min(width - 44.0 * scale);
-    let plus_hover = hovered_new_tab;
-    let plus_bg = if plus_hover {
-        Color::new(210, 213, 218, 255)
+    // New tab button (+)
+    let plus_x = (current_x + 2.0 * scale).min(width - (CAPTION_AREA_WIDTH + 34.0) * scale);
+    let plus_y = 8.0 * scale;
+    let plus_bg = if hovered_new_tab {
+        Color::new(207, 212, 221, 255)
     } else {
-        Color::new(232, 234, 237, 255)
+        strip_bg
     };
-    fill_rounded_rect(pixmap, plus_x, 9.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, plus_bg);
+    if hovered_new_tab {
+        fill_rounded_rect(pixmap, plus_x, plus_y, 26.0 * scale, 26.0 * scale, 13.0 * scale, plus_bg);
+    }
     icons::draw_icon(
         pixmap,
         "plus",
         plus_x + 6.0 * scale,
-        9.0 * scale,
-        16.0 * scale,
-        Color::new(60, 64, 67, 255),
+        plus_y + 6.0 * scale,
+        14.0 * scale,
+        Color::new(45, 48, 53, 255),
     );
 
     // Incognito indicator
@@ -3588,12 +3812,91 @@ fn draw_tab_strip(
         icons::draw_icon(
             pixmap,
             "incognito",
-            width - 100.0 * scale,
-            12.0 * scale,
+            width - (CAPTION_AREA_WIDTH + 26.0) * scale,
+            11.0 * scale,
             18.0 * scale,
-            Color::new(128, 128, 128, 255),
+            Color::new(95, 99, 104, 255),
         );
     }
+
+    // Native Windows 11 caption controls (46x40 logical px each, flush to right edge)
+    let btn_w = CAPTION_BTN_WIDTH * scale;
+    let btn_h = TAB_STRIP_HEIGHT * scale;
+    let cap_start_x = width - CAPTION_AREA_WIDTH * scale;
+    let icon_sz = 10.0 * scale;
+    let icon_y = (btn_h - icon_sz) * 0.5;
+    let icon_x_off = (btn_w - icon_sz) * 0.5;
+
+    // Minimize
+    if hovered_toolbar_btn == Some(ChromeHit::WinMinimize) {
+        crate::render::fill_solid_rect(
+            pixmap,
+            cap_start_x,
+            0.0,
+            btn_w,
+            btn_h,
+            Color::new(207, 212, 221, 255), // #cfd4dd
+        );
+    }
+    icons::draw_icon(
+        pixmap,
+        "win_minimize",
+        cap_start_x + icon_x_off,
+        icon_y,
+        icon_sz,
+        Color::new(31, 31, 31, 255),
+    );
+
+    // Maximize / Restore
+    let max_btn_x = cap_start_x + btn_w;
+    if hovered_toolbar_btn == Some(ChromeHit::WinMaximize) {
+        crate::render::fill_solid_rect(
+            pixmap,
+            max_btn_x,
+            0.0,
+            btn_w,
+            btn_h,
+            Color::new(207, 212, 221, 255), // #cfd4dd
+        );
+    }
+    icons::draw_icon(
+        pixmap,
+        if chrome.is_maximized {
+            "win_restore"
+        } else {
+            "win_maximize"
+        },
+        max_btn_x + icon_x_off,
+        icon_y,
+        icon_sz,
+        Color::new(31, 31, 31, 255),
+    );
+
+    // Close (smooth lerped #c42b1c hover fill)
+    let close_btn_x = max_btn_x + btn_w;
+    if close_hover_alpha > 0.005 {
+        let close_bg = Color::new(
+            lerp_u8(223, 196, close_hover_alpha),
+            lerp_u8(227, 43, close_hover_alpha),
+            lerp_u8(235, 28, close_hover_alpha),
+            255,
+        );
+        crate::render::fill_solid_rect(pixmap, close_btn_x, 0.0, btn_w, btn_h, close_bg);
+    }
+    let close_fg = Color::new(
+        lerp_u8(31, 255, close_hover_alpha),
+        lerp_u8(31, 255, close_hover_alpha),
+        lerp_u8(31, 255, close_hover_alpha),
+        255,
+    );
+    icons::draw_icon(
+        pixmap,
+        "win_close",
+        close_btn_x + icon_x_off,
+        icon_y,
+        icon_sz,
+        close_fg,
+    );
 }
 
 fn draw_toolbar(
@@ -3614,7 +3917,7 @@ fn draw_toolbar(
         Color::new(255, 255, 255, 255),
     );
 
-    let btn_y = y + 10.0 * scale;
+    let btn_y = y + 8.0 * scale;
 
     // Back button
     let back_hover = hovered_toolbar_btn == Some(ChromeHit::Back);
@@ -3645,28 +3948,31 @@ fn draw_toolbar(
         scale,
     );
 
-    // URL bar
+    // URL bar (Chrome Refresh pill)
     let address_x = 158.0 * scale;
     let address_w = (logical_width - 158.0 - 126.0).max(140.0) * scale;
+    let url_y = y + 7.0 * scale;
+    let url_h = 32.0 * scale;
+    let url_r = 16.0 * scale;
 
     // URL bar background
     let url_bg = if chrome.url_bar_focused {
         Color::new(255, 255, 255, 255)
     } else {
-        Color::new(241, 243, 244, 255)
+        Color::new(237, 242, 250, 255) // #edf2fa
     };
-    fill_rounded_rect(pixmap, address_x, y + 8.0 * scale, address_w, 36.0 * scale, 20.0 * scale, url_bg);
+    fill_rounded_rect(pixmap, address_x, url_y, address_w, url_h, url_r, url_bg);
 
     // Focus border
     if chrome.url_bar_focused {
         draw_rounded_rect_border(
             pixmap,
             address_x,
-            y + 8.0 * scale,
+            url_y,
             address_w,
-            36.0 * scale,
-            20.0 * scale,
-            Color::new(66, 133, 244, 255),
+            url_h,
+            url_r,
+            Color::new(26, 115, 232, 255), // #1a73e8
             1.5 * scale,
         );
     }
@@ -3676,15 +3982,15 @@ fn draw_toolbar(
     let lock_color = if is_https {
         Color::new(52, 168, 83, 255)
     } else {
-        Color::new(128, 134, 139, 255)
+        Color::new(95, 99, 104, 255)
     };
     let lock_icon_name = if is_https { "lock" } else { "search" };
     icons::draw_icon(
         pixmap,
         lock_icon_name,
-        address_x + 10.0 * scale,
+        address_x + 11.0 * scale,
         y + 15.0 * scale,
-        16.0 * scale,
+        15.0 * scale,
         lock_color,
     );
 
@@ -3697,12 +4003,12 @@ fn draw_toolbar(
         chrome.url.as_str()
     };
     let url_color = if chrome.url_bar_focused {
-        Color::new(32, 33, 36, 255)
+        Color::new(31, 31, 31, 255)
     } else {
         Color::new(60, 64, 67, 255)
     };
     let text_x = address_x + 32.0 * scale;
-    let text_y = y + 18.0 * scale;
+    let text_y = y + 16.0 * scale;
     let max_text_w = (address_w - 110.0 * scale).max(0.0);
     let font_px = 13.0 * scale;
     let url_text = fit_text_exact(url_display, 13.0, max_text_w / scale);
@@ -3754,35 +4060,35 @@ fn draw_toolbar(
             text_y,
             1.5 * scale,
             14.0 * scale,
-            Color::new(32, 33, 36, 255),
+            Color::new(31, 31, 31, 255),
         );
     }
 
     // Search action button inside URL bar (left of bookmark star)
     let search_hover = hovered_toolbar_btn == Some(ChromeHit::SearchAction);
     let search_x = address_x + address_w - 68.0 * scale;
-    let search_y = y + 13.0 * scale;
+    let search_y = y + 11.0 * scale;
     if search_hover {
         fill_rounded_rect(
             pixmap,
             search_x,
             search_y,
-            26.0 * scale,
-            26.0 * scale,
-            13.0 * scale,
-            Color::new(224, 228, 234, 255),
+            24.0 * scale,
+            24.0 * scale,
+            12.0 * scale,
+            Color::new(220, 226, 236, 255),
         );
     }
     let search_icon_color = if search_hover {
-        Color::new(32, 33, 36, 255)
+        Color::new(31, 31, 31, 255)
     } else {
         Color::new(95, 99, 104, 255)
     };
     icons::draw_icon(
         pixmap,
         "search",
-        search_x + 5.0 * scale,
-        search_y + 5.0 * scale,
+        search_x + 4.0 * scale,
+        search_y + 4.0 * scale,
         16.0 * scale,
         search_icon_color,
     );
@@ -3792,7 +4098,7 @@ fn draw_toolbar(
     let star_color = if chrome.bookmarked {
         Color::new(251, 188, 4, 255)
     } else if star_hover {
-        Color::new(180, 180, 180, 255)
+        Color::new(60, 64, 67, 255)
     } else {
         Color::new(95, 99, 104, 255)
     };
@@ -3800,8 +4106,8 @@ fn draw_toolbar(
         pixmap,
         if chrome.bookmarked { "star" } else { "star_outline" },
         address_x + address_w - 34.0 * scale,
-        y + 15.0 * scale,
-        20.0 * scale,
+        y + 14.0 * scale,
+        18.0 * scale,
         star_color,
     );
 
@@ -3812,11 +4118,11 @@ fn draw_toolbar(
         fill_rounded_rect(
             pixmap,
             vault_x,
-            y + 12.0 * scale,
+            y + 9.0 * scale,
             28.0 * scale,
             28.0 * scale,
             14.0 * scale,
-            Color::new(232, 234, 237, 255),
+            Color::new(237, 242, 250, 255),
         );
     }
     let vault_color = match chrome.vault_state {
@@ -3828,7 +4134,7 @@ fn draw_toolbar(
         pixmap,
         "key",
         vault_x + 4.0 * scale,
-        y + 16.0 * scale,
+        y + 13.0 * scale,
         20.0 * scale,
         vault_color,
     );
@@ -3840,18 +4146,29 @@ fn draw_toolbar(
     let avatar_g = ((chrome.user_avatar_color >> 8) & 0xFF) as u8;
     let avatar_b = (chrome.user_avatar_color & 0xFF) as u8;
     let prof_bg = if prof_hover {
-        Color::new(avatar_r.saturating_sub(20), avatar_g.saturating_sub(20), avatar_b.saturating_sub(20), 255)
+        Color::new(
+            avatar_r.saturating_sub(20),
+            avatar_g.saturating_sub(20),
+            avatar_b.saturating_sub(20),
+            255,
+        )
     } else {
         Color::new(avatar_r, avatar_g, avatar_b, 255)
     };
-    fill_rounded_rect(pixmap, prof_x, y + 12.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, prof_bg);
+    fill_rounded_rect(pixmap, prof_x, y + 9.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, prof_bg);
     // Show first letter of display name as avatar
-    let initial = chrome.user_display_name.chars().next().unwrap_or('U').to_uppercase().to_string();
+    let initial = chrome
+        .user_display_name
+        .chars()
+        .next()
+        .unwrap_or('U')
+        .to_uppercase()
+        .to_string();
     crate::render::draw_ui_text(
         pixmap,
         &initial,
         prof_x,
-        y + 15.0 * scale,
+        y + 12.0 * scale,
         28.0 * scale,
         14.0 * scale,
         Color::new(255, 255, 255, 255),
@@ -3869,7 +4186,7 @@ fn draw_toolbar(
             pixmap,
             &zoom_label,
             address_x + address_w - 112.0 * scale,
-            y + 20.0 * scale,
+            y + 18.0 * scale,
             40.0 * scale,
             11.0 * scale,
             Color::new(15, 118, 110, 255),
@@ -4019,6 +4336,64 @@ fn draw_rounded_rect_border(
     }
 }
 
+/// Detects frameless window resize edge/corner in logical coordinates.
+fn hit_test_resize_edge(
+    mx: f32,
+    my: f32,
+    logical_w: f32,
+    logical_h: f32,
+    is_maximized: bool,
+) -> Option<ResizeDirection> {
+    if is_maximized || logical_w <= 0.0 || logical_h <= 0.0 {
+        return None;
+    }
+    // Keep top-right caption buttons effortless to click
+    if mx >= logical_w - CAPTION_AREA_WIDTH && mx < logical_w - 2.0 && my >= 2.0 && my < TAB_STRIP_HEIGHT {
+        return None;
+    }
+    let left = mx < RESIZE_BORDER;
+    let right = mx >= logical_w - RESIZE_BORDER;
+    let top = my < RESIZE_BORDER;
+    let bottom = my >= logical_h - RESIZE_BORDER;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        _ => None,
+    }
+}
+
+/// Returns true when `(mx, my)` sits on empty draggable tab-strip space.
+fn is_tab_strip_drag_zone(
+    mx: f32,
+    my: f32,
+    logical_w: f32,
+    tab_count: usize,
+    active_tab: usize,
+) -> bool {
+    if my < 0.0 || my >= TAB_STRIP_HEIGHT || mx < 0.0 || mx >= logical_w - CAPTION_AREA_WIDTH {
+        return false;
+    }
+    if hit_test_tab(mx, my, tab_count, active_tab, logical_w).is_some() {
+        return false;
+    }
+    !matches!(
+        hit_test_at(mx, my, logical_w, tab_count, active_tab, false, CHROME_HEIGHT),
+        Some(
+            ChromeHit::NewTab
+                | ChromeHit::CloseTab(_)
+                | ChromeHit::WinMinimize
+                | ChromeHit::WinMaximize
+                | ChromeHit::WinClose
+        )
+    )
+}
+
 /// Hit test for tab strip - returns tab index if hovering over a tab
 fn hit_test_tab(mx: f32, my: f32, tab_count: usize, active_tab: usize, logical_width: f32) -> Option<usize> {
     if my < 6.0 || my > TAB_STRIP_HEIGHT {
@@ -4029,16 +4404,17 @@ fn hit_test_tab(mx: f32, my: f32, tab_count: usize, active_tab: usize, logical_w
         return None;
     }
 
-    let tab_x_start = 12.0;
+    let tab_x_start = 10.0;
     let tab_y = 6.0;
-    let tab_h = 34.0;
+    let tab_h = TAB_STRIP_HEIGHT - 6.0;
     let tab_gap = 2.0;
-    let max_tab_w = (logical_width * 0.25)
+    let max_x = logical_width - (CAPTION_AREA_WIDTH + 44.0);
+    let usable_for_tabs = (max_x - 10.0).max(80.0);
+    let max_tab_w = (logical_width * 0.22)
         .clamp(120.0, 220.0)
-        .min((logical_width - 86.0).max(80.0));
+        .min(usable_for_tabs);
 
     let mut current_x = tab_x_start;
-    let max_x = logical_width - 56.0;
 
     for idx in 0..tab_count {
         if current_x + max_tab_w > max_x && idx != active_tab {
@@ -4067,6 +4443,20 @@ fn hit_test_at(
     find_bar_open: bool,
     find_bar_y: f32,
 ) -> Option<ChromeHit> {
+    // Native Windows 11 caption controls (46x40 logical px each, flush to right edge)
+    if my >= 0.0 && my < TAB_STRIP_HEIGHT {
+        let cap_start_x = logical_width - CAPTION_AREA_WIDTH;
+        if mx >= cap_start_x && mx < cap_start_x + CAPTION_BTN_WIDTH {
+            return Some(ChromeHit::WinMinimize);
+        }
+        if mx >= cap_start_x + CAPTION_BTN_WIDTH && mx < cap_start_x + CAPTION_BTN_WIDTH * 2.0 {
+            return Some(ChromeHit::WinMaximize);
+        }
+        if mx >= cap_start_x + CAPTION_BTN_WIDTH * 2.0 && mx < logical_width {
+            return Some(ChromeHit::WinClose);
+        }
+    }
+
     if find_bar_open {
         if let Some(find_hit) = find_bar::hit_test(mx, my, logical_width, find_bar_y) {
             return Some(match find_hit {
@@ -4080,51 +4470,51 @@ fn hit_test_at(
 
     let toolbar_y = TAB_STRIP_HEIGHT;
 
-    // Back button: x=12..42, y=toolbar_y+10..toolbar_y+40
-    if mx >= 12.0 && mx < 42.0 && my >= toolbar_y + 10.0 && my < toolbar_y + 40.0 {
+    // Back button: x=12..42, y=toolbar_y+8..toolbar_y+38
+    if mx >= 12.0 && mx < 42.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
         return Some(ChromeHit::Back);
     }
     // Forward: x=48..78
-    if mx >= 48.0 && mx < 78.0 && my >= toolbar_y + 10.0 && my < toolbar_y + 40.0 {
+    if mx >= 48.0 && mx < 78.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
         return Some(ChromeHit::Forward);
     }
     // Refresh: x=84..114
-    if mx >= 84.0 && mx < 114.0 && my >= toolbar_y + 10.0 && my < toolbar_y + 40.0 {
+    if mx >= 84.0 && mx < 114.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
         return Some(ChromeHit::Refresh);
     }
     // Find toggle button (Ctrl+F): x=120..150
-    if mx >= 120.0 && mx < 150.0 && my >= toolbar_y + 10.0 && my < toolbar_y + 40.0 {
+    if mx >= 120.0 && mx < 150.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
         return Some(ChromeHit::FindToggle);
     }
 
-    // URL bar: x=158..width-126, y=toolbar_y+8..toolbar_y+44
+    // URL bar: x=158..width-126, y=toolbar_y+7..toolbar_y+39
     let url_x = 158.0;
     let url_right = (logical_width - 126.0).max(url_x + 100.0);
     // Search action icon inside URL bar, left of bookmark star
     if mx >= url_right - 68.0
         && mx < url_right - 42.0
-        && my >= toolbar_y + 10.0
-        && my < toolbar_y + 42.0
+        && my >= toolbar_y + 7.0
+        && my < toolbar_y + 39.0
     {
         return Some(ChromeHit::SearchAction);
     }
     // Bookmark star at the right side of URL bar
     if mx >= url_right - 42.0
         && mx < url_right - 10.0
-        && my >= toolbar_y + 10.0
-        && my < toolbar_y + 42.0
+        && my >= toolbar_y + 7.0
+        && my < toolbar_y + 39.0
     {
         return Some(ChromeHit::Bookmark);
     }
-    if mx >= url_x && mx < url_right && my >= toolbar_y + 8.0 && my < toolbar_y + 44.0 {
+    if mx >= url_x && mx < url_right && my >= toolbar_y + 7.0 && my < toolbar_y + 39.0 {
         return Some(ChromeHit::UrlBar);
     }
 
     // Vault: x=width-114..width-86
     if mx >= logical_width - 114.0
         && mx < logical_width - 86.0
-        && my >= toolbar_y + 12.0
-        && my < toolbar_y + 40.0
+        && my >= toolbar_y + 9.0
+        && my < toolbar_y + 37.0
     {
         return Some(ChromeHit::Vault);
     }
@@ -4132,28 +4522,29 @@ fn hit_test_at(
     // Profile: x=width-78..width-50
     if mx >= logical_width - 78.0
         && mx < logical_width - 50.0
-        && my >= toolbar_y + 12.0
-        && my < toolbar_y + 40.0
+        && my >= toolbar_y + 9.0
+        && my < toolbar_y + 37.0
     {
         return Some(ChromeHit::Profile);
     }
     // Menu: x=width-42..width-12
     if mx >= logical_width - 42.0
         && mx < logical_width - 12.0
-        && my >= toolbar_y + 10.0
-        && my < toolbar_y + 40.0
+        && my >= toolbar_y + 8.0
+        && my < toolbar_y + 38.0
     {
         return Some(ChromeHit::Menu);
     }
 
     // Tab strip buttons computed with exact same geometry as draw_tab_strip
-    let tab_x_start = 12.0;
+    let tab_x_start = 10.0;
     let tab_y = 6.0;
     let tab_gap = 2.0;
-    let max_tab_w = (logical_width * 0.25)
+    let max_x = logical_width - (CAPTION_AREA_WIDTH + 44.0);
+    let usable_for_tabs = (max_x - 10.0).max(80.0);
+    let max_tab_w = (logical_width * 0.22)
         .clamp(120.0, 220.0)
-        .min((logical_width - 86.0).max(80.0));
-    let max_x = logical_width - 56.0;
+        .min(usable_for_tabs);
     let mut current_x = tab_x_start;
 
     for idx in 0..tab_count {
@@ -4162,15 +4553,15 @@ fn hit_test_at(
         }
         let tab_w = max_tab_w.min(max_x - current_x).max(60.0);
         let close_x = current_x + tab_w - 22.0;
-        let close_y = tab_y + 8.0;
+        let close_y = tab_y + 9.0;
         if mx >= close_x && mx < close_x + 16.0 && my >= close_y && my < close_y + 16.0 {
             return Some(ChromeHit::CloseTab(idx));
         }
         current_x += tab_w + tab_gap;
     }
 
-    let plus_x = current_x.min(logical_width - 44.0);
-    if mx >= plus_x && mx < plus_x + 28.0 && my >= 9.0 && my < 37.0 {
+    let plus_x = (current_x + 2.0).min(logical_width - (CAPTION_AREA_WIDTH + 34.0));
+    if mx >= plus_x && mx < plus_x + 26.0 && my >= 8.0 && my < 34.0 {
         return Some(ChromeHit::NewTab);
     }
 
@@ -4242,12 +4633,60 @@ mod tests {
     #[test]
     fn hit_test_matches_multiple_tab_close_and_new_tab_buttons() {
         let w = 1200.0;
-        // max_tab_w = clamp(300, 120, 220) = 220, tab 0: 12..232, tab 1: 234..454, plus: 456..484
-        assert_eq!(hit_test(218.0, 20.0, w, 2, 1, false), Some(ChromeHit::CloseTab(0)));
-        assert_eq!(hit_test(440.0, 20.0, w, 2, 1, false), Some(ChromeHit::CloseTab(1)));
-        assert_eq!(hit_test(470.0, 20.0, w, 2, 1, false), Some(ChromeHit::NewTab));
+        // max_tab_w = clamp(264, 120, 220) = 220, tab 0: 10..230, tab 1: 232..452, plus: 456..482
+        assert_eq!(hit_test(216.0, 20.0, w, 2, 1, false), Some(ChromeHit::CloseTab(0)));
+        assert_eq!(hit_test(438.0, 20.0, w, 2, 1, false), Some(ChromeHit::CloseTab(1)));
+        assert_eq!(hit_test(468.0, 20.0, w, 2, 1, false), Some(ChromeHit::NewTab));
         assert_eq!(hit_test_tab(80.0, 20.0, 2, 1, w), Some(0));
         assert_eq!(hit_test_tab(300.0, 20.0, 2, 1, w), Some(1));
+    }
+
+    #[test]
+    fn hit_test_matches_win11_caption_controls() {
+        let w = 1200.0;
+        let cap_start = w - CAPTION_AREA_WIDTH;
+        assert_eq!(hit_test(cap_start + 10.0, 20.0, w, 1, 0, false), Some(ChromeHit::WinMinimize));
+        assert_eq!(
+            hit_test(cap_start + CAPTION_BTN_WIDTH + 10.0, 20.0, w, 1, 0, false),
+            Some(ChromeHit::WinMaximize)
+        );
+        assert_eq!(
+            hit_test(cap_start + CAPTION_BTN_WIDTH * 2.0 + 10.0, 20.0, w, 1, 0, false),
+            Some(ChromeHit::WinClose)
+        );
+        // Below tab strip should not match caption buttons
+        assert_ne!(hit_test(w - 10.0, TAB_STRIP_HEIGHT + 10.0, w, 1, 0, false), Some(ChromeHit::WinClose));
+    }
+
+    #[test]
+    fn hit_test_resize_edge_detects_edges_and_respects_maximized_and_caption_zone() {
+        let w = 1200.0;
+        let h = 800.0;
+        assert_eq!(hit_test_resize_edge(0.0, 0.0, w, h, true), None);
+        assert_eq!(hit_test_resize_edge(2.0, 2.0, w, h, false), Some(ResizeDirection::NorthWest));
+        assert_eq!(hit_test_resize_edge(2.0, 400.0, w, h, false), Some(ResizeDirection::West));
+        assert_eq!(hit_test_resize_edge(1198.0, 400.0, w, h, false), Some(ResizeDirection::East));
+        assert_eq!(hit_test_resize_edge(600.0, 2.0, w, h, false), Some(ResizeDirection::North));
+        assert_eq!(hit_test_resize_edge(600.0, 798.0, w, h, false), Some(ResizeDirection::South));
+        assert_eq!(hit_test_resize_edge(2.0, 798.0, w, h, false), Some(ResizeDirection::SouthWest));
+        assert_eq!(hit_test_resize_edge(1198.0, 798.0, w, h, false), Some(ResizeDirection::SouthEast));
+        // Top-right caption zone stays clickable (not resize)
+        assert_eq!(hit_test_resize_edge(w - 20.0, 3.0, w, h, false), None);
+        assert_eq!(hit_test_resize_edge(600.0, 400.0, w, h, false), None);
+    }
+
+    #[test]
+    fn tab_strip_drag_zone_allows_empty_space_and_blocks_controls() {
+        let w = 1200.0;
+        assert!(is_tab_strip_drag_zone(700.0, 20.0, w, 2, 0));
+        // Over tab 0
+        assert!(!is_tab_strip_drag_zone(80.0, 20.0, w, 2, 0));
+        // Over '+' new tab button
+        assert!(!is_tab_strip_drag_zone(468.0, 20.0, w, 2, 0));
+        // Over caption controls
+        assert!(!is_tab_strip_drag_zone(w - 20.0, 20.0, w, 2, 0));
+        // Below tab strip
+        assert!(!is_tab_strip_drag_zone(700.0, TAB_STRIP_HEIGHT + 5.0, w, 2, 0));
     }
 
     #[test]
