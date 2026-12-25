@@ -3,7 +3,7 @@
 OxiBrowser is licensed under the **MIT License** (see [LICENSE](LICENSE)).
 Generated from `cargo metadata --format-version 1` after dependency cleanup.
 
-## Direct Dependencies (26 entries)
+## Direct Dependencies (27 entries)
 
 | Crate | Version | SPDX License | Repository |
 |---|---|---|---|
@@ -33,6 +33,7 @@ Generated from `cargo metadata --format-version 1` after dependency cleanup.
 | `winit` | `0.30.13` | `Apache-2.0` | https://github.com/rust-windowing/winit |
 | `wry` | `0.55.1` | `Apache-2.0 OR MIT` | https://github.com/tauri-apps/wry |
 | `zeroize` | `1.9.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
+| `zip` | `2` | `MIT` | https://github.com/zip-rs/zip2 |
 
 ## Transitive Dependency License Summary (453 external crates across all targets)
 
@@ -78,3 +79,9 @@ Generated from `cargo metadata --format-version 1` after dependency cleanup.
 | Asset | License | Source |
 |---|---|---|
 | Google Material Design Icons (SVG path data in `src/icons.rs`) | `Apache-2.0` | https://github.com/google/material-design-icons |
+
+## Runtime Browser Extensions (Downloaded Dynamically)
+
+| Extension | License | Source | Notes |
+|---|---|---|---|
+| uBlock Origin Lite (uBOL) | `GPL-3.0` | https://github.com/uBlockOrigin/uBOL-home | İsteğe bağlı bağımsız WebView2 MV3 uzantısı; çalışma zamanında kullanıcı profiline indirilir, OxiBrowser MIT kaynak koduna/ikilisine gömülmez. |

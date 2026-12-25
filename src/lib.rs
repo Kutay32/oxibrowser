@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod adblock;
 pub mod autofill;
 pub mod autofill_banner;
 pub mod browser;
@@ -8,6 +9,7 @@ pub mod chrome_menu;
 pub mod cookies;
 pub mod crypto;
 pub mod css;
+pub mod dns;
 pub mod dom;
 pub mod find_bar;
 pub mod html;

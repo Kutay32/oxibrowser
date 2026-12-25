@@ -1,203 +1,279 @@
+<div align="center">
+
+<img src="assets/AppIcon.iconset/icon_128x128@2x.png" alt="OxiBrowser Logo" width="88" height="88" />
+
 # OxiBrowser
 
-Rust shell ve native WebView motoru ile geliştirilmiş Chrome-benzeri web tarayıcısı.
+**Rust shell ve native WebView motoru ile geliştirilmiş; güvenlik odaklı, hafif ve modern web tarayıcısı.**
 
-## Özellikler
+[![CI](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Edition](https://img.shields.io/badge/Edition-2021-informational)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#kurulum-ve-derleme)
+[![Tests](https://img.shields.io/badge/Tests-187%20Unit%20%2B%2043%20Pentest-brightgreen)](#test-ve-ci-doğrulama)
 
-### Temel Gezinme
-- **URL Bar** - Arama ve URL girişi (Google varsayılan arama motoru)
-- **Geri / İleri / Yenile** - Tam navigasyon desteği
-- **Sekme Yönetimi** - Çoklu sekme, sekme değiştirme, sekme kapatma
-- **Zoom** - Chrome benzeri zoom seviyeleri (25% - 500%)
-- **Session Restore** - Kapatılan sekmeler geri yüklenir
+[Özellikler](#-özellikler) • [Mühendislik İlkeleri](#-mühendislik-i̇lkeleri-ne--nasıl--neden) • [Kurulum](#-kurulum-ve-derleme) • [Mimari](#-mimari) • [Kısayollar](#-klavye-kısayolları) • [İç Sayfalar](#-i̇ç-sayfalar-about)
 
-### Chrome Araçları
-- **Yer İmleri** - Sayfaları kaydet ve yönet (`Cmd/Ctrl + D`)
-- **Geçmiş** - Ziyaret edilen sayfalar (`Cmd/Ctrl + Y`)
-- **İndirilenler** - İndirme takibi (`Cmd/Ctrl + J`)
-- **Şifre Yöneticisi** - `AES-256-GCM` (96-bit rastgele nonce + `origin:username` AAD) + Windows `DPAPI` (`dpapi:v1:`) / Unix `0600` anahtar korumalı parola kasası
-- **Cookie Yönetimi** - WebView cookie deposundan senkronize görüntüleme ve temizleme
-- **Sync** - `SHA-256` bütünlük doğrulamalı yerel JSON snapshot (taşınabilir snapshot'a parolalar düz metin eklenmez)
-- **DevTools** - Native WebView geliştirici araçları (`Cmd/Ctrl + Alt + I`)
-- **Güvenlik ve TLS Sayfası** - `about:security` üzerinden TLS 1.2/1.3, DPAPI, SHA-256 öz-testi ve lisans özeti
+</div>
 
-### Gizli Mod
-- **Gizli Sekme** - `wry .with_incognito(true)` (Windows WebView2 InPrivate) (`Cmd/Ctrl + Shift + N`)
-- Geçmiş, parola ve sekme oturumu diske yazılmaz; sekme kapatılırken tarama verisi temizlenir
+---
 
-### Sayfa Motoru
-- **Wry Native WebView** - macOS'ta WKWebView, Windows'ta WebView2, Linux'ta WebKitGTK
-- **Tam JavaScript Desteği** - WebView üzerinden
-- **Modern Web** - CSS, formlar, medya, canvas desteği
-- **Özel HTML/CSS Parser** - `about:` sayfaları için dahili render pipeline
+OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünürlüklü (HiDPI) özel tarayıcı kabuğunu, platformun kendi WebView motoru (**WebView2 / WKWebView / WebKitGTK**) ile birleştiren açık kaynaklı bir masaüstü tarayıcısıdır. Güvenlik, düşük bellek kullanımı ve temiz kod mimarisi temel alınarak Faz 1 → Faz 6b boyunca aşamalı olarak geliştirilmiştir.
 
-### Profil Yönetimi
-- **JSON Profil** - Platform-veri dizininde saklanır
-- **Session Persistence** - Sekmeler ve zoom seviyeleri kaydedilir
-- **Sync Snapshot** - Dışa/içe aktarma ile profil taşıma
+---
 
-## Kurulum
+## ✨ Özellikler
 
-### Gereksinimler
-- **Rust** 1.75+ (Edition 2021)
-- **macOS** 11.0+ / **Windows** 10+ (WebView2 + VS 2022 `vcvars64.bat`) / **Linux** (GTK/WebKit)
+### 🧭 Gezinme & Arayüz (Chrome Refresh UI)
+- **Çerçevesiz Modern Kabuk:** Windows 11 uyumlu frameless pencere, Material Design vektör ikonları (SVG-path ayrıştırıcı ile pürüzsüz çizim), keskin tipografi ve akıcı geçişler.
+- **Sekme Ergonomisi & Bookmarks Bar:** Çoklu sekme yönetimi, oturum geri yükleme (Session Restore), hızlı yer imi çubuğu ve **3-Nokta Quick-Action Drawer**.
+- **Akıllı Omnibox:** UTF-8 güvenli adres/arama çubuğu, `O(n)` öneri motoru, fare/klavye ile metin seçimi ve AltGr/IME güvenli Türkçe-Q klavye desteği.
+- **Sayfa İçi Bulma (Find Bar):** `Ctrl/Cmd + F` ile hızlı arama, eşleşme vurgulama ve geçiş.
+- **Zoom & Gezinme:** Chrome uyumlu yakınlaştırma seviyeleri (%25 – %500) ve tam Geri / İleri / Yenile desteği.
 
-### Derleme
+### 🔐 Güvenlik & Gizlilik
+- **OxiVault (Yerel Şifre Kasası):** `PBKDF2-HMAC-SHA256` (120.000 iterasyon, 128-bit rastgele tuz) ile türetilen Master Unlock Key (MUK), `AES-256-GCM` ile sarılmış 256-bit Vault Key (VK) ve `about:vault` yönetim arayüzü.
+- **Çift Katmanlı Parola Koruması:** `AES-256-GCM` (96-bit rastgele nonce + `origin:username` AAD), Windows'ta `DPAPI` (`dpapi:v1:`), Unix sistemlerde `0600` izinli yerel anahtar koruması ve `zeroize` ile bellek temizliği.
+- **Onaylı Autofill & Görsel Banner:** Kullanıcı onayı olmadan şifre doldurmayan görsel autofill bildirimi ve tek tıkla parola silme.
+- **OxiShield:** İzleyici, reklam ve phishing/malware alan adlarını engelleyen `O(labels)` koruma kalkanı ve HTTPS yükseltme desteği (`about:shield`).
+- **Gizli Mod (InPrivate):** `wry .with_incognito(true)` ile geçmiş, parola ve sekme oturumunu diske yazmayan izole sekmeler (`Ctrl/Cmd + Shift + N`).
+- **Sertleştirilmiş İç Yönlendirme & IPC:** Sıkılaştırılmış `about:*` yönlendirmesi, percent-encoding uyumlu cookie yönetimi, güvenli Win32 pano erişimi ve `SHA-256` bütünlük doğrulamalı taşınabilir JSON sync snapshot'ı (parolalar düz metin dışa aktarılmaz).
+- **TLS & Öz-Test:** `rustls + ring` tabanlı minimum TLS 1.2 / 1.3 ağ katmanı ve `about:security` üzerinde canlı kripto öz-testi.
 
-```bash
-# Debug derleme
-cargo build
+### ⚡ Performans & Profil Yönetimi
+- **Donanım Hızlandırma Profilleri:** `Auto`, `GPU`, `Low-End` ve `Software` modları (`about:performance`).
+- **Memory Saver & Lazy WebView:** Arka plan sekmelerini uyutma, gerektiğinde WebView örneği oluşturma ve bellek kullanımını düşürme.
+- **Atomik & Asenkron Disk Yazımı:** Veri bozulmasını önleyen atomik yazım ve UI iş parçacığını bloklamayan birleştirilmiş `AsyncProfileWriter`.
+- **Chrome / Edge Salt-Okunur İçe Aktarma:** `rusqlite` (bundled) ile yerel Chrome/Edge profillerinden salt-okunur geçmiş ve yer imi aktarımı (`about:import`).
+- **Gelişmiş Geçmiş, İndirilenler & İsteğe Bağlı Hesap:** Zaman aralığına göre geçmiş temizleme, indirme takibi/yönetimi ve yerel isteğe bağlı kullanıcı profili (`about:account`, `about:profile`).
 
-# Release derleme (optimizasyonlu)
-cargo build --release
+---
 
-# Çalıştırma
-cargo run
-cargo run --release
+## 🧭 Mühendislik İlkeleri (Ne · Nasıl · Neden)
 
-# Komut satırından URL ile başlatma
-cargo run -- https://example.com
-```
+Projedeki her ana bileşen, ölçülebilir bir güvenlik, performans veya bakım kolaylığı gerekçesiyle tasarlanmıştır:
 
-## Klavye Kısayolları
+| Alan | Ne Yapıldı? | Nasıl Yapıldı? | Neden Yapıldı? |
+| :--- | :--- | :--- | :--- |
+| **Kabuk & Motor** | Native WebView + özel Rust kabuğu | `winit` + `softbuffer` + `tiny-skia` UI, içerik için `wry` | Chromium paket boyutundan kaçınmak, düşük RAM kullanmak ve modern web uyumluluğunu korumak. |
+| **Kriptografi & Kasa** | OxiVault + platform anahtar koruması | `ring` (`AES-256-GCM`, `PBKDF2-HMAC-SHA256`, `SHA-256`), Win32 `DPAPI`, Unix `0600`, `zeroize` | Düz metin parola saklamayı ortadan kaldırmak, kurcalama/replay saldırılarına karşı AAD ve rastgele nonce kullanmak. |
+| **Veri Güvenliği** | Atomik ve asenkron profil kaydı | Geçici dosyaya yazıp yeniden adlandırma + birleştirilmiş `AsyncProfileWriter` | Ani kapanmalarda JSON profilinin bozulmasını engellemek ve UI gecikmelerini (jank) sıfırlamak. |
+| **Ağ & Kalkan** | OxiShield + TLS 1.2/1.3 zorunluluğu | `O(labels)` alan adı eşleştirme (`shield.rs`) ve `reqwest` (`rustls-tls`) | İzleyici/reklam/phishing riskini tarayıcı katmanında düşük maliyetle kesmek ve eski TLS sürümlerini engellemek. |
+| **Klavye & IME** | Güvenli metin girişi & odak köprüsü | `url_input.rs`, `input.rs` ve Win32 `SetFocus` (`win_focus.rs`) | Türkçe-Q `AltGr` tuş kombinasyonlarını, IME girişlerini ve WebView2 kısayol çakışmalarını hatasız yönetmek. |
+| **İçe Aktarma** | Chrome / Edge salt-okunur aktarım | `rusqlite` (bundled) ile salt-okunur SQLite erişimi (`chrome_import.rs`) | Kaynak tarayıcının veritabanını kilitlemeden veya değiştirmeden güvenli geçiş sağlamak. |
+| **Performans** | Lazy WebView + Memory Saver | İhtiyaç anında WebView oluşturma ve arka plan sekme uyutma (`hw_accel.rs`) | Çoklu sekme açıkken bellek ve GPU/CPU tüketimini kontrol altında tutmak. |
+| **Görsel Kalite** | Keskin vektör ikonlar & frameless UI | `tiny-skia` tabanlı SVG-path ikon ayrıştırıcı (`icons.rs`) | Farklı DPI/ölçekleme oranlarında bulanıklık olmadan tutarlı ve modern görünüm sunmak. |
+| **Kalite Kapısı** | Penetrasyon testleri & 3 platform CI | `tests/pentest_security.rs` + GitHub Actions (Windows/macOS/Linux + hygiene) | Yeni özelliklerin güvenlik açığı, lisans ihlali veya platform derleme hatası oluşturmasını engellemek. |
 
-| Kısayol | Açıklama |
-|---------|----------|
-| `Cmd/Ctrl + T` | Yeni sekme |
-| `Cmd/Ctrl + W` | Sekmeyi kapat |
-| `Cmd/Ctrl + R` / `F5` | Sayfayı yenile |
-| `Cmd/Ctrl + L` | URL bar'a odaklan |
-| `Cmd/Ctrl + D` | Yer imi ekle/kaldır |
-| `Cmd/Ctrl + B` | Yer imleri sayfası |
-| `Cmd/Ctrl + Y` | Geçmiş sayfası |
-| `Cmd/Ctrl + J` | İndirilenler sayfası |
-| `Cmd/Ctrl + ,` | Ayarlar sayfası |
-| `Cmd/Ctrl + Shift + P` | Şifreler sayfası |
-| `Cmd/Ctrl + Shift + S` | Sync sayfası |
-| `Cmd/Ctrl + Shift + N` | Gizli sekme |
-| `Cmd/Ctrl + Shift + E` | Uzantılar sayfası |
-| `Cmd/Ctrl + Alt + I` | DevTools aç |
-| `Cmd/Ctrl + Alt + Delete` | Tüm tarama verilerini temizle |
-| `Cmd/Ctrl + +` | Yakınlaştır |
-| `Cmd/Ctrl + -` | Uzaklaştır |
-| `Cmd/Ctrl + 0` | Zoom sıfırla |
-| `Cmd/Ctrl + F` | Sayfada bul |
-| `Cmd/Ctrl + Tab` | Sonraki sekmeye geç |
-| `Page Up/Down` | Sayfa kaydır |
-| `Home/End` | En üst/alt |
-| `Arrow Up/Down` | Satır kaydır |
-| `Cmd/Ctrl/Alt + ←/→` | Geri/İleri |
-| `Escape` | URL / arama çubuğundan çık (uygulamayı kapatmaz) |
+### Katkı ve Kod Yönergeleri
+- **Çekirdek Mantık / UI Ayrımı:** İş mantığı `src/browser.rs` ve yardımcı modüllerde tutulur; `src/ui.rs` yalnızca pencere döngüsü, çizim ve IPC köprüsünü yönetir.
+- **Güvenlik Varsayılanı:** Yeni `about:*` aksiyonları, cookie işlemleri ve IPC mesajları doğrulamadan geçirilir; her güvenlik düzeltmesi `tests/pentest_security.rs` içine regresyon testi olarak eklenir.
+- **Sıfır Düz Metin Sır:** Parolalar, anahtarlar veya hassas oturum verileri loglara, sync snapshot'larına veya gizli mod disk kayıtlarına yazılmaz.
+- **Lisans & Hijyen:** `LICENSE`, `THIRD_PARTY_NOTICES.md` ve `Cargo.lock` CI tarafından her push/PR'da doğrulanır.
 
-## İç Sayfalar
+---
 
-| URL | Açıklama |
-|-----|----------|
-| `about:welcome` | Karşılama sayfası |
-| `about:blank` | Boş sayfa |
-| `about:version` | Sürüm bilgisi |
-| `about:history` | Tarama geçmişi |
-| `about:downloads` | İndirilenler |
-| `about:bookmarks` | Yer imleri |
-| `about:settings` | Ayarlar |
-| `about:passwords` | Kayıtlı şifreler |
-| `about:cookies` | Cookie yönetimi |
-| `about:sync` | Senkronizasyon |
-| `about:extensions` | Uzantılar |
-| `about:devtools` | Geliştirici araçları bilgisi |
-| `about:security` | TLS 1.2/1.3, AES-256-GCM, DPAPI, SHA-256 öz-testi ve lisans |
-| `about:profile` | Kullanıcı profili ve avatar rengi |
-| `about:search-engines` | Varsayılan arama motoru seçimi |
-| `about:import-bookmarks` | Chrome `Bookmarks` JSON içe aktarma |
+## 🏗️ Mimari
 
-## Mimari
-
-```
-┌─────────────────────────────────────────────────────┐
-│                    OxiBrowser                        │
-├─────────────────────────────────────────────────────┤
-│  Browser Shell (winit + softbuffer + tiny-skia)     │
-│  ┌─────────────────────────────────────────────┐   │
-│  │  Tab Strip  │  Toolbar  │  URL Bar  │ Menu  │   │
-│  └─────────────────────────────────────────────┘   │
-│                                                     │
-│  ┌─────────────────────────────────────────────┐   │
-│  │                                             │   │
-│  │          WebView (Wry)                       │   │
-│  │    WKWebView / WebView2 / WebKitGTK          │   │
-│  │                                             │   │
-│  └─────────────────────────────────────────────┘   │
-│                                                     │
-│  Özel Pipeline (about: sayfaları için):             │
-│  HTML Parser → CSS Parser → Style → Layout → Render │
-│                                                     │
-├─────────────────────────────────────────────────────┤
-│  Profil: JSON (bookmarks, history, passwords, etc.) │
-└─────────────────────────────────────────────────────┘
+```text
+┌──────────────────────────────────────────────────────────────────┐
+│                           OxiBrowser                             │
+├──────────────────────────────────────────────────────────────────┤
+│  Chrome Refresh Shell (winit + softbuffer + tiny-skia + icons)   │
+│  ┌────────────────────────────────────────────────────────────┐  │
+│  │ Tab Strip │ Toolbar & Omnibox │ Bookmarks Bar │ 3-Dot Menu │  │
+│  │ Find Bar  │ Autofill Banner   │ OxiShield     │ Controls   │  │
+│  └────────────────────────────────────────────────────────────┘  │
+│                                                                  │
+│  ┌────────────────────────────────────────────────────────────┐  │
+│  │                 Native WebView (wry 0.55)                  │  │
+│  │     WebView2 (Windows) · WKWebView (macOS) · WebKitGTK     │  │
+│  └────────────────────────────────────────────────────────────┘  │
+│                                                                  │
+│  ┌────────────────────────────────────────────────────────────┐  │
+│  │     Çekirdek Servisler: OxiVault · OxiShield · Cookies     │  │
+│  │     Chrome/Edge Import · Memory Saver · about:* Engine     │  │
+│  └────────────────────────────────────────────────────────────┘  │
+├──────────────────────────────────────────────────────────────────┤
+│  Kalıcılık: Atomik JSON (AsyncProfileWriter) · DPAPI / 0600      │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 ### Teknoloji Yığını
 
 | Katman | Teknoloji |
-|--------|-----------|
-| Dil | Rust (Edition 2021) |
-| Pencere | winit 0.30 |
-| Pixel Buffer | softbuffer 0.4 |
-| Browser Chrome UI | tiny-skia 0.11 |
-| Web İçerik | Wry 0.55 (native WebView) |
-| HTTP | reqwest 0.12 + tokio 1 |
-| HTML/CSS Parser | Özel (hand-written) |
-| Font | ab_glyph 0.2 + fontdb 0.16 |
-| Serileştirme | serde + serde_json |
+| :--- | :--- |
+| Dil & Sürüm | Rust 1.75+ (Edition 2021) |
+| Pencere & Olay Döngüsü | `winit 0.30` |
+| 2D Çizim & Piksel Tamponu | `tiny-skia 0.11`, `softbuffer 0.4` |
+| Web Motoru | `wry 0.55` (`devtools` özelliği aktif) |
+| Ağ & TLS | `reqwest 0.12` (`rustls-tls`), `tokio 1`, `url 2.5` |
+| Kriptografi | `ring 0.17`, `base64 0.22`, `zeroize 1`, Win32 `DPAPI` |
+| Veri & İçe Aktarma | `serde`, `serde_json`, `dirs 6`, `rusqlite 0.44` (`bundled`) |
+| Tipografi | `ab_glyph 0.2`, `fontdb 0.16` |
+| Platform Bağlamaları | `windows 0.61`, `objc2 0.6`, `objc2-app-kit 0.3` |
 
-## Proje Yapısı
+---
 
+## 📦 Kurulum ve Derleme
+
+### Gereksinimler
+- **Rust** 1.75+ (Edition 2021)
+- **Windows:** Windows 10/11, WebView2 Runtime ve MSVC (`VS 2022` Build Tools)
+- **macOS:** macOS 11.0+ ve Xcode Command Line Tools
+- **Linux:** `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `pkg-config`
+
+### Derleme ve Çalıştırma
+
+```bash
+# Debug derleme
+cargo build
+
+# Release derleme (opt-level = 2, LTO aktif)
+cargo build --release
+
+# Çalıştırma
+cargo run --release
+
+# Başlangıçta belirli bir URL açma
+cargo run -- https://example.com
 ```
-LICENSE                  # MIT lisansı
-THIRD_PARTY_NOTICES.md   # Doğrudan ve geçişli SPDX lisans dökümü
-build.rs                 # macOS/iOS derleme yapılandırması
-scripts/                 # macOS bundle, iOS build, Python ikon üreteci
-assets/                  # Info.plist, Info-iOS.plist, entitlements, ikonlar
+
+---
+
+## 🧪 Test ve CI Doğrulama
+
+Depo, **187 birim testi** ve **43 penetrasyon/güvenlik testi** olmak üzere toplam **230 otomatik test** içerir.
+
+```bash
+# Kütüphane (birim) testleri
+cargo test --lib
+
+# Penetrasyon ve güvenlik test paketi
+cargo test --test pentest_security
+
+# Tüm hedeflerin derleme kontrolü
+cargo check --all-targets
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerinde **Windows**, **macOS** ve **Linux** koşucularında tüm test paketlerini çalıştırır; ayrıca `hygiene` işi ile `LICENSE`, `THIRD_PARTY_NOTICES.md` ve `Cargo.lock` takibini doğrular.
+
+---
+
+## ⌨️ Klavye Kısayolları
+
+| Kısayol | Açıklama |
+| :--- | :--- |
+| `Ctrl/Cmd + T` | Yeni sekme |
+| `Ctrl/Cmd + W` | Sekmeyi kapat |
+| `Ctrl/Cmd + Tab` | Sonraki sekmeye geç |
+| `Ctrl/Cmd + R` / `F5` | Sayfayı yenile |
+| `Ctrl/Cmd + L` | Adres çubuğuna (Omnibox) odaklan |
+| `Ctrl/Cmd + F` | Sayfada bul (Find Bar) |
+| `Ctrl/Cmd + D` | Yer imi ekle / kaldır |
+| `Ctrl/Cmd + B` | Yer imleri sayfası |
+| `Ctrl/Cmd + Y` | Geçmiş sayfası |
+| `Ctrl/Cmd + J` | İndirilenler sayfası |
+| `Ctrl/Cmd + ,` | Ayarlar sayfası |
+| `Ctrl/Cmd + Shift + P` | Şifreler sayfası |
+| `Ctrl/Cmd + Shift + S` | Sync sayfası |
+| `Ctrl/Cmd + Shift + N` | Gizli sekme (InPrivate) |
+| `Ctrl/Cmd + Shift + E` | Uzantılar sayfası |
+| `Ctrl/Cmd + Alt + I` | WebView DevTools aç |
+| `Ctrl/Cmd + Alt + Delete` | Tüm tarama verilerini temizle |
+| `Ctrl/Cmd + +` / `-` / `0` | Yakınlaştır / Uzaklaştır / Sıfırla |
+| `Ctrl/Cmd/Alt + ←` / `→` | Geri / İleri |
+| `Page Up/Down`, `Home/End`, `↑/↓` | Sayfa kaydırma |
+| `Escape` | URL veya arama çubuğundan çık |
+
+---
+
+## 🔗 İç Sayfalar (`about:*`)
+
+| URL | Açıklama |
+| :--- | :--- |
+| `about:welcome` | Kompakt karşılama sayfası |
+| `about:blank` | Boş sayfa |
+| `about:version` | Sürüm ve yapı bilgisi |
+| `about:history` | Gelişmiş tarama geçmişi (zaman aralığı temizleme destekli) |
+| `about:downloads` | İndirilenler ve dosya yönetimi |
+| `about:bookmarks` | Yer imleri yönetimi |
+| `about:import` | Chrome / Edge salt-okunur geçmiş ve yer imi içe aktarma |
+| `about:import-bookmarks` | Chrome `Bookmarks` JSON içe aktarma |
+| `about:settings` | Tarayıcı ayarları |
+| `about:search-engines` | Varsayılan arama motoru seçimi |
+| `about:passwords` | Kayıtlı şifreler |
+| `about:vault` | OxiVault ana parolalı yerel şifre kasası |
+| `about:cookies` | Cookie görüntüleme ve alan adı bazlı temizleme |
+| `about:shield` | OxiShield izleyici/reklam/phishing kalkanı ayarları |
+| `about:security` | TLS 1.2/1.3, AES-256-GCM, DPAPI, SHA-256 öz-testi ve lisans |
+| `about:performance` | Donanım hızlandırma profili ve Memory Saver ayarları |
+| `about:sync` | SHA-256 doğrulamalı yerel JSON snapshot dışa/içe aktarma |
+| `about:account` / `about:profile` | İsteğe bağlı yerel hesap, profil adı ve avatar rengi |
+| `about:extensions` | Uzantılar görünümü |
+| `about:devtools` | Geliştirici araçları bilgisi |
+
+---
+
+## 🗂️ Proje Yapısı
+
+```text
+.github/workflows/ci.yml    # Windows / macOS / Linux CI ve lisans/hijyen kapısı
+LICENSE                     # MIT lisansı
+THIRD_PARTY_NOTICES.md      # Üçüncü parti bağımlılık lisans dökümü
+assets/                     # AppIcon.ico/.icns/.iconset, plist ve entitlements
+scripts/                    # macOS bundle, iOS build ve ikon üretim betikleri
+tests/pentest_security.rs   # 43 penetrasyon ve güvenlik regresyon testi
 src/
-├── main.rs              # Binary giriş noktası (oxibrowser_lib tüketir)
-├── lib.rs               # Kütüphane kökü
-├── browser.rs           # Browser durumu, sekmeler, profil, sync, about:* sayfaları
-├── ui.rs                # winit event loop, HiDPI chrome UI, wry WebView, IPC
-├── crypto.rs            # SHA-256, PBKDF2-HMAC-SHA256, AES-256-GCM, Windows DPAPI
-├── icons.rs             # tiny-skia vektörel araç çubuğu ikonları
-├── net.rs               # reqwest + rustls (min TLS 1.2), URL/arama normalizasyonu
-├── platform/            # macOS ve iOS platform saplamaları
-├── render.rs            # Özel tiny-skia render engine (test/fallback)
-├── layout.rs            # Box model layout engine (test/fallback)
-├── style.rs             # CSS style computation (test/fallback)
-├── css.rs               # CSS parser, !important (test/fallback)
-├── html.rs              # Sınır-güvenli HTML parser (test/fallback)
-├── dom.rs               # DOM tree veri yapıları
-├── types.rs             # Paylaşılan tipler: Color, Point, Size, Rect
-├── url_bar.rs           # URL parsing utilities
-└── js.rs                # JS runtime placeholder
+├── main.rs                 # Binary giriş noktası
+├── lib.rs                  # Kütüphane kökü ve modül dışa aktarımları
+├── browser.rs              # Tarayıcı durumu, sekmeler, profil, sync, about:* sayfaları
+├── ui.rs                   # winit döngüsü, frameless HiDPI kabuk, wry WebView ve IPC
+├── chrome_menu.rs          # 3-Nokta Quick-Action Drawer ve Bookmarks Bar
+├── omnibox.rs              # O(n) Omnibox öneri motoru ve çizimi
+├── find_bar.rs             # Find Bar (Ctrl/Cmd+F) durumu ve JS arama betiği
+├── icons.rs                # Material Design vektör ikonlar (SVG-path ayrıştırıcı)
+├── page_styles.rs          # Dahili about:* ve hata sayfası stilleri
+├── crypto.rs               # SHA-256, PBKDF2-HMAC-SHA256, AES-256-GCM, DPAPI
+├── vault_locker.rs         # OxiVault (MUK/VK sarmalama ve vault.json)
+├── shield.rs               # OxiShield izleyici, reklam ve phishing/malware engelleme
+├── autofill.rs             # Onaylı şifre doldurma mantığı
+├── autofill_banner.rs      # Görsel autofill onay bandı
+├── cookies.rs              # Cookie senkronizasyonu ve percent-encoding yönetimi
+├── chrome_import.rs        # Chrome/Edge salt-okunur SQLite geçmiş ve yer imi aktarımı
+├── hw_accel.rs             # Donanım hızlandırma profilleri, Memory Saver, AsyncProfileWriter
+├── input.rs                # Klavye odağı, AltGr/IME güvenliği ve hız sınırlayıcı
+├── url_input.rs            # UTF-8 güvenli imleç/seçim destekli adres çubuğu durumu
+├── win_focus.rs            # Win32 SetFocus ve CF_UNICODETEXT pano yardımcıları
+├── net.rs                  # reqwest + rustls (min TLS 1.2) ağ katmanı
+├── platform/               # macOS ve iOS platform katmanı
+└── html/css/dom/style/layout/render/types/url_bar/js.rs
+                            # Dahili parse/render altyapısı ve test/fallback modülleri
 ```
 
-## Roadmap
+---
 
-- [ ] Cookie otomatik yönetimi (WebView ile entegrasyon)
-- [ ] Tam incognito window desteği
-- [ ] Context menu (sağ tık menüsü)
-- [ ] Drag & drop ile sekme yeniden düzenleme
-- [ ] Bookmark bar
-- [ ] Find bar ile sayfada highlight
-- [ ] Reklam engelleme
-- [ ] Dark mode
-- [ ] Extension API desteği
+## 📈 Geliştirme Geçmişi (Özet)
 
-## Lisans
+- **Faz 1:** `AES-256-GCM` / `DPAPI` parola kasası, `SHA-256`, MIT lisansı ve izole birim test temeli.
+- **Faz 2 (A–C):** Win32 `SetFocus`, WebView2 kısayol köprüsü, `AppIcon.ico`, kompakt sayfa stilleri, onaylı autofill ve cookie alan adı yönetimi.
+- **Faz 3 (A–C):** OxiVault (`about:vault`), Find Bar, AltGr/IME güvenliği, görsel autofill banner'ı ve GitHub Actions CI.
+- **Faz 4 (A–C):** Atomik disk yazımı, OxiShield, sekme ergonomisi, Bookmarks Bar, Omnibox, 3-Dot Quick-Action Drawer ve penetrasyon test suiti.
+- **Faz 5 (A–B):** Donanım hızlandırma profilleri, Memory Saver, lazy WebView, `AsyncProfileWriter`, Windows 11 frameless Chrome Refresh UI ve Material Design vektör ikonları.
+- **Faz 6 (A–B):** Chrome/Edge salt-okunur içe aktarma (`about:import`), gelişmiş geçmiş/indirilenler, isteğe bağlı yerel hesap ve iç yönlendirme sertleştirmesi.
 
-[MIT](LICENSE) — üçüncü parti bağımlılık lisansları için [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) dosyasına bakın.
+---
 
-## Katkıda Bulunma
+## 🤝 Katkıda Bulunma
 
-1. Fork edin
-2. Feature branch oluşturun (`git checkout -b feature/yeni-ozellik`)
-3. Değişikliklerinizi commit edin (`git commit -m 'Yeni özellik eklendi'`)
-4. Branch'inizi push edin (`git push origin feature/yeni-ozellik`)
-5. Pull Request açın
+1. Depoyu fork edin ve yeni bir dal oluşturun (`git checkout -b feat/yeni-ozellik`).
+2. Değişikliklerinizi yapın; güvenlik veya yönlendirme dokunulduysa `tests/pentest_security.rs` testlerini ekleyin.
+3. Yerel doğrulamayı çalıştırın (`cargo test --lib && cargo test --test pentest_security`).
+4. Değişikliklerinizi açıklayıcı bir mesajla commit edip Pull Request açın.
+
+---
+
+## 📄 Lisans
+
+[MIT](LICENSE) — doğrudan ve geçişli bağımlılık lisansları için [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) dosyasına bakın.
