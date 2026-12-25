@@ -45,6 +45,14 @@ pub struct Tab {
     pub incognito: bool,
     #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
+    pub group_id: Option<u32>,
+    #[serde(skip)]
+    pub audible: bool,
+    #[serde(skip)]
+    pub muted: bool,
+    #[serde(skip)]
+    pub favicon_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +195,10 @@ pub struct BrowserSettings {
     pub cookie_allowlist: Vec<String>,
     #[serde(default)]
     pub site_permissions: HashMap<String, crate::site_security::SitePermissions>,
+    #[serde(default)]
+    pub theme_mode: crate::theme::ThemeMode,
+    #[serde(default)]
+    pub vertical_tabs: bool,
 }
 
 impl Default for BrowserSettings {
@@ -210,6 +222,8 @@ impl Default for BrowserSettings {
             auto_purge_tracker_cookies: true,
             cookie_allowlist: Vec::new(),
             site_permissions: HashMap::new(),
+            theme_mode: crate::theme::ThemeMode::System,
+            vertical_tabs: false,
         }
     }
 }
@@ -788,6 +802,10 @@ impl Browser {
             loading: false,
             incognito,
             pinned: false,
+            group_id: None,
+            audible: false,
+            muted: false,
+            favicon_url: None,
         };
 
         self.tabs.push(tab);
@@ -853,6 +871,10 @@ impl Browser {
 
     pub fn tab(&self, id: u32) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    pub fn tab_mut(&mut self, id: u32) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
     pub fn switch_to_tab_id(&mut self, id: u32) -> bool {
@@ -999,9 +1021,62 @@ impl Browser {
         next
     }
 
+    pub fn set_theme_mode(&mut self, mode: crate::theme::ThemeMode) {
+        self.profile.data.settings.theme_mode = mode;
+        let _ = self.profile.save();
+        self.status_message = format!("Tema: {}", mode.label_tr());
+    }
+
+    pub fn cycle_theme_mode(&mut self) -> crate::theme::ThemeMode {
+        let next = match self.profile.data.settings.theme_mode {
+            crate::theme::ThemeMode::System => crate::theme::ThemeMode::Light,
+            crate::theme::ThemeMode::Light => crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Dark => crate::theme::ThemeMode::System,
+        };
+        self.set_theme_mode(next);
+        next
+    }
+
+    pub fn toggle_vertical_tabs(&mut self) -> bool {
+        let next = !self.profile.data.settings.vertical_tabs;
+        self.profile.data.settings.vertical_tabs = next;
+        let _ = self.profile.save();
+        self.status_message = if next {
+            "Dikey sekmeler açıldı.".to_string()
+        } else {
+            "Dikey sekmeler kapatıldı.".to_string()
+        };
+        next
+    }
+
+    pub fn handle_about_action(&mut self, action_url: &str) -> Option<NavigationTarget> {
+        match action_url {
+            "about:action/set-theme/system" => {
+                self.set_theme_mode(crate::theme::ThemeMode::System);
+                Some(self.finish_internal_action("about:settings"))
+            }
+            "about:action/set-theme/light" => {
+                self.set_theme_mode(crate::theme::ThemeMode::Light);
+                Some(self.finish_internal_action("about:settings"))
+            }
+            "about:action/set-theme/dark" => {
+                self.set_theme_mode(crate::theme::ThemeMode::Dark);
+                Some(self.finish_internal_action("about:settings"))
+            }
+            "about:action/toggle-vertical-tabs" => {
+                self.toggle_vertical_tabs();
+                Some(self.finish_internal_action("about:settings"))
+            }
+            _ => None,
+        }
+    }
+
     pub fn plan_navigation(&mut self, input: &str) -> NavigationTarget {
         let search_template = self.profile.data.settings.default_search_url.clone();
         let url = net::normalize_url_with_search(input, &search_template);
+        if let Some(target) = self.handle_about_action(&url) {
+            return target;
+        }
         if matches!(
             url.as_str(),
             "about:perf-hw-auto"
@@ -3851,6 +3926,16 @@ document.addEventListener('click', function (e) {
 
         let items = format!(
             r#"
+            <li class="section-hdr">Görünüm</li>
+            <li>
+                <strong>Tema: {theme_label}</strong>
+                <div class="pill-row">
+                    <a class="pill-link {cls_theme_system}" href="about:action/set-theme/system">Sistem</a>
+                    <a class="pill-link {cls_theme_light}" href="about:action/set-theme/light">Açık</a>
+                    <a class="pill-link {cls_theme_dark}" href="about:action/set-theme/dark">Koyu</a>
+                </div>
+                <div class="item-actions"><a href="about:action/toggle-vertical-tabs">{vertical_tabs_label}</a></div>
+            </li>
             <li class="section-hdr">Başlangıç ve Ana Sayfa</li>
             <li>
                 <strong>Mevcut ana sayfa: {home_label}</strong>
@@ -3925,6 +4010,15 @@ document.addEventListener('click', function (e) {
             </li>
             "#,
             home_label = Self::escape_html(&current_home_label),
+            theme_label = Self::escape_html(settings.theme_mode.label_tr()),
+            cls_theme_system = if settings.theme_mode == crate::theme::ThemeMode::System { "pill-active" } else { "" },
+            cls_theme_light = if settings.theme_mode == crate::theme::ThemeMode::Light { "pill-active" } else { "" },
+            cls_theme_dark = if settings.theme_mode == crate::theme::ThemeMode::Dark { "pill-active" } else { "" },
+            vertical_tabs_label = if settings.vertical_tabs {
+                "Dikey sekmeler: Açık (yatay sekmelere dön)"
+            } else {
+                "Dikey sekmeler: Kapalı (sol kenar çubuğunu aç)"
+            },
             cls_welcome = if settings.home_url == "about:welcome" { "pill-active" } else { "" },
             cls_google = if settings.home_url == "https://www.google.com/" { "pill-active" } else { "" },
             cls_ddg = if settings.home_url == "https://duckduckgo.com/" { "pill-active" } else { "" },
@@ -5886,6 +5980,10 @@ mod tests {
             loading: false,
             incognito: false,
             pinned: false,
+            group_id: None,
+            audible: false,
+            muted: false,
+            favicon_url: None,
         }
     }
 
@@ -6549,5 +6647,68 @@ mod tests {
             NavigationTarget::Url(_) => panic!("HTML dönmeli"),
         }
         assert!(!browser.profile.data.settings.auto_purge_tracker_cookies);
+    }
+
+    #[test]
+    fn legacy_settings_and_tab_serde_defaults_for_theme_and_vertical_tabs() {
+        let legacy_settings = r#"{
+            "default_search_url": "https://www.google.com/search?q={query}",
+            "restore_session": true,
+            "home_url": "about:welcome"
+        }"#;
+        let parsed: BrowserSettings = serde_json::from_str(legacy_settings).unwrap();
+        assert_eq!(parsed.theme_mode, crate::theme::ThemeMode::System);
+        assert!(!parsed.vertical_tabs);
+
+        let legacy_tab = r#"{ "id": 7, "title": "Eski", "url": "https://example.com" }"#;
+        let tab: Tab = serde_json::from_str(legacy_tab).unwrap();
+        assert_eq!(tab.group_id, None);
+        assert!(!tab.audible);
+        assert!(!tab.muted);
+        assert_eq!(tab.favicon_url, None);
+    }
+
+    #[test]
+    fn about_action_theme_and_vertical_tabs_persist_and_render_in_settings() {
+        let guard = TempProfileGuard::new("appearance_actions");
+        let mut browser = guard.browser();
+
+        match browser.plan_navigation("about:action/set-theme/dark") {
+            NavigationTarget::Html { url, html } => {
+                assert_eq!(url, "about:settings");
+                assert!(html.contains("Görünüm"));
+                assert!(html.contains("about:action/set-theme/system"));
+                assert!(html.contains("about:action/set-theme/light"));
+                assert!(html.contains("about:action/set-theme/dark"));
+                assert!(html.contains("about:action/toggle-vertical-tabs"));
+            }
+            NavigationTarget::Url(_) => panic!("about:settings HTML bekleniyordu"),
+        }
+        assert_eq!(
+            browser.profile.data.settings.theme_mode,
+            crate::theme::ThemeMode::Dark
+        );
+
+        let _ = browser.plan_navigation("about:action/set-theme/light");
+        assert_eq!(
+            browser.profile.data.settings.theme_mode,
+            crate::theme::ThemeMode::Light
+        );
+
+        let _ = browser.plan_navigation("about:action/set-theme/system");
+        assert_eq!(
+            browser.profile.data.settings.theme_mode,
+            crate::theme::ThemeMode::System
+        );
+
+        assert!(browser.handle_about_action("about:action/set-theme/hacker").is_none());
+
+        let _ = browser.plan_navigation("about:action/toggle-vertical-tabs");
+        assert!(browser.profile.data.settings.vertical_tabs);
+
+        let reloaded = ProfileStore::load_from_path(guard.path.clone());
+        assert!(reloaded.data.settings.vertical_tabs);
+        assert_eq!(reloaded.data.settings.theme_mode, crate::theme::ThemeMode::System);
+        drop(guard);
     }
 }

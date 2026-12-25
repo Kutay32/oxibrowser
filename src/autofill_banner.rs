@@ -124,6 +124,7 @@ pub fn fit_text_to_width(text: &str, font_size: f32, max_width: f32) -> String {
     fit_text_exact(text, font_size, max_width)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_autofill_banner(
     pixmap: &mut Pixmap,
     width: u32,
@@ -132,40 +133,82 @@ pub fn draw_autofill_banner(
     hovered_hit: Option<AutofillBannerHit>,
     scale: f32,
     logical_width: f32,
+    palette: &crate::theme::ThemePalette,
 ) {
     let by = banner_y * scale;
     let bh = AUTOFILL_BANNER_HEIGHT * scale;
     let w_px = width as f32;
 
-    // Açık teal arka plan (#f0fdfa)
-    let bg = Color::new(240, 253, 250, 255);
+    // Açıkta teal (#f0fdfa), koyuda koyu teal yüzey
+    let (bg, teal, border_bottom, text_color, dismiss_bg, dismiss_hover, dismiss_border, dismiss_fg) =
+        if palette.is_dark {
+            (
+                Color::new(17, 42, 42, 255),
+                Color::new(45, 212, 191, 255),
+                Color::new(19, 78, 74, 255),
+                palette.text_primary,
+                palette.popup_card_bg,
+                palette.popup_hover_bg,
+                palette.popup_border,
+                palette.text_primary,
+            )
+        } else {
+            (
+                Color::new(240, 253, 250, 255),
+                Color::new(15, 118, 110, 255),
+                Color::new(153, 246, 228, 255),
+                Color::new(19, 78, 74, 255),
+                Color::new(255, 255, 255, 255),
+                Color::new(226, 232, 240, 255),
+                Color::new(148, 163, 184, 255),
+                Color::new(51, 65, 85, 255),
+            )
+        };
     fill_solid_rect(pixmap, 0.0, by, w_px, bh, bg);
 
-    // Solda 3px #0f766e vurgu çizgisi
-    let teal = Color::new(15, 118, 110, 255);
+    // Solda 3px vurgu çizgisi
     fill_solid_rect(pixmap, 0.0, by, 3.0 * scale, bh, teal);
 
-    // Altta 1px #99f6e4 ayırıcı
-    let border_bottom = Color::new(153, 246, 228, 255);
+    // Altta 1px ayırıcı
     fill_solid_rect(pixmap, 0.0, by + bh - 1.0 * scale, w_px, 1.0 * scale, border_bottom);
 
-    let (icon_name, icon_color, primary_label, dismiss_label, primary_bg, primary_hover_bg) =
+    let (icon_name, icon_color, primary_label, dismiss_label, primary_bg, primary_hover_bg, primary_fg) =
         match mode {
-            AutofillBannerMode::PromptCredentials { .. } => (
-                "key",
-                teal,
-                "Doldur",
-                "Reddet",
-                teal,
-                Color::new(17, 94, 89, 255), // #115e59
-            ),
+            AutofillBannerMode::PromptCredentials { .. } => {
+                if palette.is_dark {
+                    (
+                        "key",
+                        teal,
+                        "Doldur",
+                        "Reddet",
+                        Color::new(15, 118, 110, 255),
+                        Color::new(13, 148, 136, 255),
+                        Color::WHITE,
+                    )
+                } else {
+                    (
+                        "key",
+                        teal,
+                        "Doldur",
+                        "Reddet",
+                        teal,
+                        Color::new(17, 94, 89, 255),
+                        Color::WHITE,
+                    )
+                }
+            }
             AutofillBannerMode::PromptUnlockVault { .. } => (
                 "lock",
-                Color::new(180, 83, 9, 255), // #b45309
+                if palette.is_dark {
+                    Color::new(251, 191, 36, 255)
+                } else {
+                    Color::new(180, 83, 9, 255)
+                },
                 "Kasayı Aç",
                 "Kapat",
-                Color::new(217, 119, 6, 255), // #d97706
-                Color::new(180, 83, 9, 255),  // #b45309
+                Color::new(217, 119, 6, 255),
+                Color::new(180, 83, 9, 255),
+                Color::WHITE,
             ),
         };
 
@@ -184,7 +227,6 @@ pub fn draw_autofill_banner(
     let font_size_logical = 12.5;
     let raw_msg = format_banner_message(mode);
     let fitted_msg = fit_text_to_width(&raw_msg, font_size_logical, text_max_w_logical);
-    let text_color = Color::new(19, 78, 74, 255); // #134e4a
     let text_y = by + (bh - 16.0 * scale) * 0.5;
     draw_ui_text(
         pixmap,
@@ -216,7 +258,7 @@ pub fn draw_autofill_banner(
         py + (ph - 14.0 * scale) * 0.5,
         pw,
         12.0 * scale,
-        Color::new(255, 255, 255, 255),
+        primary_fg,
         TextAlign::Center,
     );
 
@@ -226,21 +268,12 @@ pub fn draw_autofill_banner(
     let dw = rects.dismiss_w * scale;
     let dh = rects.dismiss_h * scale;
     let d_fill = if hovered_hit == Some(AutofillBannerHit::Dismiss) {
-        Color::new(226, 232, 240, 255) // #e2e8f0
+        dismiss_hover
     } else {
-        Color::new(255, 255, 255, 255)
+        dismiss_bg
     };
     fill_rounded_rect(pixmap, dx, dy, dw, dh, btn_r, d_fill);
-    stroke_rounded_rect(
-        pixmap,
-        dx,
-        dy,
-        dw,
-        dh,
-        btn_r,
-        1.0 * scale,
-        Color::new(148, 163, 184, 255), // #94a3b8
-    );
+    stroke_rounded_rect(pixmap, dx, dy, dw, dh, btn_r, 1.0 * scale, dismiss_border);
     draw_ui_text(
         pixmap,
         dismiss_label,
@@ -248,7 +281,7 @@ pub fn draw_autofill_banner(
         dy + (dh - 14.0 * scale) * 0.5,
         dw,
         12.0 * scale,
-        Color::new(51, 65, 85, 255), // #334155
+        dismiss_fg,
         TextAlign::Center,
     );
 }
@@ -353,6 +386,7 @@ mod tests {
             Some(AutofillBannerHit::PrimaryAction),
             1.0,
             800.0,
+            &crate::theme::ThemePalette::light(),
         );
         let non_transparent = pixmap.data().chunks_exact(4).filter(|p| p[3] > 0).count();
         assert!(
@@ -381,6 +415,7 @@ mod tests {
             Some(AutofillBannerHit::Dismiss),
             1.0,
             800.0,
+            &crate::theme::ThemePalette::dark(),
         );
         let non_transparent = pixmap.data().chunks_exact(4).filter(|p| p[3] > 0).count();
         assert!(

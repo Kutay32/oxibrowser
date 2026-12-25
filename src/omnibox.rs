@@ -188,28 +188,31 @@ pub fn draw_omnibox(
     hovered: Option<usize>,
     scale: f32,
     logical_width: f32,
+    palette: &crate::theme::ThemePalette,
 ) {
     if suggestions.is_empty() {
         return;
     }
     let h = omnibox_height(suggestions.len());
 
-    // Arka plan & alt çizgi
+    // Arka plan & dış çerçeve
     crate::render::fill_solid_rect(
         pixmap,
         0.0,
         bar_y * scale,
         width as f32,
         h * scale,
-        Color::new(255, 255, 255, 255),
+        palette.popup_card_bg,
     );
-    crate::render::fill_solid_rect(
+    crate::render::stroke_rounded_rect(
         pixmap,
-        0.0,
-        (bar_y + h - 1.0) * scale,
-        width as f32,
+        0.5 * scale,
+        (bar_y + 0.5) * scale,
+        (width as f32 - 1.0 * scale).max(0.0),
+        (h - 1.0).max(0.0) * scale,
+        8.0 * scale,
         1.0 * scale,
-        Color::new(218, 220, 224, 255),
+        palette.popup_border,
     );
 
     for (idx, item) in suggestions.iter().enumerate() {
@@ -219,9 +222,9 @@ pub fn draw_omnibox(
 
         if is_selected || is_hovered {
             let bg = if is_selected {
-                Color::new(232, 240, 254, 255)
+                palette.accent_soft
             } else {
-                Color::new(241, 243, 244, 255)
+                palette.popup_hover_bg
             };
             fill_rounded_rect(
                 pixmap,
@@ -236,8 +239,8 @@ pub fn draw_omnibox(
 
         let (icon_name, badge_color) = match item.kind {
             SuggestionKind::Bookmark => ("star", Color::new(249, 171, 0, 255)),
-            SuggestionKind::History => ("history", Color::new(95, 99, 104, 255)),
-            SuggestionKind::InternalPage => ("settings", Color::new(26, 115, 232, 255)),
+            SuggestionKind::History => ("history", palette.icon_muted),
+            SuggestionKind::InternalPage => ("settings", palette.accent),
         };
         crate::icons::draw_icon(
             pixmap,
@@ -262,7 +265,7 @@ pub fn draw_omnibox(
             (row_y + 7.0) * scale,
             max_title_w * scale,
             12.0 * scale,
-            Color::new(32, 33, 36, 255),
+            palette.text_primary,
             TextAlign::Left,
         );
 
@@ -275,7 +278,7 @@ pub fn draw_omnibox(
             (row_y + 7.0) * scale,
             url_max_w * scale,
             11.5 * scale,
-            Color::new(26, 115, 232, 255),
+            palette.accent,
             TextAlign::Left,
         );
     }

@@ -3,6 +3,8 @@ use crate::browser::{Browser, CookieItem, NavigationTarget, DEFAULT_ZOOM_PERCENT
 use crate::chrome_menu::{
     self, MenuAction, MenuPopupState, BOOKMARKS_BAR_HEIGHT, POPUP_MENU_HEIGHT, POPUP_MENU_WIDTH,
 };
+use crate::command_palette::{self, CommandAction, CommandItem, PALETTE_MAX_ITEMS, PALETTE_WIDTH};
+use crate::favicon_cache::{self, FaviconCache, MAX_FAVICON_BYTES};
 use crate::find_bar::{self, FindBarHit, FindBarState, FIND_BAR_HEIGHT};
 use crate::icons;
 use crate::input::{
@@ -12,6 +14,10 @@ use crate::omnibox::{self, OmniboxSuggestion};
 use crate::render::{fill_rounded_rect, fill_rounded_rect_top, fit_text_exact, stroke_rounded_rect};
 use crate::shield::NavigationDecision;
 use crate::tab_drag::{self, TabDragState};
+use crate::tab_groups::{
+    self, EaseAnim, SplitViewState, TabGroupColor, TabGroupRegistry, VERTICAL_SIDEBAR_WIDTH,
+};
+use crate::theme::ThemePalette;
 use crate::types::{Color, TextAlign};
 use serde::Deserialize;
 use softbuffer::Surface;
@@ -182,6 +188,24 @@ impl BrowserUI {
             menu_needs_open: false,
             menu_needs_redraw: false,
             menu_closed_at: None,
+            omnibox_window: None,
+            omnibox_surface: None,
+            omnibox_pixmap: None,
+            omnibox_popup_open: false,
+            omnibox_needs_open: false,
+            omnibox_needs_redraw: false,
+            omnibox_cursor_pos: PhysicalPosition::new(-1.0, -1.0),
+            palette_open: false,
+            palette_query: String::new(),
+            palette_items: Vec::new(),
+            palette_selected: None,
+            palette_window: None,
+            palette_surface: None,
+            palette_pixmap: None,
+            palette_needs_open: false,
+            palette_needs_redraw: false,
+            palette_cursor_pos: PhysicalPosition::new(-1.0, -1.0),
+            palette_closed_at: None,
             omnibox_suggestions: Vec::new(),
             omnibox_selected: None,
             hovered_omnibox_row: None,
@@ -207,6 +231,20 @@ impl BrowserUI {
             pending_start_searches: Arc::new(Mutex::new(Vec::new())),
             pending_pick_download_dir: Arc::new(Mutex::new(false)),
             pending_html_fullscreen: Arc::new(Mutex::new(None)),
+            pending_favicon_requests: Arc::new(Mutex::new(Vec::new())),
+            pending_favicon_results: Arc::new(Mutex::new(Vec::new())),
+            pending_favicon_hosts: HashSet::new(),
+            favicon_cache: FaviconCache::new(),
+            pending_media_audio: Arc::new(Mutex::new(Vec::new())),
+            last_applied_dark_mode: None,
+            tab_groups: TabGroupRegistry::default(),
+            split_view: SplitViewState::default(),
+            split_dragging: false,
+            sidebar_scroll_y: 0.0,
+            sidebar_anim: EaseAnim::new(0.0, 0.0, 0.0),
+            hovered_vertical_tab: None,
+            hovered_vertical_close: None,
+            hovered_mute_tab: None,
             last_window_title: String::new(),
             last_titlebar_click: None,
             anim_last_frame: None,
@@ -261,6 +299,24 @@ struct BrowserApp {
     menu_needs_open: bool,
     menu_needs_redraw: bool,
     menu_closed_at: Option<Instant>,
+    omnibox_window: Option<Arc<Window>>,
+    omnibox_surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    omnibox_pixmap: Option<Pixmap>,
+    omnibox_popup_open: bool,
+    omnibox_needs_open: bool,
+    omnibox_needs_redraw: bool,
+    omnibox_cursor_pos: PhysicalPosition<f64>,
+    palette_open: bool,
+    palette_query: String,
+    palette_items: Vec<CommandItem>,
+    palette_selected: Option<usize>,
+    palette_window: Option<Arc<Window>>,
+    palette_surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    palette_pixmap: Option<Pixmap>,
+    palette_needs_open: bool,
+    palette_needs_redraw: bool,
+    palette_cursor_pos: PhysicalPosition<f64>,
+    palette_closed_at: Option<Instant>,
     omnibox_suggestions: Vec<OmniboxSuggestion>,
     omnibox_selected: Option<usize>,
     hovered_omnibox_row: Option<usize>,
@@ -286,6 +342,20 @@ struct BrowserApp {
     pending_start_searches: Arc<Mutex<Vec<String>>>,
     pending_pick_download_dir: Arc<Mutex<bool>>,
     pending_html_fullscreen: Arc<Mutex<Option<(u32, bool)>>>,
+    pending_favicon_requests: Arc<Mutex<Vec<(u32, String)>>>,
+    pending_favicon_results: Arc<Mutex<Vec<(String, Option<Arc<Pixmap>>)>>>,
+    pending_favicon_hosts: HashSet<String>,
+    favicon_cache: FaviconCache,
+    pending_media_audio: Arc<Mutex<Vec<(u32, bool)>>>,
+    last_applied_dark_mode: Option<bool>,
+    tab_groups: TabGroupRegistry,
+    split_view: SplitViewState,
+    split_dragging: bool,
+    sidebar_scroll_y: f32,
+    sidebar_anim: EaseAnim,
+    hovered_vertical_tab: Option<usize>,
+    hovered_vertical_close: Option<usize>,
+    hovered_mute_tab: Option<usize>,
     last_window_title: String,
     last_titlebar_click: Option<(Instant, f32, f32)>,
     anim_last_frame: Option<Instant>,
@@ -399,6 +469,7 @@ struct BrowserIpcMessage {
     blocked_requests: Option<u64>,
     blocked_cookies: Option<u64>,
     fullscreen: Option<bool>,
+    audible: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -426,14 +497,24 @@ struct ChromeSnapshot {
     bookmarks_bar_open: bool,
     bookmarks: Vec<crate::browser::Bookmark>,
     is_maximized: bool,
+    theme_mode: crate::theme::ThemeMode,
+    vertical_tabs: bool,
+    split_view_active: bool,
+    active_download_count: usize,
+    has_downloads: bool,
 }
 
 #[derive(Clone)]
 struct TabInfo {
+    id: u32,
     title: String,
+    host: String,
     loading: bool,
     incognito: bool,
     pinned: bool,
+    group_id: Option<u32>,
+    audible: bool,
+    muted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -461,12 +542,11 @@ impl ChromeLayerLayout {
             0.0
         };
         let menu_y = bookmarks_bar_y + bookmarks_h;
-        // Açılır menü bağımsız floating popup penceresinde çizildiği için web alanını kaydırmaz.
-        let _ = menu_open;
+        // Açılır menü ve Omnibox önerileri bağımsız floating popup pencerelerinde çizildiği için web alanını kaydırmaz.
+        let _ = (menu_open, omnibox_count);
         let menu_h = 0.0;
         let omnibox_y = menu_y + menu_h;
-        let omnibox_h = omnibox::omnibox_height(omnibox_count);
-        let find_bar_y = omnibox_y + omnibox_h;
+        let find_bar_y = omnibox_y;
         let find_h = if find_bar_open { FIND_BAR_HEIGHT } else { 0.0 };
         let banner_y = find_bar_y + find_h;
         let banner_h = if banner_open {
@@ -504,7 +584,17 @@ impl ApplicationHandler for BrowserApp {
             .create_window(window_attrs)
             .expect("Pencere oluşturulamadı");
         window.set_ime_allowed(true);
-        crate::win_focus::apply_win11_frameless_style(&window);
+        let initial_palette = self.active_palette();
+        crate::win_focus::apply_win11_frameless_style_themed(&window, initial_palette.is_dark);
+        self.last_applied_dark_mode = Some(initial_palette.is_dark);
+        crate::win_focus::install_win11_nchittest_subclass(&window);
+
+        let initial_sidebar_w = if self.lock_browser().profile.data.settings.vertical_tabs {
+            VERTICAL_SIDEBAR_WIDTH
+        } else {
+            0.0
+        };
+        self.sidebar_anim = EaseAnim::new(initial_sidebar_w, initial_sidebar_w, 0.0);
 
         let window = Arc::new(window);
 
@@ -526,6 +616,7 @@ impl ApplicationHandler for BrowserApp {
             p.fill(tiny_skia::Color::WHITE);
         }
         self.needs_redraw = true;
+        self.sync_nchittest_geometry();
         self.sync_webviews();
         window.request_redraw();
     }
@@ -540,9 +631,19 @@ impl ApplicationHandler for BrowserApp {
             self.handle_menu_window_event(event_loop, event);
             return;
         }
+        if self.omnibox_window.as_ref().map(|w| w.id()) == Some(window_id) {
+            self.handle_omnibox_window_event(event);
+            return;
+        }
+        if self.palette_window.as_ref().map(|w| w.id()) == Some(window_id) {
+            self.handle_palette_window_event(event);
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.close_menu_popup(false);
+                self.close_omnibox_popup();
+                self.close_palette_popup(false);
                 if let Ok(mut browser) = self.ui.lock() {
                     browser.persist_session();
                     if let Err(err) = browser.profile.flush() {
@@ -559,10 +660,22 @@ impl ApplicationHandler for BrowserApp {
                 if self.menu_open {
                     self.close_menu_popup(false);
                 }
+                if self.omnibox_popup_open {
+                    self.close_omnibox_popup();
+                }
+                if self.palette_open {
+                    self.close_palette_popup(false);
+                }
             }
             WindowEvent::Resized(size) => {
                 if self.menu_open {
                     self.close_menu_popup(false);
+                }
+                if self.omnibox_popup_open {
+                    self.close_omnibox_popup();
+                }
+                if self.palette_open {
+                    self.close_palette_popup(false);
                 }
                 if let Some(ref window) = self.window {
                     self.is_maximized = window.is_maximized();
@@ -582,6 +695,7 @@ impl ApplicationHandler for BrowserApp {
                             NonZeroU32::new(size.height).unwrap(),
                         );
                     }
+                    self.sync_nchittest_geometry();
                     self.update_webview_bounds();
                     self.request_redraw();
                 }
@@ -597,6 +711,9 @@ impl ApplicationHandler for BrowserApp {
                 let prev_hovered_omnibox = self.hovered_omnibox_row;
                 let prev_hovered_bookmark = self.hovered_bookmark_url.clone();
                 let prev_hovered_autofill = self.hovered_autofill_btn;
+                let prev_hovered_vtab = self.hovered_vertical_tab;
+                let prev_hovered_vclose = self.hovered_vertical_close;
+                let prev_hovered_mute = self.hovered_mute_tab;
                 self.cursor_pos = position;
                 let (logical_width, logical_height) = self
                     .window
@@ -615,8 +732,19 @@ impl ApplicationHandler for BrowserApp {
                 let logical_mx = self.cursor_pos.x as f32 / self.scale_factor as f32;
                 let logical_my = self.cursor_pos.y as f32 / self.scale_factor as f32;
 
+                // Split view divider drag
+                if self.split_dragging && self.mouse_down {
+                    let sidebar_w = self.current_sidebar_width();
+                    let usable_w = (logical_width - sidebar_w - 4.0).max(1.0);
+                    let new_ratio = (logical_mx - sidebar_w) / usable_w;
+                    self.split_view.set_ratio(new_ratio);
+                    self.update_webview_bounds();
+                    self.request_redraw();
+                    return;
+                }
+
                 // Update tab hover & snapshot bookmarks
-                let (tab_count, active_idx, bookmarks_bar_open, bookmarks) = {
+                let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags) = {
                     let browser = self.lock_browser();
                     (
                         browser.tabs.len(),
@@ -635,6 +763,10 @@ impl ApplicationHandler for BrowserApp {
                         } else {
                             Vec::new()
                         },
+                        browser.profile.data.settings.vertical_tabs,
+                        browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                        browser.active_tab_id(),
+                        browser.tabs.iter().map(|t| t.audible || t.muted).collect::<Vec<_>>(),
                     )
                 };
                 let layout = ChromeLayerLayout::compute(
@@ -644,62 +776,115 @@ impl ApplicationHandler for BrowserApp {
                     self.find_bar.open,
                     self.active_autofill_banner.is_some(),
                 );
-                // Sekme sürükle-bırak ile canlı yeniden sıralama
-                if let Some(mut drag) = self.tab_drag {
-                    if self.mouse_down {
-                        drag.update(logical_mx);
-                        let (slots, _) = tab_drag::compute_tab_slots(
-                            tab_count,
-                            logical_width,
-                            CAPTION_AREA_WIDTH + 44.0,
-                        );
-                        let moved = {
-                            let mut browser = self.lock_browser();
-                            if let Some(cur_idx) =
-                                browser.tabs.iter().position(|t| t.id == drag.tab_id)
-                            {
-                                let pinned_flags: Vec<bool> =
-                                    browser.tabs.iter().map(|t| t.pinned).collect();
-                                if let Some(target_idx) =
-                                    drag.target_index(cur_idx, &slots, &pinned_flags)
+                let sidebar_w = self.current_sidebar_width();
+                // Sekme sürükle-bırak ile canlı yeniden sıralama (yatay sekme şeridinde)
+                if !vertical_tabs {
+                    if let Some(mut drag) = self.tab_drag {
+                        if self.mouse_down {
+                            drag.update(logical_mx);
+                            let (slots, _) = tab_drag::compute_tab_slots(
+                                tab_count,
+                                logical_width,
+                                CAPTION_AREA_WIDTH + 44.0,
+                            );
+                            let moved = {
+                                let mut browser = self.lock_browser();
+                                if let Some(cur_idx) =
+                                    browser.tabs.iter().position(|t| t.id == drag.tab_id)
                                 {
-                                    if browser.move_tab(cur_idx, target_idx) {
-                                        if let Some(new_slot) =
-                                            slots.iter().find(|s| s.index == target_idx)
-                                        {
-                                            drag.rebase_to(new_slot.center_x());
+                                    let pinned_flags: Vec<bool> =
+                                        browser.tabs.iter().map(|t| t.pinned).collect();
+                                    if let Some(target_idx) =
+                                        drag.target_index(cur_idx, &slots, &pinned_flags)
+                                    {
+                                        if browser.move_tab(cur_idx, target_idx) {
+                                            if let Some(new_slot) =
+                                                slots.iter().find(|s| s.index == target_idx)
+                                            {
+                                                drag.rebase_to(new_slot.center_x());
+                                            }
+                                            true
+                                        } else {
+                                            false
                                         }
-                                        true
                                     } else {
                                         false
                                     }
                                 } else {
                                     false
                                 }
-                            } else {
-                                false
+                            };
+                            self.tab_drag = Some(drag);
+                            if drag.dragging || moved {
+                                self.request_redraw();
+                                return;
                             }
-                        };
-                        self.tab_drag = Some(drag);
-                        if drag.dragging || moved {
-                            self.request_redraw();
-                            return;
+                        } else {
+                            self.tab_drag = None;
                         }
-                    } else {
-                        self.tab_drag = None;
                     }
                 }
 
-                self.hovered_tab_index = hit_test_tab(
-                    logical_mx,
-                    logical_my,
-                    tab_count,
-                    active_idx,
-                    logical_width,
-                );
+                self.hovered_tab_index = if vertical_tabs {
+                    None
+                } else {
+                    hit_test_tab(
+                        logical_mx,
+                        logical_my,
+                        tab_count,
+                        active_idx,
+                        logical_width,
+                    )
+                };
+
+                // Horizontal tab mute icon hover
+                self.hovered_mute_tab = if !vertical_tabs {
+                    let (slots, _) = tab_drag::compute_tab_slots(
+                        tab_count,
+                        logical_width,
+                        CAPTION_AREA_WIDTH + 44.0,
+                    );
+                    slots.iter().find_map(|s| {
+                        let has_audio = tab_audio_flags.get(s.index).copied().unwrap_or(false);
+                        if !has_audio {
+                            return None;
+                        }
+                        let mute_x = s.close_x - 18.0;
+                        let mute_y = s.close_y;
+                        (logical_mx >= mute_x
+                            && logical_mx < mute_x + 16.0
+                            && logical_my >= mute_y
+                            && logical_my < mute_y + 16.0)
+                            .then_some(s.index)
+                    })
+                } else {
+                    None
+                };
+
+                // Vertical sidebar hover
+                self.hovered_vertical_tab = None;
+                self.hovered_vertical_close = None;
+                if vertical_tabs && sidebar_w > 40.0 && logical_mx < sidebar_w && logical_my >= layout.top_chrome_height {
+                    let visible = self.tab_groups.visible_tab_indices(&tab_ids, active_tab_id);
+                    let list_top = layout.top_chrome_height + 42.0;
+                    let list_h = (logical_height - list_top).max(0.0);
+                    let vslots = tab_groups::compute_vertical_tab_slots(
+                        visible.len(),
+                        sidebar_w,
+                        list_top,
+                        list_h,
+                        self.sidebar_scroll_y,
+                    );
+                    if let Some(vis_idx) = tab_groups::hit_test_vertical_close(logical_mx, logical_my, &vslots) {
+                        self.hovered_vertical_close = visible.get(vis_idx).copied();
+                    }
+                    if let Some(vis_idx) = tab_groups::hit_test_vertical_tab(logical_mx, logical_my, &vslots) {
+                        self.hovered_vertical_tab = visible.get(vis_idx).copied();
+                    }
+                }
 
                 // Update toolbar & tab-strip control hover
-                let hit = hit_test_at(
+                let mut hit = hit_test_at(
                     logical_mx,
                     logical_my,
                     logical_width,
@@ -708,6 +893,9 @@ impl ApplicationHandler for BrowserApp {
                     self.find_bar.open,
                     layout.find_bar_y,
                 );
+                if vertical_tabs && matches!(hit, Some(ChromeHit::NewTab | ChromeHit::CloseTab(_))) {
+                    hit = None;
+                }
                 self.hovered_toolbar_btn = hit;
                 self.hovered_close_tab = match hit {
                     Some(ChromeHit::CloseTab(idx)) => Some(idx),
@@ -715,7 +903,7 @@ impl ApplicationHandler for BrowserApp {
                 };
                 self.hovered_new_tab = hit == Some(ChromeHit::NewTab);
 
-                // Bookmarks bar / 3-Dot menu / Omnibox hover
+                // Bookmarks bar hover
                 self.hovered_bookmark_url = if bookmarks_bar_open {
                     chrome_menu::hit_test_bookmarks_bar(
                         logical_mx,
@@ -727,17 +915,7 @@ impl ApplicationHandler for BrowserApp {
                 } else {
                     None
                 };
-                self.hovered_omnibox_row = if !self.omnibox_suggestions.is_empty() {
-                    omnibox::hit_test(
-                        logical_mx,
-                        logical_my,
-                        layout.omnibox_y,
-                        logical_width,
-                        self.omnibox_suggestions.len(),
-                    )
-                } else {
-                    None
-                };
+                self.hovered_omnibox_row = None;
 
                 // Update autofill banner button hover
                 self.hovered_autofill_btn = if self.active_autofill_banner.is_some() {
@@ -750,6 +928,16 @@ impl ApplicationHandler for BrowserApp {
                 } else {
                     None
                 };
+
+                let over_split_divider = self
+                    .split_view
+                    .compute_split_bounds(logical_width, logical_height, layout.top_chrome_height, sidebar_w)
+                    .map(|(_, _, div_x)| {
+                        logical_my >= layout.top_chrome_height
+                            && logical_mx >= div_x - 3.0
+                            && logical_mx <= div_x + 7.0
+                    })
+                    .unwrap_or(false);
 
                 // Update native cursor icon
                 if let Some(ref window) = self.window {
@@ -770,13 +958,16 @@ impl ApplicationHandler for BrowserApp {
                             ResizeDirection::South => CursorIcon::SResize,
                             ResizeDirection::SouthEast => CursorIcon::SeResize,
                         }
+                    } else if over_split_divider {
+                        CursorIcon::EwResize
                     } else if matches!(hit, Some(ChromeHit::UrlBar | ChromeHit::FindInput)) {
                         CursorIcon::Text
                     } else if hit.is_some()
                         || self.hovered_tab_index.is_some()
                         || self.hovered_bookmark_url.is_some()
-                        || self.hovered_omnibox_row.is_some()
                         || self.hovered_autofill_btn.is_some()
+                        || self.hovered_vertical_tab.is_some()
+                        || self.hovered_mute_tab.is_some()
                     {
                         CursorIcon::Pointer
                     } else {
@@ -792,6 +983,9 @@ impl ApplicationHandler for BrowserApp {
                     || self.hovered_omnibox_row != prev_hovered_omnibox
                     || self.hovered_bookmark_url != prev_hovered_bookmark
                     || self.hovered_autofill_btn != prev_hovered_autofill
+                    || self.hovered_vertical_tab != prev_hovered_vtab
+                    || self.hovered_vertical_close != prev_hovered_vclose
+                    || self.hovered_mute_tab != prev_hovered_mute
                 {
                     self.request_redraw();
                 }
@@ -826,38 +1020,72 @@ impl ApplicationHandler for BrowserApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let logical_mx = self.cursor_pos.x as f32 / self.scale_factor as f32;
                 let logical_my = self.cursor_pos.y as f32 / self.scale_factor as f32;
-                if logical_my < self.top_chrome_height() {
-                    return;
-                }
                 let scroll_delta: f32 = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 40.0,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / self.scale_factor as f32,
                 };
+                let sidebar_w = self.current_sidebar_width();
+                let top_chrome = self.top_chrome_height();
+                if sidebar_w > 40.0 && logical_mx < sidebar_w && logical_my >= top_chrome {
+                    self.sidebar_scroll_y = (self.sidebar_scroll_y - scroll_delta).max(0.0);
+                    self.request_redraw();
+                    return;
+                }
+                if logical_my < top_chrome {
+                    return;
+                }
                 self.smooth_scroll_by(-scroll_delta);
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                // Orta-tık ile sekme kapatma
+                // Orta-tık ile sekme kapatma (yatay ve dikey kenar çubuğu)
                 if button == MouseButton::Middle && state == ElementState::Pressed {
                     let scale = self.scale_factor as f32;
-                    let logical_width = self
+                    let (logical_width, logical_height) = self
                         .window
                         .as_ref()
-                        .map(|w| w.inner_size().width)
-                        .unwrap_or(1024) as f32
-                        / scale;
+                        .map(|w| {
+                            let s = w.inner_size();
+                            (s.width as f32 / scale, s.height as f32 / scale)
+                        })
+                        .unwrap_or((1024.0, 768.0));
                     let logical_mx = self.cursor_pos.x as f32 / scale;
                     let logical_my = self.cursor_pos.y as f32 / scale;
+                    let sidebar_w = self.current_sidebar_width();
+                    let top_chrome = self.top_chrome_height();
                     let target_id = {
                         let browser = self.lock_browser();
-                        hit_test_tab(
-                            logical_mx,
-                            logical_my,
-                            browser.tabs.len(),
-                            browser.active_tab,
-                            logical_width,
-                        )
-                        .and_then(|idx| browser.tabs.get(idx).map(|t| t.id))
+                        if browser.profile.data.settings.vertical_tabs
+                            && sidebar_w > 40.0
+                            && logical_mx < sidebar_w
+                            && logical_my >= top_chrome
+                        {
+                            let tab_ids: Vec<u32> = browser.tabs.iter().map(|t| t.id).collect();
+                            let visible = self.tab_groups.visible_tab_indices(&tab_ids, browser.active_tab_id());
+                            let list_top = top_chrome + 42.0;
+                            let vslots = tab_groups::compute_vertical_tab_slots(
+                                visible.len(),
+                                sidebar_w,
+                                list_top,
+                                (logical_height - list_top).max(0.0),
+                                self.sidebar_scroll_y,
+                            );
+                            tab_groups::hit_test_vertical_tab(logical_mx, logical_my, &vslots)
+                                .and_then(|vis| visible.get(vis).copied())
+                                .and_then(|idx| browser.tabs.get(idx).map(|t| t.id))
+                        } else if !browser.profile.data.settings.vertical_tabs {
+                            hit_test_tab(
+                                logical_mx,
+                                logical_my,
+                                browser.tabs.len(),
+                                browser.active_tab,
+                                logical_width,
+                            )
+                            .and_then(|idx| browser.tabs.get(idx).map(|t| t.id))
+                        } else {
+                            None
+                        }
                     };
                     if let Some(id) = target_id {
                         self.close_tab(id);
@@ -897,7 +1125,7 @@ impl ApplicationHandler for BrowserApp {
                         }
                         return;
                     }
-                    let (tab_count, active_idx, bookmarks_bar_open, bookmarks) = {
+                    let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags) = {
                         let browser = self.lock_browser();
                         (
                             browser.tabs.len(),
@@ -916,6 +1144,10 @@ impl ApplicationHandler for BrowserApp {
                             } else {
                                 Vec::new()
                             },
+                            browser.profile.data.settings.vertical_tabs,
+                            browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                            browser.active_tab_id(),
+                            browser.tabs.iter().map(|t| t.audible || t.muted).collect::<Vec<_>>(),
                         )
                     };
                     let layout = ChromeLayerLayout::compute(
@@ -925,27 +1157,71 @@ impl ApplicationHandler for BrowserApp {
                         self.find_bar.open,
                         self.active_autofill_banner.is_some(),
                     );
+                    let sidebar_w = self.current_sidebar_width();
 
-                    // Omnibox suggestion click
-                    if !self.omnibox_suggestions.is_empty() {
-                        if let Some(row) = omnibox::hit_test(
-                            logical_mx,
-                            logical_my,
-                            layout.omnibox_y,
-                            logical_width,
-                            self.omnibox_suggestions.len(),
-                        ) {
-                            if let Some(url) =
-                                self.omnibox_suggestions.get(row).map(|s| s.url.clone())
-                            {
-                                self.focus_target = FocusTarget::WebPage;
-                                self.url_input.anchor = None;
-                                self.close_omnibox();
-                                self.navigate_active(&url);
-                                self.focus_active_webview();
+                    // Split view divider click start
+                    if let Some((_, _, div_x)) = self.split_view.compute_split_bounds(
+                        logical_width,
+                        logical_height,
+                        layout.top_chrome_height,
+                        sidebar_w,
+                    ) {
+                        if logical_my >= layout.top_chrome_height
+                            && logical_mx >= div_x - 3.0
+                            && logical_mx <= div_x + 7.0
+                        {
+                            self.split_dragging = true;
+                            return;
+                        }
+                    }
+
+                    // Vertical sidebar click handling
+                    if vertical_tabs && sidebar_w > 40.0 && logical_mx < sidebar_w && logical_my >= layout.top_chrome_height {
+                        let new_btn_y = layout.top_chrome_height + 6.0;
+                        if logical_my >= new_btn_y && logical_my < new_btn_y + 30.0 && logical_mx >= 6.0 && logical_mx < sidebar_w - 6.0 {
+                            let url = self.lock_browser().new_tab_target_url();
+                            self.create_tab(&url);
+                            return;
+                        }
+                        let visible = self.tab_groups.visible_tab_indices(&tab_ids, active_tab_id);
+                        let list_top = layout.top_chrome_height + 42.0;
+                        let list_h = (logical_height - list_top).max(0.0);
+                        let vslots = tab_groups::compute_vertical_tab_slots(
+                            visible.len(),
+                            sidebar_w,
+                            list_top,
+                            list_h,
+                            self.sidebar_scroll_y,
+                        );
+                        if let Some(vis_idx) = tab_groups::hit_test_vertical_close(logical_mx, logical_my, &vslots) {
+                            if let Some(&tab_id) = visible.get(vis_idx).and_then(|&ti| tab_ids.get(ti)) {
+                                self.close_tab(tab_id);
                                 return;
                             }
                         }
+                        if let Some(vis_idx) = tab_groups::hit_test_vertical_tab(logical_mx, logical_my, &vslots) {
+                            if let (Some(&tab_idx), Some(slot)) = (visible.get(vis_idx), vslots.get(vis_idx)) {
+                                if let Some(&tab_id) = tab_ids.get(tab_idx) {
+                                    // Group pill click toggles group collapse
+                                    if logical_mx < slot.x + 12.0 {
+                                        if let Some(gid) = self.tab_groups.group_for_tab(tab_id).map(|g| g.id) {
+                                            self.tab_groups.toggle_collapse(gid);
+                                            self.request_redraw();
+                                            return;
+                                        }
+                                    }
+                                    // Mute icon click toggles tab mute
+                                    let has_audio = tab_audio_flags.get(tab_idx).copied().unwrap_or(false);
+                                    if has_audio && logical_mx >= slot.close_x - 24.0 && logical_mx < slot.close_x - 6.0 {
+                                        self.toggle_tab_mute(tab_id);
+                                        return;
+                                    }
+                                    self.switch_to_tab_by_id(tab_id);
+                                    return;
+                                }
+                            }
+                        }
+                        return;
                     }
 
                     // Bookmarks Bar click
@@ -988,7 +1264,7 @@ impl ApplicationHandler for BrowserApp {
                             }
                         })
                     });
-                    let hit = banner_hit.or_else(|| {
+                    let mut hit = banner_hit.or_else(|| {
                         hit_test_at(
                             logical_mx,
                             logical_my,
@@ -999,6 +1275,9 @@ impl ApplicationHandler for BrowserApp {
                             layout.find_bar_y,
                         )
                     });
+                    if vertical_tabs && matches!(hit, Some(ChromeHit::NewTab | ChromeHit::CloseTab(_))) {
+                        hit = None;
+                    }
                     log::debug!(
                         "MouseInput logical=({:.1},{:.1}) width={:.1} tabs={} active={} hit={:?}",
                         logical_mx,
@@ -1190,14 +1469,44 @@ impl ApplicationHandler for BrowserApp {
                             self.navigate_active("about:vault");
                         }
                         _ => {
+                            // Check if clicking mute icon on an audible/muted horizontal tab
+                            if !vertical_tabs {
+                                let (slots, _) = tab_drag::compute_tab_slots(
+                                    tab_count,
+                                    logical_width,
+                                    CAPTION_AREA_WIDTH + 44.0,
+                                );
+                                if let Some(mute_idx) = slots.iter().find_map(|s| {
+                                    let has_audio = tab_audio_flags.get(s.index).copied().unwrap_or(false);
+                                    if !has_audio {
+                                        return None;
+                                    }
+                                    let mute_x = s.close_x - 18.0;
+                                    let mute_y = s.close_y;
+                                    (logical_mx >= mute_x
+                                        && logical_mx < mute_x + 16.0
+                                        && logical_my >= mute_y
+                                        && logical_my < mute_y + 16.0)
+                                        .then_some(s.index)
+                                }) {
+                                    if let Some(&tab_id) = tab_ids.get(mute_idx) {
+                                        self.toggle_tab_mute(tab_id);
+                                        return;
+                                    }
+                                }
+                            }
                             // Check if clicking on a tab for switching
-                            let clicked_tab = hit_test_tab(
-                                logical_mx,
-                                logical_my,
-                                tab_count,
-                                active_idx,
-                                logical_width,
-                            );
+                            let clicked_tab = if vertical_tabs {
+                                None
+                            } else {
+                                hit_test_tab(
+                                    logical_mx,
+                                    logical_my,
+                                    tab_count,
+                                    active_idx,
+                                    logical_width,
+                                )
+                            };
                             if let Some(tab_idx) = clicked_tab {
                                 let tab_id = {
                                     let browser = self.lock_browser();
@@ -1211,7 +1520,7 @@ impl ApplicationHandler for BrowserApp {
                                 logical_mx,
                                 logical_my,
                                 logical_width,
-                                tab_count,
+                                if vertical_tabs { 0 } else { tab_count },
                                 active_idx,
                             ) {
                                 let now = Instant::now();
@@ -1282,6 +1591,7 @@ impl ApplicationHandler for BrowserApp {
                     }
                 } else {
                     self.mouse_down = false;
+                    self.split_dragging = false;
                     self.tab_drag = None;
                     self.request_redraw();
                 }
@@ -1348,6 +1658,7 @@ impl ApplicationHandler for BrowserApp {
                                         Some(idx) => (idx + 1) % len,
                                         None => 0,
                                     });
+                                    self.omnibox_needs_redraw = true;
                                     self.request_redraw();
                                     return;
                                 }
@@ -1357,6 +1668,7 @@ impl ApplicationHandler for BrowserApp {
                                         Some(0) | None => len - 1,
                                         Some(idx) => idx - 1,
                                     });
+                                    self.omnibox_needs_redraw = true;
                                     self.request_redraw();
                                     return;
                                 }
@@ -1524,8 +1836,14 @@ impl ApplicationHandler for BrowserApp {
                         PhysicalKey::Code(KeyCode::KeyP) if primary && is_shift => {
                             self.navigate_active("about:passwords");
                         }
+                        PhysicalKey::Code(KeyCode::KeyK) if primary && !is_shift && !is_alt => {
+                            self.toggle_command_palette();
+                        }
+                        PhysicalKey::Code(KeyCode::KeyV) if primary && is_shift && !is_alt => {
+                            self.toggle_vertical_tabs();
+                        }
                         PhysicalKey::Code(KeyCode::KeyS) if primary && is_shift => {
-                            self.navigate_active("about:sync");
+                            self.toggle_split_view();
                         }
                         PhysicalKey::Code(KeyCode::KeyE) if primary && is_shift => {
                             self.navigate_active("about:extensions");
@@ -1641,6 +1959,26 @@ impl ApplicationHandler for BrowserApp {
                 w.request_redraw();
             }
         }
+        if self.omnibox_needs_open {
+            self.omnibox_needs_open = false;
+            self.open_omnibox_popup(event_loop);
+        }
+        if self.omnibox_needs_redraw {
+            self.omnibox_needs_redraw = false;
+            if let Some(ref w) = self.omnibox_window {
+                w.request_redraw();
+            }
+        }
+        if self.palette_needs_open {
+            self.palette_needs_open = false;
+            self.open_palette_popup(event_loop);
+        }
+        if self.palette_needs_redraw {
+            self.palette_needs_redraw = false;
+            if let Some(ref w) = self.palette_window {
+                w.request_redraw();
+            }
+        }
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
         self.drain_pending_https_upgrades();
@@ -1649,6 +1987,8 @@ impl ApplicationHandler for BrowserApp {
         self.drain_pending_html_fullscreen();
         self.drain_pending_vault_actions();
         self.drain_pending_copy_texts();
+        self.drain_pending_favicon_events();
+        self.drain_pending_media_audio();
         self.poll_ubol_background_tasks();
         let auto_locked = {
             let mut browser = self.lock_browser();
@@ -1709,7 +2049,8 @@ impl ApplicationHandler for BrowserApp {
         let close_hovered = self.hovered_toolbar_btn == Some(ChromeHit::WinClose);
         let close_hover_target = if close_hovered { 1.0 } else { 0.0 };
         let close_hover_animating = (self.close_hover_alpha - close_hover_target).abs() > 0.01;
-        if self.needs_redraw || self.scroll_animating || browser_loading || close_hover_animating {
+        let sidebar_animating = self.sidebar_anim.elapsed < self.sidebar_anim.duration;
+        if self.needs_redraw || self.scroll_animating || browser_loading || close_hover_animating || sidebar_animating {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -1723,6 +2064,211 @@ impl BrowserApp {
     fn lock_browser(&self) -> std::sync::MutexGuard<'_, Browser> {
         self.ui.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    fn active_palette(&self) -> ThemePalette {
+        let browser = self.lock_browser();
+        let mode = browser.profile.data.settings.theme_mode;
+        let incognito = browser
+            .active_tab()
+            .map(|t| t.incognito)
+            .unwrap_or(false);
+        ThemePalette::resolve(mode, incognito)
+    }
+
+    fn apply_themed_window_style_if_changed(&mut self, palette: &ThemePalette) {
+        if self.last_applied_dark_mode != Some(palette.is_dark) {
+            if let Some(ref window) = self.window {
+                crate::win_focus::apply_win11_frameless_style_themed(window, palette.is_dark);
+            }
+            if let Some(ref popup) = self.menu_window {
+                crate::win_focus::apply_win11_frameless_style_themed(popup, palette.is_dark);
+            }
+            if let Some(ref popup) = self.palette_window {
+                crate::win_focus::apply_win11_frameless_style_themed(popup, palette.is_dark);
+            }
+            self.last_applied_dark_mode = Some(palette.is_dark);
+        }
+    }
+
+    fn current_sidebar_width(&self) -> f32 {
+        if self.fullscreen.is_active() {
+            return 0.0;
+        }
+        self.sidebar_anim.value().clamp(0.0, VERTICAL_SIDEBAR_WIDTH)
+    }
+
+    fn sync_nchittest_geometry(&self) {
+        let Some(ref window) = self.window else {
+            return;
+        };
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        if size.width == 0 || size.height == 0 || !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let logical_w = size.width as f32 / scale;
+        let (tab_count, vertical_tabs) = {
+            let browser = self.lock_browser();
+            (browser.tabs.len(), browser.profile.data.settings.vertical_tabs)
+        };
+        let cap_start_x = logical_w - CAPTION_AREA_WIDTH;
+        let max_btn = crate::win_focus::NcRect {
+            x: ((cap_start_x + CAPTION_BTN_WIDTH) * scale).round() as i32,
+            y: 0,
+            w: (CAPTION_BTN_WIDTH * scale).round() as i32,
+            h: (TAB_STRIP_HEIGHT * scale).round() as i32,
+        };
+        let mut caption_rects = Vec::new();
+        if vertical_tabs {
+            let drag_w = (cap_start_x - 8.0).max(0.0);
+            if drag_w > 0.0 {
+                caption_rects.push(crate::win_focus::NcRect {
+                    x: 0,
+                    y: 0,
+                    w: (drag_w * scale).round() as i32,
+                    h: (TAB_STRIP_HEIGHT * scale).round() as i32,
+                });
+            }
+        } else {
+            let (_, plus_x) =
+                tab_drag::compute_tab_slots(tab_count, logical_w, CAPTION_AREA_WIDTH + 44.0);
+            let drag_start = (plus_x + tab_drag::NEW_TAB_BTN_SIZE + 6.0).max(0.0);
+            let drag_end = (cap_start_x - 28.0).max(drag_start);
+            if drag_end > drag_start {
+                caption_rects.push(crate::win_focus::NcRect {
+                    x: (drag_start * scale).round() as i32,
+                    y: 0,
+                    w: ((drag_end - drag_start) * scale).round() as i32,
+                    h: (TAB_STRIP_HEIGHT * scale).round() as i32,
+                });
+            }
+        }
+
+        crate::win_focus::update_win11_nchittest_geometry(crate::win_focus::NcHitGeometry {
+            win_w: size.width as i32,
+            win_h: size.height as i32,
+            resize_border: (RESIZE_BORDER * scale).round() as i32,
+            is_maximized: self.is_maximized,
+            is_fullscreen: self.fullscreen.is_active(),
+            menu_open: self.menu_open || self.palette_open || self.omnibox_popup_open,
+            max_btn,
+            caption_rects,
+        });
+    }
+
+    fn cycle_theme_mode(&mut self) {
+        {
+            let mut browser = self.lock_browser();
+            browser.cycle_theme_mode();
+        }
+        let palette = self.active_palette();
+        self.apply_themed_window_style_if_changed(&palette);
+        self.menu_needs_redraw = self.menu_open;
+        self.palette_needs_redraw = self.palette_open;
+        self.omnibox_needs_redraw = self.omnibox_popup_open;
+        self.request_redraw();
+    }
+
+    fn toggle_vertical_tabs(&mut self) {
+        let next = {
+            let mut browser = self.lock_browser();
+            browser.toggle_vertical_tabs()
+        };
+        let from = self.sidebar_anim.value();
+        let to = if next { VERTICAL_SIDEBAR_WIDTH } else { 0.0 };
+        self.sidebar_anim = EaseAnim::new(from, to, 0.14);
+        self.sync_nchittest_geometry();
+        self.update_webview_bounds();
+        self.menu_needs_redraw = self.menu_open;
+        self.request_redraw();
+    }
+
+    fn toggle_split_view(&mut self) {
+        if self.split_view.active {
+            self.split_view.active = false;
+            self.split_view.left_tab_id = None;
+            self.split_view.right_tab_id = None;
+            self.lock_browser().status_message = "Bölünmüş görünüm kapatıldı.".to_string();
+        } else {
+            let (tabs, active_id) = {
+                let b = self.lock_browser();
+                (b.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), b.active_tab_id())
+            };
+            if tabs.len() >= 2 {
+                let left = active_id.unwrap_or(tabs[0]);
+                let right = tabs
+                    .iter()
+                    .copied()
+                    .find(|&id| id != left)
+                    .unwrap_or(tabs[1]);
+                self.split_view.active = true;
+                self.split_view.left_tab_id = Some(left);
+                self.split_view.right_tab_id = Some(right);
+                self.lock_browser().status_message = "Bölünmüş görünüm açıldı.".to_string();
+            } else {
+                self.lock_browser().status_message =
+                    "Bölünmüş görünüm için en az 2 sekme gerekli.".to_string();
+            }
+        }
+        self.sync_webviews();
+        self.menu_needs_redraw = self.menu_open;
+        self.request_redraw();
+    }
+
+    fn group_active_tab(&mut self) {
+        let Some(tab_id) = self.lock_browser().active_tab_id() else {
+            return;
+        };
+        let next_group = if let Some(existing) = self.tab_groups.group_for_tab(tab_id).map(|g| g.id) {
+            self.tab_groups.toggle_collapse(existing);
+            Some(existing)
+        } else {
+            const COLORS: &[TabGroupColor] = &[
+                TabGroupColor::Blue,
+                TabGroupColor::Teal,
+                TabGroupColor::Amber,
+                TabGroupColor::Rose,
+                TabGroupColor::Purple,
+                TabGroupColor::Slate,
+            ];
+            let idx = (tab_id as usize) % COLORS.len();
+            let color = COLORS[idx];
+            let gid = self.tab_groups.create_group(color.label_tr(), color);
+            self.tab_groups.assign_tab(tab_id, gid);
+            Some(gid)
+        };
+        {
+            let mut browser = self.lock_browser();
+            if let Some(tab) = browser.tab_mut(tab_id) {
+                tab.group_id = next_group;
+            }
+            browser.status_message = "Sekme grubu güncellendi.".to_string();
+        }
+        self.request_redraw();
+    }
+
+    fn toggle_tab_mute(&mut self, tab_id: u32) {
+        let new_muted = {
+            let mut browser = self.lock_browser();
+            if let Some(tab) = browser.tab_mut(tab_id) {
+                tab.muted = !tab.muted;
+                Some(tab.muted)
+            } else {
+                None
+            }
+        };
+        if let Some(muted) = new_muted {
+            if let Some(wv) = self.webviews.get(&tab_id) {
+                let script = format!(
+                    "document.querySelectorAll('audio,video').forEach(function(el){{try{{el.muted={};}}catch(_){{}}}});",
+                    if muted { "true" } else { "false" }
+                );
+                let _ = wv.evaluate_script(&script);
+            }
+            self.request_redraw();
+        }
+    }
+
     fn layer_layout(&self) -> ChromeLayerLayout {
         let bookmarks_bar_open = self
             .lock_browser()
@@ -1743,16 +2289,24 @@ impl BrowserApp {
         self.layer_layout().top_chrome_height
     }
 
+    fn close_omnibox_popup(&mut self) {
+        self.omnibox_needs_open = false;
+        self.omnibox_needs_redraw = false;
+        let was_open = self.omnibox_popup_open || self.omnibox_window.is_some();
+        self.omnibox_popup_open = false;
+        self.omnibox_surface = None;
+        self.omnibox_pixmap = None;
+        self.omnibox_window = None;
+        if was_open {
+            self.sync_nchittest_geometry();
+        }
+    }
+
     fn close_omnibox(&mut self) {
-        let had = !self.omnibox_suggestions.is_empty()
-            || self.omnibox_selected.is_some()
-            || self.hovered_omnibox_row.is_some();
         self.omnibox_suggestions.clear();
         self.omnibox_selected = None;
         self.hovered_omnibox_row = None;
-        if had {
-            self.update_webview_bounds();
-        }
+        self.close_omnibox_popup();
     }
 
     fn update_omnibox_suggestions(&mut self) {
@@ -1766,15 +2320,643 @@ impl BrowserApp {
                 omnibox::OMNIBOX_MAX_ITEMS,
             )
         };
-        let height_changed =
-            omnibox::omnibox_height(next.len()) != omnibox::omnibox_height(self.omnibox_suggestions.len());
+        let count_changed = next.len() != self.omnibox_suggestions.len();
         self.omnibox_suggestions = next;
         self.omnibox_selected = None;
         self.hovered_omnibox_row = None;
-        if height_changed {
-            self.update_webview_bounds();
+        if self.omnibox_suggestions.is_empty() || self.focus_target != FocusTarget::UrlBar {
+            self.close_omnibox_popup();
+        } else if self.omnibox_popup_open {
+            if count_changed {
+                if let Some(ref w) = self.omnibox_window {
+                    let h = omnibox::omnibox_height(self.omnibox_suggestions.len());
+                    let width_logical = (self.window_width - 194.0 - 126.0).max(200.0);
+                    let _ = w.request_inner_size(LogicalSize::new(width_logical, h));
+                }
+            }
+            self.omnibox_needs_redraw = true;
+        } else {
+            self.omnibox_needs_open = true;
         }
         self.request_redraw();
+    }
+
+    fn open_omnibox_popup(&mut self, event_loop: &ActiveEventLoop) {
+        if self.omnibox_suggestions.is_empty() || self.focus_target != FocusTarget::UrlBar {
+            return;
+        }
+        let Some(main_window) = self.window.clone() else {
+            return;
+        };
+        let scale = main_window.scale_factor();
+        let main_pos = main_window
+            .inner_position()
+            .or_else(|_| main_window.outer_position())
+            .unwrap_or(PhysicalPosition::new(100, 50));
+        let main_size = main_window.inner_size();
+        let logical_w = main_size.width as f64 / scale;
+        let popup_w = (logical_w - 194.0 - 126.0).max(200.0);
+        let popup_h = omnibox::omnibox_height(self.omnibox_suggestions.len()) as f64;
+        let mut x = main_pos.x + (194.0 * scale).round() as i32;
+        let mut y = main_pos.y + ((TAB_STRIP_HEIGHT + 40.0) as f64 * scale).round() as i32;
+        let popup_w_px = (popup_w * scale).round() as i32;
+        let popup_h_px = (popup_h * scale).round() as i32;
+
+        if let Some(monitor) = main_window.current_monitor() {
+            let mpos = monitor.position();
+            let msize = monitor.size();
+            let min_x = mpos.x + 4;
+            let max_x = mpos.x + msize.width as i32 - popup_w_px - 4;
+            let min_y = mpos.y + 4;
+            let max_y = mpos.y + msize.height as i32 - popup_h_px - 4;
+            if max_x >= min_x {
+                x = x.clamp(min_x, max_x);
+            }
+            if max_y >= min_y {
+                y = y.clamp(min_y, max_y);
+            }
+        }
+
+        let mut attrs = WindowAttributes::default()
+            .with_title("OxiBrowser Omnibox")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_visible(true)
+            .with_active(false)
+            .with_inner_size(LogicalSize::new(popup_w, popup_h))
+            .with_position(PhysicalPosition::new(x, y));
+
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            attrs = attrs
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round);
+            if let Some(owner_hwnd) = crate::win_focus::raw_hwnd_isize(&main_window) {
+                attrs = attrs.with_owner_window(owner_hwnd);
+            }
+        }
+
+        let Ok(popup) = event_loop.create_window(attrs) else {
+            return;
+        };
+        apply_noactivate_ex_style(&popup);
+        let palette = self.active_palette();
+        crate::win_focus::apply_win11_frameless_style_themed(&popup, palette.is_dark);
+        let popup = Arc::new(popup);
+
+        let surface = self
+            .context
+            .as_ref()
+            .and_then(|ctx| Surface::new(ctx, popup.clone()).ok())
+            .or_else(|| {
+                softbuffer::Context::new(popup.clone())
+                    .ok()
+                    .and_then(|ctx| Surface::new(&ctx, popup.clone()).ok())
+            });
+        let psize = popup.inner_size();
+        let pixmap = Pixmap::new(psize.width.max(1), psize.height.max(1));
+
+        self.omnibox_window = Some(popup.clone());
+        self.omnibox_surface = surface;
+        self.omnibox_pixmap = pixmap;
+        self.omnibox_popup_open = true;
+        self.omnibox_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
+        self.sync_nchittest_geometry();
+        // Odağı her zaman ana pencerede tut -> URL çubuğunda kesintisiz yazma
+        crate::win_focus::focus_parent_window(&main_window);
+        popup.request_redraw();
+    }
+
+    fn handle_omnibox_window_event(&mut self, event: WindowEvent) {
+        match event {
+            WindowEvent::RedrawRequested => {
+                self.render_omnibox_popup();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.omnibox_cursor_pos = position;
+                let (scale, logical_w) = self
+                    .omnibox_window
+                    .as_ref()
+                    .map(|w| {
+                        let sc = w.scale_factor() as f32;
+                        (sc, w.inner_size().width as f32 / sc)
+                    })
+                    .unwrap_or((self.scale_factor as f32, 400.0));
+                let mx = position.x as f32 / scale;
+                let my = position.y as f32 / scale;
+                let next_hover = omnibox::hit_test(mx, my, 0.0, logical_w, self.omnibox_suggestions.len());
+                if next_hover != self.hovered_omnibox_row {
+                    self.hovered_omnibox_row = next_hover;
+                    self.omnibox_needs_redraw = true;
+                }
+                if let Some(ref w) = self.omnibox_window {
+                    w.set_cursor(if next_hover.is_some() {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.hovered_omnibox_row.is_some() {
+                    self.hovered_omnibox_row = None;
+                    self.omnibox_needs_redraw = true;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let (scale, logical_w) = self
+                    .omnibox_window
+                    .as_ref()
+                    .map(|w| {
+                        let sc = w.scale_factor() as f32;
+                        (sc, w.inner_size().width as f32 / sc)
+                    })
+                    .unwrap_or((self.scale_factor as f32, 400.0));
+                let mx = self.omnibox_cursor_pos.x as f32 / scale;
+                let my = self.omnibox_cursor_pos.y as f32 / scale;
+                if let Some(row) = omnibox::hit_test(mx, my, 0.0, logical_w, self.omnibox_suggestions.len()) {
+                    if let Some(url) = self.omnibox_suggestions.get(row).map(|s| s.url.clone()) {
+                        self.focus_target = FocusTarget::WebPage;
+                        self.url_input.anchor = None;
+                        self.close_omnibox();
+                        self.navigate_active(&url);
+                        self.focus_active_webview();
+                    }
+                }
+            }
+            WindowEvent::CloseRequested => {
+                self.close_omnibox_popup();
+            }
+            _ => {}
+        }
+    }
+
+    fn render_omnibox_popup(&mut self) {
+        let palette = self.active_palette();
+        let Some(ref popup) = self.omnibox_window else {
+            return;
+        };
+        let size = popup.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let scale = popup.scale_factor() as f32;
+        let logical_w = width as f32 / scale;
+
+        if self
+            .omnibox_pixmap
+            .as_ref()
+            .map(|p| p.width() != width || p.height() != height)
+            .unwrap_or(true)
+        {
+            self.omnibox_pixmap = Pixmap::new(width, height);
+        }
+        let Some(ref mut pixmap) = self.omnibox_pixmap else {
+            return;
+        };
+        pixmap.fill(palette.popup_card_bg.to_tiny_skia());
+        omnibox::draw_omnibox(
+            pixmap,
+            width,
+            0.0,
+            &self.omnibox_suggestions,
+            self.omnibox_selected,
+            self.hovered_omnibox_row,
+            scale,
+            logical_w,
+            &palette,
+        );
+        if let Some(ref mut surface) = self.omnibox_surface {
+            if let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+                let _ = surface.resize(nz_w, nz_h);
+            }
+            if let Ok(mut buffer) = surface.buffer_mut() {
+                let buf_w = buffer.width().get() as usize;
+                let buf_h = buffer.height().get() as usize;
+                let rows = buf_h.min(height as usize);
+                blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, buf_w, rows);
+                let _ = buffer.present();
+            }
+        }
+    }
+
+    fn toggle_command_palette(&mut self) {
+        if self.palette_open {
+            self.close_palette_popup(true);
+            return;
+        }
+        if let Some(closed_at) = self.palette_closed_at {
+            if closed_at.elapsed() < std::time::Duration::from_millis(120) {
+                return;
+            }
+        }
+        self.close_menu_popup(false);
+        self.close_omnibox();
+        self.palette_query.clear();
+        self.refresh_palette_items();
+        self.palette_needs_open = true;
+    }
+
+    fn refresh_palette_items(&mut self) {
+        let items = {
+            let browser = self.lock_browser();
+            let tabs: Vec<(u32, String, String)> = browser
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.title.clone(), t.url.clone()))
+                .collect();
+            let bookmarks: Vec<(String, String)> = browser
+                .profile
+                .data
+                .bookmarks
+                .iter()
+                .map(|b| (b.title.clone(), b.url.clone()))
+                .collect();
+            let history: Vec<(String, String)> = browser
+                .profile
+                .data
+                .history
+                .iter()
+                .rev()
+                .take(100)
+                .map(|h| (h.title.clone(), h.url.clone()))
+                .collect();
+            command_palette::filter_commands(
+                &self.palette_query,
+                &tabs,
+                &bookmarks,
+                &history,
+                PALETTE_MAX_ITEMS,
+            )
+        };
+        self.palette_selected = (!items.is_empty()).then_some(0);
+        self.palette_items = items;
+        if let Some(ref w) = self.palette_window {
+            let h = command_palette::palette_height(self.palette_items.len());
+            let _ = w.request_inner_size(LogicalSize::new(PALETTE_WIDTH, h));
+        }
+        self.palette_needs_redraw = true;
+    }
+
+    fn close_palette_popup(&mut self, record_timestamp: bool) {
+        self.palette_needs_open = false;
+        self.palette_needs_redraw = false;
+        let was_open = self.palette_open || self.palette_window.is_some();
+        self.palette_open = false;
+        self.palette_surface = None;
+        self.palette_pixmap = None;
+        self.palette_window = None;
+        self.palette_query.clear();
+        self.palette_items.clear();
+        self.palette_selected = None;
+        if was_open && record_timestamp {
+            self.palette_closed_at = Some(Instant::now());
+        }
+        if was_open {
+            self.sync_nchittest_geometry();
+            self.request_redraw();
+        }
+    }
+
+    fn open_palette_popup(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(main_window) = self.window.clone() else {
+            return;
+        };
+        let scale = main_window.scale_factor();
+        let main_size = main_window.inner_size();
+        let main_pos = main_window
+            .inner_position()
+            .or_else(|_| main_window.outer_position())
+            .unwrap_or(PhysicalPosition::new(100, 50));
+
+        let popup_w_px = (PALETTE_WIDTH as f64 * scale).round() as i32;
+        let popup_h = command_palette::palette_height(self.palette_items.len());
+        let popup_h_px = (popup_h as f64 * scale).round() as i32;
+        let mut x = main_pos.x + (main_size.width as i32 - popup_w_px) / 2;
+        let mut y = main_pos.y + ((CHROME_HEIGHT + 24.0) as f64 * scale).round() as i32;
+
+        if let Some(monitor) = main_window.current_monitor() {
+            let mpos = monitor.position();
+            let msize = monitor.size();
+            let min_x = mpos.x + 4;
+            let max_x = mpos.x + msize.width as i32 - popup_w_px - 4;
+            let min_y = mpos.y + 4;
+            let max_y = mpos.y + msize.height as i32 - popup_h_px - 4;
+            if max_x >= min_x {
+                x = x.clamp(min_x, max_x);
+            }
+            if max_y >= min_y {
+                y = y.clamp(min_y, max_y);
+            }
+        }
+
+        let mut attrs = WindowAttributes::default()
+            .with_title("OxiBrowser Komut Paleti")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_visible(true)
+            .with_inner_size(LogicalSize::new(PALETTE_WIDTH, popup_h))
+            .with_position(PhysicalPosition::new(x, y));
+
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            attrs = attrs
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round);
+            if let Some(owner_hwnd) = crate::win_focus::raw_hwnd_isize(&main_window) {
+                attrs = attrs.with_owner_window(owner_hwnd);
+            }
+        }
+
+        let Ok(popup) = event_loop.create_window(attrs) else {
+            return;
+        };
+        let palette = self.active_palette();
+        crate::win_focus::apply_win11_frameless_style_themed(&popup, palette.is_dark);
+        let popup = Arc::new(popup);
+
+        let surface = self
+            .context
+            .as_ref()
+            .and_then(|ctx| Surface::new(ctx, popup.clone()).ok())
+            .or_else(|| {
+                softbuffer::Context::new(popup.clone())
+                    .ok()
+                    .and_then(|ctx| Surface::new(&ctx, popup.clone()).ok())
+            });
+        let psize = popup.inner_size();
+        let pixmap = Pixmap::new(psize.width.max(1), psize.height.max(1));
+
+        self.palette_window = Some(popup.clone());
+        self.palette_surface = surface;
+        self.palette_pixmap = pixmap;
+        self.palette_open = true;
+        self.palette_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
+        self.sync_nchittest_geometry();
+        crate::win_focus::focus_parent_window(&popup);
+        popup.request_redraw();
+    }
+
+    fn handle_palette_window_event(&mut self, event: WindowEvent) {
+        match event {
+            WindowEvent::RedrawRequested => {
+                self.render_palette_popup();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.palette_cursor_pos = position;
+                let scale = self
+                    .palette_window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(self.scale_factor as f32);
+                let mx = position.x as f32 / scale;
+                let my = position.y as f32 / scale;
+                let next_sel = command_palette::hit_test_command_palette(mx, my, self.palette_items.len());
+                if next_sel.is_some() && next_sel != self.palette_selected {
+                    self.palette_selected = next_sel;
+                    self.palette_needs_redraw = true;
+                }
+                if let Some(ref w) = self.palette_window {
+                    w.set_cursor(if next_sel.is_some() {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let scale = self
+                    .palette_window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(self.scale_factor as f32);
+                let mx = self.palette_cursor_pos.x as f32 / scale;
+                let my = self.palette_cursor_pos.y as f32 / scale;
+                if let Some(idx) = command_palette::hit_test_command_palette(mx, my, self.palette_items.len()) {
+                    if let Some(item) = self.palette_items.get(idx).cloned() {
+                        self.close_palette_popup(true);
+                        self.execute_command_action(item.action);
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Escape) => {
+                        self.close_palette_popup(true);
+                        self.focus_active_webview();
+                    }
+                    PhysicalKey::Code(KeyCode::ArrowDown) => {
+                        if !self.palette_items.is_empty() {
+                            let len = self.palette_items.len();
+                            self.palette_selected = Some(match self.palette_selected {
+                                Some(i) => (i + 1) % len,
+                                None => 0,
+                            });
+                            self.palette_needs_redraw = true;
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::ArrowUp) => {
+                        if !self.palette_items.is_empty() {
+                            let len = self.palette_items.len();
+                            self.palette_selected = Some(match self.palette_selected {
+                                Some(0) | None => len - 1,
+                                Some(i) => i - 1,
+                            });
+                            self.palette_needs_redraw = true;
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::Enter) => {
+                        if let Some(item) = self
+                            .palette_selected
+                            .and_then(|i| self.palette_items.get(i))
+                            .cloned()
+                        {
+                            self.close_palette_popup(true);
+                            self.execute_command_action(item.action);
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::Backspace) => {
+                        self.palette_query.pop();
+                        self.refresh_palette_items();
+                    }
+                    _ => {
+                        let mods = ModifierFlags::from_winit(self.modifiers);
+                        if !mods.is_shortcut_primary() {
+                            if let Some(ch) = extract_printable_text(event.text.as_deref(), &event.logical_key) {
+                                self.palette_query.push_str(&ch);
+                                self.refresh_palette_items();
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
+                self.close_palette_popup(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_palette_popup(&mut self) {
+        let palette = self.active_palette();
+        let Some(ref popup) = self.palette_window else {
+            return;
+        };
+        let size = popup.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let scale = popup.scale_factor() as f32;
+
+        if self
+            .palette_pixmap
+            .as_ref()
+            .map(|p| p.width() != width || p.height() != height)
+            .unwrap_or(true)
+        {
+            self.palette_pixmap = Pixmap::new(width, height);
+        }
+        let Some(ref mut pixmap) = self.palette_pixmap else {
+            return;
+        };
+        pixmap.fill(palette.popup_bg.to_tiny_skia());
+        command_palette::draw_command_palette(
+            pixmap,
+            &self.palette_query,
+            &self.palette_items,
+            self.palette_selected,
+            palette.is_dark,
+            scale,
+        );
+        if let Some(ref mut surface) = self.palette_surface {
+            if let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+                let _ = surface.resize(nz_w, nz_h);
+            }
+            if let Ok(mut buffer) = surface.buffer_mut() {
+                let buf_w = buffer.width().get() as usize;
+                let buf_h = buffer.height().get() as usize;
+                let rows = buf_h.min(height as usize);
+                blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, buf_w, rows);
+                let _ = buffer.present();
+            }
+        }
+    }
+
+    fn execute_command_action(&mut self, action: CommandAction) {
+        match action {
+            CommandAction::SwitchTab(id) => self.switch_to_tab_by_id(id),
+            CommandAction::Navigate(url) => self.navigate_active(&url),
+            CommandAction::NewTab => {
+                let url = self.lock_browser().new_tab_target_url();
+                self.create_tab(&url);
+            }
+            CommandAction::IncognitoTab => self.create_incognito_tab(),
+            CommandAction::ToggleTheme => self.cycle_theme_mode(),
+            CommandAction::ToggleVerticalTabs => self.toggle_vertical_tabs(),
+            CommandAction::ToggleSplitView => self.toggle_split_view(),
+            CommandAction::SnapLeft => self.snap_window(crate::win_focus::SnapSide::Left),
+            CommandAction::SnapRight => self.snap_window(crate::win_focus::SnapSide::Right),
+            CommandAction::ToggleFullscreen => self.toggle_fullscreen(),
+            CommandAction::GroupActiveTab => self.group_active_tab(),
+            CommandAction::OpenSettings => self.navigate_active("about:settings"),
+            CommandAction::OpenHistory => self.navigate_active("about:history"),
+            CommandAction::OpenDownloads => self.navigate_active("about:downloads"),
+            CommandAction::OpenVault => self.navigate_active("about:vault"),
+        }
+    }
+
+    fn drain_pending_favicon_events(&mut self) {
+        let requests: Vec<(u32, String)> = match self.pending_favicon_requests.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for (tab_id, url) in requests {
+            if !favicon_cache::is_safe_favicon_url(&url) {
+                continue;
+            }
+            let (host, is_active) = {
+                let browser = self.lock_browser();
+                let is_active = browser.active_tab_id() == Some(tab_id);
+                let host = browser
+                    .tab(tab_id)
+                    .and_then(|t| url::Url::parse(&t.url).ok())
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+                (host, is_active)
+            };
+            if !is_active {
+                continue;
+            }
+            let Some(host) = host else {
+                continue;
+            };
+            if self.favicon_cache.get(&host).is_some()
+                || self.pending_favicon_hosts.contains(&host)
+                || self.pending_favicon_hosts.len() >= 16
+            {
+                continue;
+            }
+            self.pending_favicon_hosts.insert(host.clone());
+            let slot = self.pending_favicon_results.clone();
+            let _ = std::thread::Builder::new()
+                .name("oxibrowser-favicon".to_string())
+                .spawn(move || {
+                    let decoded = fetch_favicon_ssrf_safe(&url).map(Arc::new);
+                    if let Ok(mut out) = slot.lock() {
+                        out.push((host, decoded));
+                    }
+                });
+        }
+
+        let results: Vec<(String, Option<Arc<Pixmap>>)> = match self.pending_favicon_results.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        let mut updated = false;
+        for (host, icon) in results {
+            self.pending_favicon_hosts.remove(&host);
+            if let Some(pixmap) = icon {
+                self.favicon_cache.insert(&host, pixmap);
+                updated = true;
+            }
+        }
+        if updated {
+            self.request_redraw();
+        }
+    }
+
+    fn drain_pending_media_audio(&mut self) {
+        let events: Vec<(u32, bool)> = match self.pending_media_audio.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        if events.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let mut browser = self.lock_browser();
+            for (tab_id, audible) in events {
+                if let Some(tab) = browser.tab_mut(tab_id) {
+                    if tab.audible != audible {
+                        tab.audible = audible;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.request_redraw();
+        }
     }
 
     fn toggle_menu(&mut self) {
@@ -1805,6 +2987,7 @@ impl BrowserApp {
             self.menu_closed_at = Some(Instant::now());
         }
         if was_open {
+            self.sync_nchittest_geometry();
             self.request_redraw();
         }
     }
@@ -1863,7 +3046,8 @@ impl BrowserApp {
         let Ok(popup) = event_loop.create_window(attrs) else {
             return;
         };
-        crate::win_focus::apply_win11_frameless_style(&popup);
+        let palette = self.active_palette();
+        crate::win_focus::apply_win11_frameless_style_themed(&popup, palette.is_dark);
         let popup = Arc::new(popup);
 
         let surface = self
@@ -1884,6 +3068,7 @@ impl BrowserApp {
         self.menu_open = true;
         self.hovered_menu_action = None;
         self.menu_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
+        self.sync_nchittest_geometry();
         crate::win_focus::focus_parent_window(&popup);
         popup.request_redraw();
         self.request_redraw();
@@ -1963,6 +3148,7 @@ impl BrowserApp {
         let height = size.height.max(1);
         let scale = popup.scale_factor() as f32;
 
+        let palette = self.active_palette();
         let state = {
             let browser = self.lock_browser();
             let profile = browser.user_profile();
@@ -1970,12 +3156,23 @@ impl BrowserApp {
                 .active_tab()
                 .map(|t| t.zoom_percent)
                 .unwrap_or(DEFAULT_ZOOM_PERCENT);
+            let active_download_count = browser
+                .profile
+                .data
+                .downloads
+                .iter()
+                .filter(|d| d.state == crate::browser::DownloadState::InProgress)
+                .count();
             MenuPopupState {
                 user_display_name: profile.display_name.clone(),
                 user_avatar_color: profile.avatar_color,
                 user_signed_in: profile.signed_in,
                 zoom_percent,
                 bookmarks_bar_open: browser.profile.data.settings.show_bookmarks_bar,
+                theme_mode: browser.profile.data.settings.theme_mode,
+                vertical_tabs: browser.profile.data.settings.vertical_tabs,
+                split_view_active: self.split_view.active,
+                active_download_count,
                 hovered: self.hovered_menu_action,
             }
         };
@@ -1992,7 +3189,7 @@ impl BrowserApp {
             return;
         };
 
-        chrome_menu::draw_popup_menu(pixmap, width, height, &state, scale);
+        chrome_menu::draw_popup_menu(pixmap, width, height, &state, scale, &palette);
 
         if let Some(ref mut surface) = self.menu_surface {
             if let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
@@ -2062,6 +3259,10 @@ impl BrowserApp {
             MenuAction::Fullscreen => self.toggle_fullscreen(),
             MenuAction::SnapLeft => self.snap_window(crate::win_focus::SnapSide::Left),
             MenuAction::SnapRight => self.snap_window(crate::win_focus::SnapSide::Right),
+            MenuAction::ToggleTheme => self.cycle_theme_mode(),
+            MenuAction::ToggleVerticalTabs => self.toggle_vertical_tabs(),
+            MenuAction::ToggleSplitView => self.toggle_split_view(),
+            MenuAction::CommandPalette => self.toggle_command_palette(),
             MenuAction::Security => self.navigate_active("about:security"),
             MenuAction::Shield => self.navigate_active("about:shield"),
             MenuAction::Performance => self.navigate_active("about:performance"),
@@ -2174,6 +3375,7 @@ impl BrowserApp {
                 }
             }
         }
+        self.sync_nchittest_geometry();
         self.update_webview_bounds();
         self.request_redraw();
     }
@@ -2221,12 +3423,15 @@ impl BrowserApp {
         } else {
             self.top_chrome_height() as f64
         };
-        Self::webview_bounds_for_chrome_height(
-            size.width,
-            size.height,
-            self.scale_factor,
-            top_chrome,
-        )
+        let left_x = self.current_sidebar_width() as f64;
+        WryRect {
+            position: WryLogicalPosition::new(left_x, top_chrome).into(),
+            size: WryLogicalSize::new(
+                ((size.width as f64 / self.scale_factor) - left_x).max(1.0),
+                ((size.height as f64 / self.scale_factor) - top_chrome).max(1.0),
+            )
+            .into(),
+        }
     }
 
     fn sync_webviews(&mut self) {
@@ -2244,6 +3449,33 @@ impl BrowserApp {
         self.tab_last_active
             .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
 
+        // Split View güvenliği: 2 sekmeden az kalırsa veya sekme kapandıysa tek görünüme dön.
+        if self.split_view.active {
+            if tabs.len() < 2 {
+                self.split_view.active = false;
+                self.split_view.left_tab_id = None;
+                self.split_view.right_tab_id = None;
+            } else {
+                let left_valid = self
+                    .split_view
+                    .left_tab_id
+                    .is_some_and(|id| tabs.iter().any(|t| t.id == id));
+                let right_valid = self
+                    .split_view
+                    .right_tab_id
+                    .is_some_and(|id| tabs.iter().any(|t| t.id == id));
+                if !left_valid {
+                    self.split_view.left_tab_id = active_id.or_else(|| tabs.first().map(|t| t.id));
+                }
+                if !right_valid || self.split_view.right_tab_id == self.split_view.left_tab_id {
+                    self.split_view.right_tab_id = tabs
+                        .iter()
+                        .map(|t| t.id)
+                        .find(|&id| Some(id) != self.split_view.left_tab_id);
+                }
+            }
+        }
+
         let (exit_fs_window, stale_html_tab, restore_max) =
             self.fullscreen.clear_html_if_other_tab(active_id);
         if let Some(fs_tab) = stale_html_tab {
@@ -2253,12 +3485,29 @@ impl BrowserApp {
             self.apply_fullscreen_window(false, restore_max);
         }
 
-        if let Some(active_tab_id) = active_id {
-            self.tab_last_active.insert(active_tab_id, Instant::now());
-            if !self.webviews.contains_key(&active_tab_id) {
-                match self.create_webview_for_tab(&window, active_tab_id) {
+        let mut needed_ids = Vec::new();
+        if let Some(aid) = active_id {
+            needed_ids.push(aid);
+        }
+        if self.split_view.active {
+            if let Some(lid) = self.split_view.left_tab_id {
+                if !needed_ids.contains(&lid) {
+                    needed_ids.push(lid);
+                }
+            }
+            if let Some(rid) = self.split_view.right_tab_id {
+                if !needed_ids.contains(&rid) {
+                    needed_ids.push(rid);
+                }
+            }
+        }
+
+        for id in needed_ids {
+            self.tab_last_active.insert(id, Instant::now());
+            if !self.webviews.contains_key(&id) {
+                match self.create_webview_for_tab(&window, id) {
                     Ok(webview) => {
-                        self.webviews.insert(active_tab_id, webview);
+                        self.webviews.insert(id, webview);
                     }
                     Err(err) => {
                         let mut browser = self.lock_browser();
@@ -2276,14 +3525,49 @@ impl BrowserApp {
             browser.sleeping_tab_count = total_tabs.saturating_sub(live_count);
         }
 
-        let bounds = self.current_webview_bounds();
+        let size = window.inner_size();
+        let logical_w = size.width as f32 / self.scale_factor as f32;
+        let logical_h = size.height as f32 / self.scale_factor as f32;
+        let top_chrome = if self.fullscreen.is_active() {
+            0.0
+        } else {
+            self.top_chrome_height()
+        };
+        let sidebar_w = self.current_sidebar_width();
+        let split_rects = self
+            .split_view
+            .compute_split_bounds(logical_w, logical_h, top_chrome, sidebar_w);
+        let single_bounds = self.current_webview_bounds();
+
         for tab in &tabs {
             if let Some(webview) = self.webviews.get(&tab.id) {
-                let visible = active_id == Some(tab.id);
+                let (visible, bounds) = if let Some((lrect, rrect, _)) = split_rects {
+                    if self.split_view.left_tab_id == Some(tab.id) {
+                        (
+                            true,
+                            WryRect {
+                                position: WryLogicalPosition::new(lrect.0 as f64, lrect.1 as f64).into(),
+                                size: WryLogicalSize::new(lrect.2.max(1.0) as f64, lrect.3.max(1.0) as f64).into(),
+                            },
+                        )
+                    } else if self.split_view.right_tab_id == Some(tab.id) {
+                        (
+                            true,
+                            WryRect {
+                                position: WryLogicalPosition::new(rrect.0 as f64, rrect.1 as f64).into(),
+                                size: WryLogicalSize::new(rrect.2.max(1.0) as f64, rrect.3.max(1.0) as f64).into(),
+                            },
+                        )
+                    } else {
+                        (false, single_bounds)
+                    }
+                } else {
+                    (active_id == Some(tab.id), single_bounds)
+                };
                 let _ = webview.set_visible(visible);
                 let _ = webview.set_bounds(bounds);
                 let _ = webview.zoom(tab.zoom_percent as f64 / 100.0);
-                if visible && !url_bar_focused {
+                if visible && active_id == Some(tab.id) && !url_bar_focused {
                     let _ = webview.focus();
                 }
             }
@@ -2396,6 +3680,8 @@ impl BrowserApp {
         let start_searches_for_ipc = self.pending_start_searches.clone();
         let pick_dl_for_ipc = self.pending_pick_download_dir.clone();
         let html_fullscreen_for_ipc = self.pending_html_fullscreen.clone();
+        let favicon_reqs_for_ipc = self.pending_favicon_requests.clone();
+        let media_audio_for_ipc = self.pending_media_audio.clone();
 
         let init_script = build_tab_init_script(adblock_enabled, cookie_policy);
 
@@ -2569,6 +3855,26 @@ impl BrowserApp {
                             }
                         }
                     }
+                    "favicon" => {
+                        if let Some(fav_url) = message.url {
+                            if favicon_cache::is_safe_favicon_url(&fav_url) {
+                                if let Ok(mut queue) = favicon_reqs_for_ipc.lock() {
+                                    if queue.len() < 32 {
+                                        queue.push((tab_id, fav_url));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "media-audio" => {
+                        if let Some(audible) = message.audible {
+                            if let Ok(mut queue) = media_audio_for_ipc.lock() {
+                                if queue.len() < 64 {
+                                    queue.push((tab_id, audible));
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             })
@@ -2685,6 +3991,43 @@ impl BrowserApp {
     }
 
     fn update_webview_bounds(&mut self) {
+        if self.split_view.active {
+            let size = self
+                .window
+                .as_ref()
+                .map(|w| w.inner_size())
+                .unwrap_or_else(|| winit::dpi::PhysicalSize::new(1024, 768));
+            let logical_w = size.width as f32 / self.scale_factor as f32;
+            let logical_h = size.height as f32 / self.scale_factor as f32;
+            let top_chrome = if self.fullscreen.is_active() {
+                0.0
+            } else {
+                self.top_chrome_height()
+            };
+            let sidebar_w = self.current_sidebar_width();
+            if let Some((lrect, rrect, _)) =
+                self.split_view
+                    .compute_split_bounds(logical_w, logical_h, top_chrome, sidebar_w)
+            {
+                if let Some(lid) = self.split_view.left_tab_id {
+                    if let Some(wv) = self.webviews.get(&lid) {
+                        let _ = wv.set_bounds(WryRect {
+                            position: WryLogicalPosition::new(lrect.0 as f64, lrect.1 as f64).into(),
+                            size: WryLogicalSize::new(lrect.2.max(1.0) as f64, lrect.3.max(1.0) as f64).into(),
+                        });
+                    }
+                }
+                if let Some(rid) = self.split_view.right_tab_id {
+                    if let Some(wv) = self.webviews.get(&rid) {
+                        let _ = wv.set_bounds(WryRect {
+                            position: WryLogicalPosition::new(rrect.0 as f64, rrect.1 as f64).into(),
+                            size: WryLogicalSize::new(rrect.2.max(1.0) as f64, rrect.3.max(1.0) as f64).into(),
+                        });
+                    }
+                }
+                return;
+            }
+        }
         let bounds = self.current_webview_bounds();
         for webview in self.webviews.values() {
             let _ = webview.set_bounds(bounds);
@@ -3459,6 +4802,9 @@ impl BrowserApp {
                         self.request_redraw();
                     }
                 }
+                "command-palette" => self.toggle_command_palette(),
+                "toggle-vertical-tabs" => self.toggle_vertical_tabs(),
+                "toggle-split-view" => self.toggle_split_view(),
                 _ => {}
             }
         }
@@ -3829,6 +5175,7 @@ impl BrowserApp {
         let scale = self.scale_factor as f32;
         let layout = self.layer_layout();
         let top_chrome = layout.top_chrome_height;
+        let split_active_flag = self.split_view.active;
         let (page_pixmap, chrome, scroll_offset, max_scroll, page_background) = {
             let ui = self.ui.clone();
             let mut browser = ui.lock().unwrap_or_else(|p| p.into_inner());
@@ -3842,6 +5189,7 @@ impl BrowserApp {
             self.advance_scroll_animation(&mut browser);
             let mut chrome = ChromeSnapshot::from_browser(&browser);
             chrome.is_maximized = self.is_maximized;
+            chrome.split_view_active = split_active_flag;
             if chrome.url_bar_focused {
                 chrome.url_bar_text = self.url_input.text.clone();
                 chrome.url_selection = self.url_input.selection_range();
@@ -3874,16 +5222,48 @@ impl BrowserApp {
             )
         };
 
+        let palette = ThemePalette::resolve(chrome.theme_mode, chrome.incognito);
+        self.apply_themed_window_style_if_changed(&palette);
+        self.sync_nchittest_geometry();
+
+        let tab_favicons: Vec<Option<Arc<Pixmap>>> = chrome
+            .tabs
+            .iter()
+            .map(|t| {
+                if t.host.is_empty() {
+                    None
+                } else {
+                    self.favicon_cache.get(&t.host)
+                }
+            })
+            .collect();
+
         let has_active_webview = self.active_webview().is_some();
         let active_tab_id = self.lock_browser().active_tab_id();
         let has_page_pixmap = page_pixmap.is_some();
         let chrome_px = (top_chrome * scale).ceil() as usize;
+
+        let now = Instant::now();
+        let dt = self
+            .anim_last_frame
+            .map(|last| now.duration_since(last).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.001, 0.050);
+        self.anim_last_frame = Some(now);
+
+        let prev_sidebar_w = self.sidebar_anim.value();
+        let _sidebar_still_animating = self.sidebar_anim.advance(dt);
+        let sidebar_w = self.current_sidebar_width();
+        if (sidebar_w - prev_sidebar_w).abs() > 0.25 {
+            self.update_webview_bounds();
+        }
 
         let Some(pixmap) = &mut self.pixmap else {
             return;
         };
 
         let logical_width = width as f32 / scale;
+        let logical_height = height as f32 / scale;
         let page_area_top = (top_chrome * scale) as u32;
 
         if let Some(page_pixmap) = page_pixmap {
@@ -3909,13 +5289,6 @@ impl BrowserApp {
             pixmap.fill(page_background.to_tiny_skia());
             draw_empty_page(pixmap, width, height, top_chrome, page_background, scale);
         }
-        let now = Instant::now();
-        let dt = self
-            .anim_last_frame
-            .map(|last| now.duration_since(last).as_secs_f32())
-            .unwrap_or(1.0 / 60.0)
-            .clamp(0.001, 0.050);
-        self.anim_last_frame = Some(now);
 
         if chrome.loading {
             self.loading_phase = (self.loading_phase + dt * 1.4).fract();
@@ -3947,9 +5320,12 @@ impl BrowserApp {
                 pixmap,
                 width,
                 &chrome,
+                &tab_favicons,
+                &self.tab_groups,
                 self.hovered_tab_index,
                 self.hovered_close_tab,
                 self.hovered_new_tab,
+                self.hovered_mute_tab,
                 self.hovered_toolbar_btn,
                 &self.hovered_link_url,
                 self.loading_phase,
@@ -3957,9 +5333,10 @@ impl BrowserApp {
                 active_drag_offset,
                 scale,
                 logical_width,
+                &palette,
             );
         }
-        if chrome.bookmarks_bar_open {
+        if chrome.bookmarks_bar_open && !self.fullscreen.is_active() {
             chrome_menu::draw_bookmarks_bar(
                 pixmap,
                 width,
@@ -3968,21 +5345,10 @@ impl BrowserApp {
                 self.hovered_bookmark_url.as_deref(),
                 scale,
                 logical_width,
+                &palette,
             );
         }
-        if !self.omnibox_suggestions.is_empty() {
-            omnibox::draw_omnibox(
-                pixmap,
-                width,
-                layout.omnibox_y,
-                &self.omnibox_suggestions,
-                self.omnibox_selected,
-                self.hovered_omnibox_row,
-                scale,
-                logical_width,
-            );
-        }
-        if self.find_bar.open {
+        if self.find_bar.open && !self.fullscreen.is_active() {
             let hovered_find = match self.hovered_toolbar_btn {
                 Some(ChromeHit::FindInput) => Some(FindBarHit::Input),
                 Some(ChromeHit::FindPrev) => Some(FindBarHit::Prev),
@@ -3999,18 +5365,58 @@ impl BrowserApp {
                 hovered_find,
                 scale,
                 logical_width,
+                &palette,
             );
         }
         if let Some(ref banner_mode) = self.active_autofill_banner {
-            crate::autofill_banner::draw_autofill_banner(
+            if !self.fullscreen.is_active() {
+                crate::autofill_banner::draw_autofill_banner(
+                    pixmap,
+                    width,
+                    layout.banner_y,
+                    banner_mode,
+                    self.hovered_autofill_btn,
+                    scale,
+                    logical_width,
+                    &palette,
+                );
+            }
+        }
+        if !self.fullscreen.is_active() && sidebar_w > 1.0 {
+            draw_vertical_sidebar(
                 pixmap,
-                width,
-                layout.banner_y,
-                banner_mode,
-                self.hovered_autofill_btn,
+                &chrome,
+                &tab_favicons,
+                &self.tab_groups,
+                active_tab_id,
+                sidebar_w,
+                top_chrome,
+                logical_height,
+                self.sidebar_scroll_y,
+                self.hovered_vertical_tab,
+                self.hovered_vertical_close,
+                self.hovered_mute_tab,
                 scale,
-                logical_width,
+                &palette,
             );
+        }
+        if !self.fullscreen.is_active() {
+            if let Some((_, _, div_x)) = self.split_view.compute_split_bounds(
+                logical_width,
+                logical_height,
+                top_chrome,
+                sidebar_w,
+            ) {
+                draw_split_divider(
+                    pixmap,
+                    div_x,
+                    top_chrome,
+                    logical_height,
+                    self.split_dragging,
+                    scale,
+                    &palette,
+                );
+            }
         }
 
         let mode_tag = if chrome.incognito { " [Gizli]" } else { "" };
@@ -4027,6 +5433,7 @@ impl BrowserApp {
             }
         }
 
+        let needs_full_blit = sidebar_w > 1.0 || self.split_view.active;
         // softbuffer: draw to screen
         if let Some(ref mut surface) = self.surface {
             if let Ok(mut buffer) = surface.buffer_mut() {
@@ -4035,7 +5442,7 @@ impl BrowserApp {
                 let max_rows = buf_h.min(height as usize);
                 let rows_to_blit = if self.fullscreen.is_active() && has_active_webview {
                     0
-                } else if has_active_webview && !has_page_pixmap {
+                } else if has_active_webview && !has_page_pixmap && !needs_full_blit {
                     max_rows.min(chrome_px)
                 } else {
                     max_rows
@@ -4078,17 +5485,36 @@ impl ChromeSnapshot {
         let tabs = browser
             .tabs
             .iter()
-            .map(|tab| TabInfo {
-                title: if tab.title.trim().is_empty() {
-                    "Yeni Sekme".to_string()
-                } else {
-                    tab.title.clone()
-                },
-                loading: tab.loading,
-                incognito: tab.incognito,
-                pinned: tab.pinned,
+            .map(|tab| {
+                let host = url::Url::parse(&tab.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                TabInfo {
+                    id: tab.id,
+                    title: if tab.title.trim().is_empty() {
+                        "Yeni Sekme".to_string()
+                    } else {
+                        tab.title.clone()
+                    },
+                    host,
+                    loading: tab.loading,
+                    incognito: tab.incognito,
+                    pinned: tab.pinned,
+                    group_id: tab.group_id,
+                    audible: tab.audible,
+                    muted: tab.muted,
+                }
             })
             .collect();
+        let active_download_count = browser
+            .profile
+            .data
+            .downloads
+            .iter()
+            .filter(|d| d.state == crate::browser::DownloadState::InProgress)
+            .count();
+        let has_downloads = !browser.profile.data.downloads.is_empty();
 
         Self {
             title,
@@ -4132,6 +5558,11 @@ impl ChromeSnapshot {
                 Vec::new()
             },
             is_maximized: false,
+            theme_mode: browser.profile.data.settings.theme_mode,
+            vertical_tabs: browser.profile.data.settings.vertical_tabs,
+            split_view_active: false,
+            active_download_count,
+            has_downloads,
         }
     }
 }
@@ -4440,6 +5871,9 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
         "exit-fullscreen" => Some("exit-fullscreen"),
         "move-tab-left" => Some("move-tab-left"),
         "move-tab-right" => Some("move-tab-right"),
+        "command-palette" => Some("command-palette"),
+        "toggle-vertical-tabs" => Some("toggle-vertical-tabs"),
+        "toggle-split-view" => Some("toggle-split-view"),
         _ => None,
     }
 }
@@ -4542,6 +5976,46 @@ fn shortcut_forwarder_script() -> &'static str {
   }
   document.addEventListener('fullscreenchange', syncHtmlFullscreen, true);
   document.addEventListener('webkitfullscreenchange', syncHtmlFullscreen, true);
+  function reportFavicon() {
+    if (window.top !== window) return;
+    if (!location.href || location.href.indexOf('https://') !== 0) return;
+    var link = document.querySelector('link[rel~="icon"], link[rel="shortcut icon"]');
+    var raw = link ? link.getAttribute('href') : '/favicon.ico';
+    try {
+      var resolved = new URL(raw, location.href).href;
+      if (resolved.indexOf('https://') === 0) {
+        window.ipc.postMessage(JSON.stringify({ kind: 'favicon', url: resolved }));
+      }
+    } catch (_) {}
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', reportFavicon, { once: true });
+  } else {
+    reportFavicon();
+  }
+  window.addEventListener('load', reportFavicon, { once: true });
+  var lastAudible = false;
+  function syncMediaAudio() {
+    var els = document.querySelectorAll('audio, video');
+    var audible = false;
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (!el.paused && !el.ended && !el.muted && el.volume > 0) {
+        audible = true;
+        break;
+      }
+    }
+    if (audible !== lastAudible) {
+      lastAudible = audible;
+      try {
+        window.ipc.postMessage(JSON.stringify({ kind: 'media-audio', audible: audible }));
+      } catch (_) {}
+    }
+  }
+  document.addEventListener('play', syncMediaAudio, true);
+  document.addEventListener('pause', syncMediaAudio, true);
+  document.addEventListener('ended', syncMediaAudio, true);
+  document.addEventListener('volumechange', syncMediaAudio, true);
   document.addEventListener('keydown', function (e) {
     var altGr = e.ctrlKey && e.altKey && !e.metaKey;
     var editable = isEditable(e.target);
@@ -4559,6 +6033,12 @@ fn shortcut_forwarder_script() -> &'static str {
       action = 'toggle-bookmarks-bar';
     } else if (primary && e.shiftKey && k === 'l') {
       action = 'lock-vault';
+    } else if (primary && !e.shiftKey && !e.altKey && k === 'k') {
+      action = 'command-palette';
+    } else if (primary && e.shiftKey && !e.altKey && k === 'v') {
+      action = 'toggle-vertical-tabs';
+    } else if (primary && e.shiftKey && !e.altKey && k === 's') {
+      action = 'toggle-split-view';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'l') {
       action = 'focus-url';
     } else if (primary && !e.shiftKey && !e.altKey && k === 't') {
@@ -4743,13 +6223,92 @@ fn blit_scrolled(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn apply_noactivate_ex_style(window: &Window) {
+    if let Some(raw_hwnd) = crate::win_focus::raw_hwnd_isize(window) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowLongPtrW(hwnd: *mut core::ffi::c_void, index: i32) -> isize;
+            fn SetWindowLongPtrW(
+                hwnd: *mut core::ffi::c_void,
+                index: i32,
+                new_long: isize,
+            ) -> isize;
+        }
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+        let hwnd = raw_hwnd as *mut core::ffi::c_void;
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_noactivate_ex_style(_window: &Window) {}
+
+/// SSRF ve boyut sınırı (`<= MAX_FAVICON_BYTES`) korumalı favicon indirici.
+/// Yönlendirmeler her adımda `favicon_cache::is_safe_favicon_url` ile denetlenir.
+fn fetch_favicon_ssrf_safe(url: &str) -> Option<Pixmap> {
+    if !favicon_cache::is_safe_favicon_url(url) {
+        return None;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let bytes = rt.block_on(async move {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 {
+                return attempt.stop();
+            }
+            if favicon_cache::is_safe_favicon_url(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .redirect(policy)
+            .build()
+            .ok()?;
+        let mut resp = client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        if !favicon_cache::is_safe_favicon_url(resp.url().as_str()) {
+            return None;
+        }
+        if let Some(len) = resp.content_length() {
+            if len > MAX_FAVICON_BYTES as u64 {
+                return None;
+            }
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if buf.len().saturating_add(chunk.len()) > MAX_FAVICON_BYTES {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Some(buf)
+    })?;
+    favicon_cache::decode_favicon_png_or_ico(&bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_chrome_shell(
     pixmap: &mut Pixmap,
     width: u32,
     chrome: &ChromeSnapshot,
+    tab_favicons: &[Option<Arc<Pixmap>>],
+    tab_groups: &TabGroupRegistry,
     hovered_tab_index: Option<usize>,
     hovered_close_tab: Option<usize>,
     hovered_new_tab: bool,
+    hovered_mute_tab: Option<usize>,
     hovered_toolbar_btn: Option<ChromeHit>,
     hovered_link_url: &Option<String>,
     loading_phase: f32,
@@ -4757,29 +6316,34 @@ fn draw_chrome_shell(
     active_drag_offset: f32,
     scale: f32,
     logical_width: f32,
+    palette: &ThemePalette,
 ) {
     let width = width as f32;
     draw_tab_strip(
         pixmap,
         width,
         chrome,
+        tab_favicons,
+        tab_groups,
         hovered_tab_index,
         hovered_close_tab,
         hovered_new_tab,
+        hovered_mute_tab,
         hovered_toolbar_btn,
         close_hover_alpha,
         active_drag_offset,
         scale,
         logical_width,
+        palette,
     );
-    draw_toolbar(pixmap, width, chrome, hovered_toolbar_btn, scale, logical_width);
+    draw_toolbar(pixmap, width, chrome, hovered_toolbar_btn, scale, logical_width, palette);
     crate::render::fill_solid_rect(
         pixmap,
         0.0,
         (CHROME_HEIGHT - 1.0) * scale,
         width,
         1.0 * scale,
-        Color::new(225, 227, 232, 255),
+        palette.toolbar_border,
     );
 
     if chrome.loading {
@@ -4796,7 +6360,7 @@ fn draw_chrome_shell(
                 (CHROME_HEIGHT - 2.0) * scale,
                 clamped_w,
                 2.0 * scale,
-                Color::new(26, 115, 232, 255),
+                palette.accent,
             );
         }
     }
@@ -4812,7 +6376,7 @@ fn draw_chrome_shell(
                 (CHROME_HEIGHT - 14.0) * scale,
                 width - 28.0 * scale,
                 10.0 * scale,
-                Color::new(95, 99, 104, 255),
+                palette.text_muted,
                 TextAlign::Left,
             );
         }
@@ -4829,16 +6393,20 @@ fn draw_tab_strip(
     pixmap: &mut Pixmap,
     width: f32,
     chrome: &ChromeSnapshot,
+    tab_favicons: &[Option<Arc<Pixmap>>],
+    tab_groups: &TabGroupRegistry,
     hovered_tab_index: Option<usize>,
     hovered_close_tab: Option<usize>,
     hovered_new_tab: bool,
+    hovered_mute_tab: Option<usize>,
     hovered_toolbar_btn: Option<ChromeHit>,
     close_hover_alpha: f32,
     active_drag_offset: f32,
     scale: f32,
     logical_width: f32,
+    palette: &ThemePalette,
 ) {
-    let strip_bg = Color::new(223, 227, 235, 255); // #dfe3eb Windows 11 Chrome Refresh
+    let strip_bg = palette.tab_strip_bg;
     crate::render::fill_solid_rect(
         pixmap,
         0.0,
@@ -4848,180 +6416,228 @@ fn draw_tab_strip(
         strip_bg,
     );
 
-    let tab_count = chrome.tabs.len();
-    let (slots, plus_logical_x) =
-        tab_drag::compute_tab_slots(tab_count, logical_width, CAPTION_AREA_WIDTH + 44.0);
-
-    for slot in &slots {
-        let idx = slot.index;
-        let Some(tab_info) = chrome.tabs.get(idx) else {
-            continue;
-        };
-        let is_active = idx == chrome.active_tab_index;
-        let is_dragging_this = is_active && active_drag_offset.abs() > 0.5;
-        let draw_x_off = if is_dragging_this {
-            active_drag_offset
+    if chrome.vertical_tabs {
+        let app_label = if chrome.incognito {
+            "OxiBrowser — Gizli"
         } else {
-            0.0
+            "OxiBrowser"
         };
-        let current_x = (slot.x + draw_x_off) * scale;
-        let tab_y = slot.y * scale;
-        let tab_w = slot.w * scale;
-        let tab_h = slot.h * scale;
-        let is_hovered = hovered_tab_index == Some(idx);
+        crate::render::draw_ui_text(
+            pixmap,
+            app_label,
+            14.0 * scale,
+            13.0 * scale,
+            (logical_width - CAPTION_AREA_WIDTH - 40.0).max(80.0) * scale,
+            12.0 * scale,
+            palette.text_secondary,
+            TextAlign::Left,
+        );
+    } else {
+        let tab_count = chrome.tabs.len();
+        let (slots, plus_logical_x) =
+            tab_drag::compute_tab_slots(tab_count, logical_width, CAPTION_AREA_WIDTH + 44.0);
 
-        if is_active {
-            fill_rounded_rect_top(
-                pixmap,
-                current_x,
-                tab_y,
-                tab_w,
-                tab_h,
-                8.0 * scale,
-                if is_dragging_this {
-                    Color::new(241, 246, 255, 255)
-                } else {
-                    Color::new(255, 255, 255, 255)
-                },
-            );
-            if is_dragging_this {
-                stroke_rounded_rect(
+        for slot in &slots {
+            let idx = slot.index;
+            let Some(tab_info) = chrome.tabs.get(idx) else {
+                continue;
+            };
+            let is_active = idx == chrome.active_tab_index;
+            let is_dragging_this = is_active && active_drag_offset.abs() > 0.5;
+            let draw_x_off = if is_dragging_this {
+                active_drag_offset
+            } else {
+                0.0
+            };
+            let current_x = (slot.x + draw_x_off) * scale;
+            let tab_y = slot.y * scale;
+            let tab_w = slot.w * scale;
+            let tab_h = slot.h * scale;
+            let is_hovered = hovered_tab_index == Some(idx);
+
+            if is_active {
+                fill_rounded_rect_top(
                     pixmap,
                     current_x,
                     tab_y,
                     tab_w,
                     tab_h,
                     8.0 * scale,
-                    1.5 * scale,
-                    Color::new(26, 115, 232, 255),
+                    if is_dragging_this {
+                        palette.accent_soft
+                    } else {
+                        palette.active_tab_bg
+                    },
                 );
-            }
-        } else if is_hovered {
-            fill_rounded_rect(
-                pixmap,
-                current_x + 2.0 * scale,
-                tab_y + 2.0 * scale,
-                (tab_w - 4.0 * scale).max(20.0 * scale),
-                tab_h - 6.0 * scale,
-                8.0 * scale,
-                Color::new(209, 214, 224, 255), // #d1d6e0
-            );
-        }
-
-        // Crisp vertical divider between inactive adjacent tabs
-        if !is_active && idx + 1 < tab_count {
-            let next_active = idx + 1 == chrome.active_tab_index;
-            let next_hovered = hovered_tab_index == Some(idx + 1);
-            if !is_hovered && !next_active && !next_hovered {
-                crate::render::fill_solid_rect(
+                if is_dragging_this {
+                    stroke_rounded_rect(
+                        pixmap,
+                        current_x,
+                        tab_y,
+                        tab_w,
+                        tab_h,
+                        8.0 * scale,
+                        1.5 * scale,
+                        palette.accent,
+                    );
+                }
+            } else if is_hovered {
+                fill_rounded_rect(
                     pixmap,
-                    current_x + tab_w + 0.5 * scale,
-                    tab_y + 9.0 * scale,
-                    1.0 * scale,
-                    16.0 * scale,
-                    Color::new(188, 194, 204, 255), // #bcc2cc
+                    current_x + 2.0 * scale,
+                    tab_y + 2.0 * scale,
+                    (tab_w - 4.0 * scale).max(20.0 * scale),
+                    tab_h - 6.0 * scale,
+                    8.0 * scale,
+                    palette.inactive_tab_hover,
                 );
             }
-        }
 
-        // Tab favicon
-        let favicon_color = if tab_info.incognito {
-            Color::new(95, 99, 104, 255)
-        } else if tab_info.loading {
-            Color::new(26, 115, 232, 255)
-        } else if tab_info.pinned {
-            Color::new(0, 150, 136, 255)
-        } else {
-            Color::new(66, 133, 244, 255)
-        };
-        fill_rounded_rect(
-            pixmap,
-            current_x + 10.0 * scale,
-            tab_y + 10.0 * scale,
-            14.0 * scale,
-            14.0 * scale,
-            7.0 * scale,
-            favicon_color,
-        );
-        if tab_info.loading {
-            fill_rounded_rect(
+            // Tab group pill indicator on top edge
+            if let Some(group) = tab_groups.group_for_tab(tab_info.id) {
+                fill_rounded_rect(
+                    pixmap,
+                    current_x + 8.0 * scale,
+                    tab_y + 2.0 * scale,
+                    (tab_w - 16.0 * scale).max(12.0 * scale),
+                    3.0 * scale,
+                    1.5 * scale,
+                    group.color.rgb(palette.is_dark),
+                );
+            }
+
+            // Crisp vertical divider between inactive adjacent tabs
+            if !is_active && idx + 1 < tab_count {
+                let next_active = idx + 1 == chrome.active_tab_index;
+                let next_hovered = hovered_tab_index == Some(idx + 1);
+                if !is_hovered && !next_active && !next_hovered {
+                    crate::render::fill_solid_rect(
+                        pixmap,
+                        current_x + tab_w + 0.5 * scale,
+                        tab_y + 9.0 * scale,
+                        1.0 * scale,
+                        16.0 * scale,
+                        palette.tab_divider,
+                    );
+                }
+            }
+
+            // Real favicon or monogram badge
+            let cached_icon = tab_favicons.get(idx).and_then(|o| o.as_deref());
+            favicon_cache::draw_favicon_or_monogram(
                 pixmap,
-                current_x + 14.0 * scale,
-                tab_y + 14.0 * scale,
-                6.0 * scale,
-                6.0 * scale,
-                3.0 * scale,
-                Color::new(255, 255, 255, 255),
+                &tab_info.host,
+                cached_icon,
+                current_x + 9.0 * scale,
+                tab_y + 9.0 * scale,
+                16.0 * scale,
+                tab_info.incognito,
+                palette.is_dark,
+            );
+            if tab_info.loading {
+                fill_rounded_rect(
+                    pixmap,
+                    current_x + 20.0 * scale,
+                    tab_y + 20.0 * scale,
+                    6.0 * scale,
+                    6.0 * scale,
+                    3.0 * scale,
+                    palette.accent,
+                );
+            }
+
+            let show_audio = tab_info.audible || tab_info.muted;
+            let audio_reserve = if show_audio { 18.0 } else { 0.0 };
+
+            // Tab title
+            let title_max_w = (tab_w - (52.0 + audio_reserve) * scale).max(0.0);
+            let tab_title = fit_text_exact(&tab_info.title, 12.0, title_max_w / scale);
+            let title_color = if is_active {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            };
+            crate::render::draw_ui_text(
+                pixmap,
+                &tab_title,
+                current_x + 29.0 * scale,
+                tab_y + 10.0 * scale,
+                title_max_w,
+                12.0 * scale,
+                title_color,
+                TextAlign::Left,
+            );
+
+            // Audio / mute button
+            if show_audio {
+                let mute_x = (slot.close_x - 18.0 + draw_x_off) * scale;
+                let mute_y = slot.close_y * scale;
+                let mute_hovered = hovered_mute_tab == Some(idx);
+                if mute_hovered {
+                    fill_rounded_rect(
+                        pixmap,
+                        mute_x,
+                        mute_y,
+                        16.0 * scale,
+                        16.0 * scale,
+                        8.0 * scale,
+                        palette.btn_hover_bg,
+                    );
+                }
+                icons::draw_icon(
+                    pixmap,
+                    if tab_info.muted { "volume_off" } else { "volume_up" },
+                    mute_x + 2.0 * scale,
+                    mute_y + 2.0 * scale,
+                    12.0 * scale,
+                    if tab_info.muted { palette.danger } else { palette.accent },
+                );
+            }
+
+            // Close tab button (live hover feedback)
+            let close_x = (slot.close_x + draw_x_off) * scale;
+            let close_y = slot.close_y * scale;
+            let is_close_hovered = hovered_close_tab == Some(idx);
+            if is_close_hovered {
+                fill_rounded_rect(
+                    pixmap,
+                    close_x,
+                    close_y,
+                    16.0 * scale,
+                    16.0 * scale,
+                    8.0 * scale,
+                    palette.btn_hover_bg,
+                );
+            }
+            icons::draw_icon(
+                pixmap,
+                "close",
+                close_x + 2.0 * scale,
+                close_y + 2.0 * scale,
+                12.0 * scale,
+                if is_close_hovered {
+                    palette.text_primary
+                } else {
+                    palette.icon_muted
+                },
             );
         }
 
-        // Tab title
-        let title_max_w = (tab_w - 52.0 * scale).max(0.0);
-        let tab_title = fit_text_exact(&tab_info.title, 12.0, title_max_w / scale);
-        let title_color = if is_active {
-            Color::new(31, 31, 31, 255)
-        } else {
-            Color::new(71, 75, 82, 255)
-        };
-        crate::render::draw_ui_text(
-            pixmap,
-            &tab_title,
-            current_x + 28.0 * scale,
-            tab_y + 10.0 * scale,
-            title_max_w,
-            12.0 * scale,
-            title_color,
-            TextAlign::Left,
-        );
-
-        // Close tab button (live hover feedback)
-        let close_x = (slot.close_x + draw_x_off) * scale;
-        let close_y = slot.close_y * scale;
-        let is_close_hovered = hovered_close_tab == Some(idx);
-        if is_close_hovered {
-            fill_rounded_rect(
-                pixmap,
-                close_x,
-                close_y,
-                16.0 * scale,
-                16.0 * scale,
-                8.0 * scale,
-                Color::new(212, 216, 222, 255),
-            );
+        // New tab button (+)
+        let plus_x = plus_logical_x * scale;
+        let plus_y = 8.0 * scale;
+        if hovered_new_tab {
+            fill_rounded_rect(pixmap, plus_x, plus_y, 26.0 * scale, 26.0 * scale, 13.0 * scale, palette.btn_hover_bg);
         }
         icons::draw_icon(
             pixmap,
-            "close",
-            close_x + 2.0 * scale,
-            close_y + 2.0 * scale,
-            12.0 * scale,
-            if is_close_hovered {
-                Color::new(31, 31, 31, 255)
-            } else {
-                Color::new(95, 99, 104, 255)
-            },
+            "plus",
+            plus_x + 6.0 * scale,
+            plus_y + 6.0 * scale,
+            14.0 * scale,
+            palette.icon_default,
         );
     }
-
-    // New tab button (+)
-    let plus_x = plus_logical_x * scale;
-    let plus_y = 8.0 * scale;
-    let plus_bg = if hovered_new_tab {
-        Color::new(207, 212, 221, 255)
-    } else {
-        strip_bg
-    };
-    if hovered_new_tab {
-        fill_rounded_rect(pixmap, plus_x, plus_y, 26.0 * scale, 26.0 * scale, 13.0 * scale, plus_bg);
-    }
-    icons::draw_icon(
-        pixmap,
-        "plus",
-        plus_x + 6.0 * scale,
-        plus_y + 6.0 * scale,
-        14.0 * scale,
-        Color::new(45, 48, 53, 255),
-    );
 
     // Incognito indicator
     if chrome.incognito {
@@ -5031,7 +6647,7 @@ fn draw_tab_strip(
             width - (CAPTION_AREA_WIDTH + 26.0) * scale,
             11.0 * scale,
             18.0 * scale,
-            Color::new(95, 99, 104, 255),
+            palette.icon_muted,
         );
     }
 
@@ -5051,7 +6667,7 @@ fn draw_tab_strip(
             0.0,
             btn_w,
             btn_h,
-            Color::new(207, 212, 221, 255), // #cfd4dd
+            palette.btn_hover_bg,
         );
     }
     icons::draw_icon(
@@ -5060,7 +6676,7 @@ fn draw_tab_strip(
         cap_start_x + icon_x_off,
         icon_y,
         icon_sz,
-        Color::new(31, 31, 31, 255),
+        palette.text_primary,
     );
 
     // Maximize / Restore
@@ -5072,7 +6688,7 @@ fn draw_tab_strip(
             0.0,
             btn_w,
             btn_h,
-            Color::new(207, 212, 221, 255), // #cfd4dd
+            palette.btn_hover_bg,
         );
     }
     icons::draw_icon(
@@ -5085,24 +6701,30 @@ fn draw_tab_strip(
         max_btn_x + icon_x_off,
         icon_y,
         icon_sz,
-        Color::new(31, 31, 31, 255),
+        palette.text_primary,
     );
 
     // Close (smooth lerped #c42b1c hover fill)
+    let base_r = (strip_bg.r * 255.0).round() as u8;
+    let base_g = (strip_bg.g * 255.0).round() as u8;
+    let base_b = (strip_bg.b * 255.0).round() as u8;
+    let fg_r = (palette.text_primary.r * 255.0).round() as u8;
+    let fg_g = (palette.text_primary.g * 255.0).round() as u8;
+    let fg_b = (palette.text_primary.b * 255.0).round() as u8;
     let close_btn_x = max_btn_x + btn_w;
     if close_hover_alpha > 0.005 {
         let close_bg = Color::new(
-            lerp_u8(223, 196, close_hover_alpha),
-            lerp_u8(227, 43, close_hover_alpha),
-            lerp_u8(235, 28, close_hover_alpha),
+            lerp_u8(base_r, 196, close_hover_alpha),
+            lerp_u8(base_g, 43, close_hover_alpha),
+            lerp_u8(base_b, 28, close_hover_alpha),
             255,
         );
         crate::render::fill_solid_rect(pixmap, close_btn_x, 0.0, btn_w, btn_h, close_bg);
     }
     let close_fg = Color::new(
-        lerp_u8(31, 255, close_hover_alpha),
-        lerp_u8(31, 255, close_hover_alpha),
-        lerp_u8(31, 255, close_hover_alpha),
+        lerp_u8(fg_r, 255, close_hover_alpha),
+        lerp_u8(fg_g, 255, close_hover_alpha),
+        lerp_u8(fg_b, 255, close_hover_alpha),
         255,
     );
     icons::draw_icon(
@@ -5115,6 +6737,223 @@ fn draw_tab_strip(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_vertical_sidebar(
+    pixmap: &mut Pixmap,
+    chrome: &ChromeSnapshot,
+    tab_favicons: &[Option<Arc<Pixmap>>],
+    tab_groups: &TabGroupRegistry,
+    active_tab_id: Option<u32>,
+    sidebar_w: f32,
+    top_chrome: f32,
+    logical_height: f32,
+    scroll_y: f32,
+    hovered_tab: Option<usize>,
+    hovered_close: Option<usize>,
+    hovered_mute: Option<usize>,
+    scale: f32,
+    palette: &ThemePalette,
+) {
+    let sx = 0.0;
+    let sy = top_chrome * scale;
+    let sw = sidebar_w * scale;
+    let sh = (logical_height - top_chrome).max(0.0) * scale;
+    crate::render::fill_solid_rect(pixmap, sx, sy, sw, sh, palette.tab_strip_bg);
+    crate::render::fill_solid_rect(
+        pixmap,
+        (sidebar_w - 1.0) * scale,
+        sy,
+        1.0 * scale,
+        sh,
+        palette.toolbar_border,
+    );
+
+    if sidebar_w < 60.0 {
+        return;
+    }
+
+    // New tab button inside sidebar
+    let new_btn_y = (top_chrome + 6.0) * scale;
+    fill_rounded_rect(
+        pixmap,
+        6.0 * scale,
+        new_btn_y,
+        (sidebar_w - 12.0) * scale,
+        30.0 * scale,
+        8.0 * scale,
+        palette.active_tab_bg,
+    );
+    stroke_rounded_rect(
+        pixmap,
+        6.0 * scale,
+        new_btn_y,
+        (sidebar_w - 12.0) * scale,
+        30.0 * scale,
+        8.0 * scale,
+        1.0 * scale,
+        palette.toolbar_border,
+    );
+    icons::draw_icon(
+        pixmap,
+        "plus",
+        14.0 * scale,
+        new_btn_y + 8.0 * scale,
+        14.0 * scale,
+        palette.icon_default,
+    );
+    crate::render::draw_ui_text(
+        pixmap,
+        "Yeni sekme",
+        34.0 * scale,
+        new_btn_y + 9.0 * scale,
+        (sidebar_w - 48.0).max(20.0) * scale,
+        11.5 * scale,
+        palette.text_primary,
+        TextAlign::Left,
+    );
+
+    let tab_ids: Vec<u32> = chrome.tabs.iter().map(|t| t.id).collect();
+    let visible = tab_groups.visible_tab_indices(&tab_ids, active_tab_id);
+    let list_top = top_chrome + 42.0;
+    let list_h = (logical_height - list_top).max(0.0);
+    let slots = tab_groups::compute_vertical_tab_slots(
+        visible.len(),
+        sidebar_w,
+        list_top,
+        list_h,
+        scroll_y,
+    );
+
+    for (slot, &tab_idx) in slots.iter().zip(visible.iter()) {
+        let Some(tab_info) = chrome.tabs.get(tab_idx) else {
+            continue;
+        };
+        let is_active = tab_idx == chrome.active_tab_index;
+        let is_hovered = hovered_tab == Some(tab_idx);
+        let ry = slot.y * scale;
+        let rh = (slot.h - 2.0) * scale;
+        let rx = slot.x * scale;
+        let rw = slot.w * scale;
+
+        if is_active {
+            fill_rounded_rect(pixmap, rx, ry, rw, rh, 7.0 * scale, palette.active_tab_bg);
+            fill_rounded_rect(
+                pixmap,
+                rx,
+                ry + 6.0 * scale,
+                3.0 * scale,
+                rh - 12.0 * scale,
+                1.5 * scale,
+                palette.accent,
+            );
+        } else if is_hovered {
+            fill_rounded_rect(pixmap, rx, ry, rw, rh, 7.0 * scale, palette.inactive_tab_hover);
+        }
+
+        if let Some(group) = tab_groups.group_for_tab(tab_info.id) {
+            fill_rounded_rect(
+                pixmap,
+                rx + 4.0 * scale,
+                ry + 7.0 * scale,
+                4.0 * scale,
+                rh - 14.0 * scale,
+                2.0 * scale,
+                group.color.rgb(palette.is_dark),
+            );
+        }
+
+        let icon_x = rx + 12.0 * scale;
+        let cached_icon = tab_favicons.get(tab_idx).and_then(|o| o.as_deref());
+        favicon_cache::draw_favicon_or_monogram(
+            pixmap,
+            &tab_info.host,
+            cached_icon,
+            icon_x,
+            ry + (rh - 16.0 * scale) * 0.5,
+            16.0 * scale,
+            tab_info.incognito,
+            palette.is_dark,
+        );
+
+        let show_audio = tab_info.audible || tab_info.muted;
+        let right_reserve = if show_audio { 48.0 } else { 28.0 };
+        let title_max_w = (slot.w - 34.0 - right_reserve).max(20.0);
+        let title = fit_text_exact(&tab_info.title, 11.5, title_max_w);
+        crate::render::draw_ui_text(
+            pixmap,
+            &title,
+            rx + 34.0 * scale,
+            ry + 9.0 * scale,
+            title_max_w * scale,
+            11.5 * scale,
+            if is_active {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
+            TextAlign::Left,
+        );
+
+        if show_audio {
+            let mute_x = (slot.close_x - 22.0) * scale;
+            let mute_y = (slot.close_y - 8.0) * scale;
+            if hovered_mute == Some(tab_idx) {
+                fill_rounded_rect(pixmap, mute_x, mute_y, 16.0 * scale, 16.0 * scale, 8.0 * scale, palette.btn_hover_bg);
+            }
+            icons::draw_icon(
+                pixmap,
+                if tab_info.muted { "volume_off" } else { "volume_up" },
+                mute_x + 2.0 * scale,
+                mute_y + 2.0 * scale,
+                12.0 * scale,
+                if tab_info.muted { palette.danger } else { palette.accent },
+            );
+        }
+
+        let close_x = (slot.close_x - 8.0) * scale;
+        let close_y = (slot.close_y - 8.0) * scale;
+        if hovered_close == Some(tab_idx) {
+            fill_rounded_rect(pixmap, close_x, close_y, 16.0 * scale, 16.0 * scale, 8.0 * scale, palette.btn_hover_bg);
+        }
+        icons::draw_icon(
+            pixmap,
+            "close",
+            close_x + 2.0 * scale,
+            close_y + 2.0 * scale,
+            12.0 * scale,
+            if hovered_close == Some(tab_idx) {
+                palette.text_primary
+            } else {
+                palette.icon_muted
+            },
+        );
+    }
+}
+
+fn draw_split_divider(
+    pixmap: &mut Pixmap,
+    div_x: f32,
+    top_chrome: f32,
+    logical_height: f32,
+    dragging: bool,
+    scale: f32,
+    palette: &ThemePalette,
+) {
+    crate::render::fill_solid_rect(
+        pixmap,
+        div_x * scale,
+        top_chrome * scale,
+        4.0 * scale,
+        (logical_height - top_chrome).max(0.0) * scale,
+        if dragging {
+            palette.accent
+        } else {
+            palette.toolbar_border
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_toolbar(
     pixmap: &mut Pixmap,
     width: f32,
@@ -5122,6 +6961,7 @@ fn draw_toolbar(
     hovered_toolbar_btn: Option<ChromeHit>,
     scale: f32,
     logical_width: f32,
+    palette: &ThemePalette,
 ) {
     let y = TAB_STRIP_HEIGHT * scale;
     crate::render::fill_solid_rect(
@@ -5130,17 +6970,17 @@ fn draw_toolbar(
         y,
         width,
         TOOLBAR_HEIGHT * scale,
-        Color::new(255, 255, 255, 255),
+        palette.toolbar_bg,
     );
 
     let btn_y = y + 8.0 * scale;
 
     // Back button
     let back_hover = hovered_toolbar_btn == Some(ChromeHit::Back);
-    draw_nav_button(pixmap, 12.0 * scale, btn_y, "back", chrome.can_back, back_hover, scale);
+    draw_nav_button(pixmap, 12.0 * scale, btn_y, "back", chrome.can_back, back_hover, scale, palette);
     // Forward button
     let fwd_hover = hovered_toolbar_btn == Some(ChromeHit::Forward);
-    draw_nav_button(pixmap, 48.0 * scale, btn_y, "forward", chrome.can_forward, fwd_hover, scale);
+    draw_nav_button(pixmap, 48.0 * scale, btn_y, "forward", chrome.can_forward, fwd_hover, scale, palette);
     // Refresh button
     let refresh_hover = hovered_toolbar_btn == Some(ChromeHit::Refresh);
     draw_nav_button(
@@ -5151,10 +6991,11 @@ fn draw_toolbar(
         true,
         refresh_hover,
         scale,
+        palette,
     );
     // Home button
     let home_hover = hovered_toolbar_btn == Some(ChromeHit::Home);
-    draw_nav_button(pixmap, 120.0 * scale, btn_y, "home", true, home_hover, scale);
+    draw_nav_button(pixmap, 120.0 * scale, btn_y, "home", true, home_hover, scale, palette);
     // Find toggle button (Ctrl+F)
     let find_hover = hovered_toolbar_btn == Some(ChromeHit::FindToggle);
     draw_nav_button(
@@ -5165,6 +7006,7 @@ fn draw_toolbar(
         true,
         find_hover,
         scale,
+        palette,
     );
 
     // URL bar (Chrome Refresh pill)
@@ -5176,32 +7018,32 @@ fn draw_toolbar(
 
     // URL bar background
     let url_bg = if chrome.url_bar_focused {
-        Color::new(255, 255, 255, 255)
+        palette.popup_card_bg
     } else {
-        Color::new(237, 242, 250, 255) // #edf2fa
+        palette.url_bar_bg
     };
     fill_rounded_rect(pixmap, address_x, url_y, address_w, url_h, url_r, url_bg);
 
     // Focus border
     if chrome.url_bar_focused {
-        draw_rounded_rect_border(
+        stroke_rounded_rect(
             pixmap,
             address_x,
             url_y,
             address_w,
             url_h,
             url_r,
-            Color::new(26, 115, 232, 255), // #1a73e8
             1.5 * scale,
+            palette.url_bar_focus_border,
         );
     }
 
     // Lock/security icon
     let is_https = chrome.url.starts_with("https://");
     let lock_color = if is_https {
-        Color::new(52, 168, 83, 255)
+        palette.success
     } else {
-        Color::new(95, 99, 104, 255)
+        palette.icon_muted
     };
     let lock_icon_name = if is_https { "lock" } else { "search" };
     icons::draw_icon(
@@ -5226,11 +7068,11 @@ fn draw_toolbar(
         chrome.url.as_str()
     };
     let url_color = if chrome.url_bar_focused {
-        Color::new(31, 31, 31, 255)
+        palette.text_primary
     } else if is_start_placeholder {
-        Color::new(115, 118, 125, 255)
+        palette.text_muted
     } else {
-        Color::new(60, 64, 67, 255)
+        palette.text_secondary
     };
     let text_x = address_x + 32.0 * scale;
     let text_y = y + 16.0 * scale;
@@ -5257,7 +7099,11 @@ fn draw_toolbar(
                     text_y - 1.0 * scale,
                     sw,
                     16.0 * scale,
-                    Color::new(174, 203, 250, 180),
+                    if palette.is_dark {
+                        palette.accent_soft
+                    } else {
+                        Color::new(174, 203, 250, 180)
+                    },
                 );
             }
         }
@@ -5274,7 +7120,7 @@ fn draw_toolbar(
         TextAlign::Left,
     );
 
-    // Cursor indicator when focused (accurate ab_glyph width)
+    // Cursor indicator when focused (accurate cosmic-text width)
     if chrome.url_bar_focused {
         let before_cursor: String = url_display.chars().take(chrome.url_cursor_char).collect();
         let caret_offset =
@@ -5285,7 +7131,7 @@ fn draw_toolbar(
             text_y,
             1.5 * scale,
             14.0 * scale,
-            Color::new(31, 31, 31, 255),
+            palette.text_primary,
         );
     }
 
@@ -5301,13 +7147,13 @@ fn draw_toolbar(
             24.0 * scale,
             24.0 * scale,
             12.0 * scale,
-            Color::new(220, 226, 236, 255),
+            palette.popup_hover_bg,
         );
     }
     let search_icon_color = if search_hover {
-        Color::new(31, 31, 31, 255)
+        palette.text_primary
     } else {
-        Color::new(95, 99, 104, 255)
+        palette.icon_muted
     };
     icons::draw_icon(
         pixmap,
@@ -5323,9 +7169,9 @@ fn draw_toolbar(
     let star_color = if chrome.bookmarked {
         Color::new(251, 188, 4, 255)
     } else if star_hover {
-        Color::new(60, 64, 67, 255)
+        palette.text_primary
     } else {
-        Color::new(95, 99, 104, 255)
+        palette.icon_muted
     };
     icons::draw_icon(
         pixmap,
@@ -5347,13 +7193,13 @@ fn draw_toolbar(
             28.0 * scale,
             28.0 * scale,
             14.0 * scale,
-            Color::new(237, 242, 250, 255),
+            palette.popup_hover_bg,
         );
     }
     let vault_color = match chrome.vault_state {
-        crate::vault_locker::VaultLockState::Unlocked => Color::new(52, 168, 83, 255),
+        crate::vault_locker::VaultLockState::Unlocked => palette.success,
         crate::vault_locker::VaultLockState::Locked => Color::new(217, 119, 6, 255),
-        crate::vault_locker::VaultLockState::Uninitialized => Color::new(95, 99, 104, 255),
+        crate::vault_locker::VaultLockState::Uninitialized => palette.icon_muted,
     };
     icons::draw_icon(
         pixmap,
@@ -5382,7 +7228,6 @@ fn draw_toolbar(
             Color::new(avatar_r, avatar_g, avatar_b, 255)
         };
         fill_rounded_rect(pixmap, prof_x, y + 9.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, prof_bg);
-        // Show first letter of display name as avatar
         let initial = chrome
             .user_display_name
             .chars()
@@ -5397,14 +7242,14 @@ fn draw_toolbar(
             y + 12.0 * scale,
             28.0 * scale,
             14.0 * scale,
-            Color::new(255, 255, 255, 255),
+            Color::WHITE,
             TextAlign::Center,
         );
     } else {
         let prof_bg = if prof_hover {
-            Color::new(212, 216, 222, 255)
+            palette.btn_hover_bg
         } else {
-            Color::new(232, 234, 237, 255)
+            palette.popup_hover_bg
         };
         fill_rounded_rect(pixmap, prof_x, y + 9.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, prof_bg);
         crate::icons::draw_icon(
@@ -5413,13 +7258,30 @@ fn draw_toolbar(
             prof_x + 5.0 * scale,
             y + 14.0 * scale,
             18.0 * scale,
-            Color::new(95, 99, 104, 255),
+            palette.icon_muted,
         );
     }
 
-    // Menu button (3-nokta Chrome tarzı açılır menü)
+    // Menu button (3-nokta Chrome tarzı açılır menü) + subtle download badge dot
+    let menu_x = width - 42.0 * scale;
     let menu_hover = hovered_toolbar_btn == Some(ChromeHit::Menu);
-    draw_nav_button(pixmap, width - 42.0 * scale, btn_y, "more_vert", true, menu_hover, scale);
+    draw_nav_button(pixmap, menu_x, btn_y, "more_vert", true, menu_hover, scale, palette);
+    if chrome.active_download_count > 0 || chrome.has_downloads {
+        let dot_color = if chrome.active_download_count > 0 {
+            palette.accent
+        } else {
+            palette.success
+        };
+        fill_rounded_rect(
+            pixmap,
+            menu_x + 21.0 * scale,
+            btn_y + 4.0 * scale,
+            6.0 * scale,
+            6.0 * scale,
+            3.0 * scale,
+            dot_color,
+        );
+    }
 
     // Zoom pill inside URL bar (right side, left of search button) when zoom != 100%
     if chrome.zoom_percent != DEFAULT_ZOOM_PERCENT {
@@ -5431,7 +7293,7 @@ fn draw_toolbar(
             y + 18.0 * scale,
             40.0 * scale,
             11.0 * scale,
-            Color::new(15, 118, 110, 255),
+            palette.accent,
             TextAlign::Right,
         );
     }
@@ -5499,16 +7361,26 @@ fn draw_empty_page(
     );
 }
 
-fn draw_nav_button(pixmap: &mut Pixmap, x: f32, y: f32, icon: &str, enabled: bool, hover: bool, scale: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_nav_button(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    icon: &str,
+    enabled: bool,
+    hover: bool,
+    scale: f32,
+    palette: &ThemePalette,
+) {
     let bg = if hover {
-        Color::new(241, 243, 244, 255)
+        palette.popup_hover_bg
     } else {
-        Color::new(255, 255, 255, 255)
+        palette.toolbar_bg
     };
     let fg = if enabled {
-        Color::new(60, 64, 67, 255)
+        palette.icon_default
     } else {
-        Color::new(200, 204, 208, 255)
+        palette.tab_divider
     };
 
     fill_rounded_rect(pixmap, x, y, 30.0 * scale, 30.0 * scale, 15.0 * scale, bg);
@@ -6171,6 +8043,9 @@ mod tests {
             "back",
             "forward",
             "lock-vault",
+            "command-palette",
+            "toggle-vertical-tabs",
+            "toggle-split-view",
         ];
         for action in known {
             assert_eq!(parse_shortcut_action(action), Some(action));
@@ -6178,18 +8053,21 @@ mod tests {
     }
 
     #[test]
-    fn chrome_layer_layout_stacks_all_bars_without_overlap() {
+    fn chrome_layer_layout_keeps_top_chrome_constant_for_floating_omnibox() {
         let base = ChromeLayerLayout::compute(false, false, 0, false, false);
         assert!((base.top_chrome_height - CHROME_HEIGHT).abs() < 0.01);
 
+        let with_omnibox = ChromeLayerLayout::compute(false, false, 5, false, false);
+        assert!((with_omnibox.top_chrome_height - CHROME_HEIGHT).abs() < 0.01);
+        assert!((with_omnibox.find_bar_y - CHROME_HEIGHT).abs() < 0.01);
+
         let full = ChromeLayerLayout::compute(true, true, 3, true, true);
-        let omnibox_h = omnibox::omnibox_height(3);
         let banner_h = crate::autofill_banner::AUTOFILL_BANNER_HEIGHT;
 
         assert!((full.bookmarks_bar_y - CHROME_HEIGHT).abs() < 0.01);
         assert!((full.menu_y - (CHROME_HEIGHT + BOOKMARKS_BAR_HEIGHT)).abs() < 0.01);
         assert!((full.omnibox_y - full.menu_y).abs() < 0.01);
-        assert!((full.find_bar_y - (full.omnibox_y + omnibox_h)).abs() < 0.01);
+        assert!((full.find_bar_y - full.omnibox_y).abs() < 0.01);
         assert!((full.banner_y - (full.find_bar_y + FIND_BAR_HEIGHT)).abs() < 0.01);
         assert!((full.top_chrome_height - (full.banner_y + banner_h)).abs() < 0.01);
     }
