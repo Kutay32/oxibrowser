@@ -184,6 +184,48 @@ pub fn decode_bounded_utf16(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+/// Kayıtlı bir indirme yolunu kanonikleştirir ve diskte gerçek bir dosya olduğunu doğrular.
+/// Geçersiz, var olmayan veya dizin olan yollar için `None` döner.
+pub fn validate_existing_file_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let s = canon.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if !stripped.starts_with("UNC\\") {
+                return Some(std::path::PathBuf::from(stripped));
+            }
+        }
+    }
+    Some(canon)
+}
+
+/// İndirilen dosyayı çalıştırmadan yalnızca dosya yöneticisinde seçili olarak gösterir (Windows).
+/// Diğer platformlarda no-op olarak `false` döner.
+pub fn show_in_folder(path: &std::path::Path) -> bool {
+    let Some(valid_path) = validate_existing_file_path(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", valid_path.display()))
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = valid_path;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +258,29 @@ mod tests {
             .chain(core::iter::once(0))
             .collect();
         assert_eq!(decode_bounded_utf16(&data), expected);
+    }
+
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn validate_existing_file_path_accepts_file_and_rejects_dir_or_missing() {
+        let dir = std::env::temp_dir().join(format!("oxibrowser-winfocus-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempFileGuard(dir.clone());
+
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, b"ok").unwrap();
+
+        assert!(validate_existing_file_path(&file).is_some());
+        assert!(validate_existing_file_path(&dir).is_none());
+        let missing = dir.join("nonexistent-xyz.bin");
+        assert!(validate_existing_file_path(&missing).is_none());
+        assert!(!show_in_folder(&missing));
+        assert!(validate_existing_file_path(std::path::Path::new("")).is_none());
     }
 }

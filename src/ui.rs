@@ -240,6 +240,7 @@ struct ChromeSnapshot {
     incognito: bool,
     user_display_name: String,
     user_avatar_color: u32,
+    user_signed_in: bool,
     vault_state: crate::vault_locker::VaultLockState,
     bookmarks_bar_open: bool,
     bookmarks: Vec<crate::browser::Bookmark>,
@@ -857,7 +858,7 @@ impl ApplicationHandler for BrowserApp {
                             self.navigate_active("about:vault");
                         }
                         Some(ChromeHit::Profile) => {
-                            self.navigate_active("about:profile");
+                            self.navigate_active("about:account");
                         }
                         Some(ChromeHit::Menu) => {
                             self.toggle_menu();
@@ -1748,12 +1749,11 @@ impl BrowserApp {
                         }
                     }
                     "internal-nav" => {
-                        if is_internal_ipc_source(&source_url) {
-                            if let Some(target_url) = message.url {
-                                if target_url.starts_with("about:") && target_url != "about:blank" {
-                                    if let Ok(mut browser) = browser_for_ipc.lock() {
-                                        browser.queue_internal_nav(tab_id, target_url);
-                                    }
+                        if let Some(target_url) = message.url {
+                            if let Ok(mut browser) = browser_for_ipc.lock() {
+                                let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                                if is_authorized_internal_nav_ipc(&source_url, tab_url, &target_url) {
+                                    browser.queue_internal_nav(tab_id, target_url);
                                 }
                             }
                         }
@@ -1819,7 +1819,13 @@ impl BrowserApp {
                 }
                 if url.starts_with("about:") {
                     if let Ok(mut browser) = browser_for_nav.lock() {
-                        browser.queue_internal_nav(tab_id, url);
+                        let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                        if allow_internal_navigation(tab_url, &url) {
+                            browser.queue_internal_nav(tab_id, url);
+                        } else {
+                            browser.status_message =
+                                "Harici sayfadan iç sayfaya yönlendirme engellendi.".to_string();
+                        }
                     }
                     return false;
                 }
@@ -1908,7 +1914,10 @@ impl BrowserApp {
         self.close_omnibox();
         let mut maybe_cookies = None;
         let normalized_preview = input.trim();
-        if matches!(normalized_preview, "about:cookies" | "about:clear-cookies") {
+        if matches!(
+            normalized_preview,
+            "about:cookies" | "about:clear-cookies" | "about:account" | "about:profile"
+        ) {
             if let Some(wv) = self.active_webview() {
                 if normalized_preview == "about:clear-cookies" {
                     let _ = wv.clear_all_browsing_data();
@@ -3009,6 +3018,7 @@ impl ChromeSnapshot {
         let user_profile = browser.user_profile();
         let user_display_name = user_profile.display_name.clone();
         let user_avatar_color = user_profile.avatar_color;
+        let user_signed_in = user_profile.signed_in;
 
         let tabs = browser
             .tabs
@@ -3050,6 +3060,7 @@ impl ChromeSnapshot {
             incognito,
             user_display_name,
             user_avatar_color,
+            user_signed_in,
             vault_state: browser.vault_locker.state(),
             bookmarks_bar_open: browser.profile.data.settings.show_bookmarks_bar,
             bookmarks: if browser.profile.data.settings.show_bookmarks_bar {
@@ -3304,6 +3315,31 @@ pub fn is_authorized_vault_ipc(source_url: &str, tab_url: Option<&str>) -> bool 
     tab_url == Some("about:vault")
         && is_internal_ipc_source(trimmed)
         && !trimmed.starts_with("file://")
+}
+
+/// Yalnızca hâlihazırda bir `about:` iç sayfasında bulunan sekmenin `with_navigation_handler`
+/// üzerinden başka bir `about:` rotasına geçmesine izin verir; harici web sayfalarının
+/// durum değiştiren iç rotaları (`about:clear-*`, `about:delete-*`, `about:account-*`, vb.)
+/// tetiklemesini engeller.
+pub fn allow_internal_navigation(tab_url: Option<&str>, target: &str) -> bool {
+    let target = target.trim();
+    if !target.starts_with("about:") || target == "about:blank" {
+        return false;
+    }
+    matches!(tab_url, Some(current) if current.starts_with("about:") && current != "about:blank")
+}
+
+/// `internal-nav` IPC mesajları için katı kaynak + aktif sekme doğrulaması.
+/// `file://` kökenini ve harici sekmeler içindeki `about:blank`/`data:` iframe'lerini engeller.
+pub fn is_authorized_internal_nav_ipc(
+    source_url: &str,
+    tab_url: Option<&str>,
+    target: &str,
+) -> bool {
+    let trimmed = source_url.trim();
+    is_internal_ipc_source(trimmed)
+        && !trimmed.starts_with("file://")
+        && allow_internal_navigation(tab_url, target)
 }
 
 pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
@@ -4142,38 +4178,55 @@ fn draw_toolbar(
     // Profile button
     let prof_x = width - 78.0 * scale;
     let prof_hover = hovered_toolbar_btn == Some(ChromeHit::Profile);
-    let avatar_r = ((chrome.user_avatar_color >> 16) & 0xFF) as u8;
-    let avatar_g = ((chrome.user_avatar_color >> 8) & 0xFF) as u8;
-    let avatar_b = (chrome.user_avatar_color & 0xFF) as u8;
-    let prof_bg = if prof_hover {
-        Color::new(
-            avatar_r.saturating_sub(20),
-            avatar_g.saturating_sub(20),
-            avatar_b.saturating_sub(20),
-            255,
-        )
+    if chrome.user_signed_in {
+        let avatar_r = ((chrome.user_avatar_color >> 16) & 0xFF) as u8;
+        let avatar_g = ((chrome.user_avatar_color >> 8) & 0xFF) as u8;
+        let avatar_b = (chrome.user_avatar_color & 0xFF) as u8;
+        let prof_bg = if prof_hover {
+            Color::new(
+                avatar_r.saturating_sub(20),
+                avatar_g.saturating_sub(20),
+                avatar_b.saturating_sub(20),
+                255,
+            )
+        } else {
+            Color::new(avatar_r, avatar_g, avatar_b, 255)
+        };
+        fill_rounded_rect(pixmap, prof_x, y + 9.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, prof_bg);
+        // Show first letter of display name as avatar
+        let initial = chrome
+            .user_display_name
+            .chars()
+            .next()
+            .unwrap_or('K')
+            .to_uppercase()
+            .to_string();
+        crate::render::draw_ui_text(
+            pixmap,
+            &initial,
+            prof_x,
+            y + 12.0 * scale,
+            28.0 * scale,
+            14.0 * scale,
+            Color::new(255, 255, 255, 255),
+            TextAlign::Center,
+        );
     } else {
-        Color::new(avatar_r, avatar_g, avatar_b, 255)
-    };
-    fill_rounded_rect(pixmap, prof_x, y + 9.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, prof_bg);
-    // Show first letter of display name as avatar
-    let initial = chrome
-        .user_display_name
-        .chars()
-        .next()
-        .unwrap_or('U')
-        .to_uppercase()
-        .to_string();
-    crate::render::draw_ui_text(
-        pixmap,
-        &initial,
-        prof_x,
-        y + 12.0 * scale,
-        28.0 * scale,
-        14.0 * scale,
-        Color::new(255, 255, 255, 255),
-        TextAlign::Center,
-    );
+        let prof_bg = if prof_hover {
+            Color::new(212, 216, 222, 255)
+        } else {
+            Color::new(232, 234, 237, 255)
+        };
+        fill_rounded_rect(pixmap, prof_x, y + 9.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, prof_bg);
+        crate::icons::draw_icon(
+            pixmap,
+            "person",
+            prof_x + 5.0 * scale,
+            y + 14.0 * scale,
+            18.0 * scale,
+            Color::new(95, 99, 104, 255),
+        );
+    }
 
     // Menu button
     let menu_hover = hovered_toolbar_btn == Some(ChromeHit::Menu);
@@ -4751,6 +4804,61 @@ mod tests {
         assert!(!is_authorized_vault_ipc("data:text/html,evil", Some("about:welcome")));
         assert!(!is_authorized_vault_ipc("about:blank", Some("https://example.com")));
         assert!(!is_authorized_vault_ipc("", None));
+    }
+
+    #[test]
+    fn allow_internal_navigation_blocks_external_tabs_and_allows_about_tabs() {
+        assert!(allow_internal_navigation(Some("about:welcome"), "about:history"));
+        assert!(allow_internal_navigation(Some("about:history?q=rust"), "about:clear-history-hour"));
+        assert!(allow_internal_navigation(Some("about:account"), "about:account-signout"));
+        assert!(!allow_internal_navigation(Some("https://evil.example"), "about:clear-history-all"));
+        assert!(!allow_internal_navigation(Some("http://localhost:8080"), "about:account-signout"));
+        assert!(!allow_internal_navigation(Some("file:///C:/evil.html"), "about:clear-passwords"));
+        assert!(!allow_internal_navigation(Some("https://evil.example/about:welcome"), "about:delete-password-0"));
+        assert!(!allow_internal_navigation(Some("data:text/html,hi"), "about:clear-cookies"));
+        assert!(!allow_internal_navigation(None, "about:clear-history"));
+        assert!(!allow_internal_navigation(Some("about:welcome"), "https://example.com"));
+        assert!(!allow_internal_navigation(Some("about:welcome"), "about:blank"));
+        assert!(!allow_internal_navigation(Some("about:blank"), "about:history"));
+    }
+
+    #[test]
+    fn authorized_internal_nav_ipc_blocks_file_and_external_iframes() {
+        assert!(is_authorized_internal_nav_ipc(
+            "about:blank",
+            Some("about:account"),
+            "about:account-signout"
+        ));
+        assert!(is_authorized_internal_nav_ipc(
+            "",
+            Some("about:import"),
+            "about:import-all-0"
+        ));
+        assert!(!is_authorized_internal_nav_ipc(
+            "file:///C:/evil.html",
+            Some("about:welcome"),
+            "about:clear-history-all"
+        ));
+        assert!(!is_authorized_internal_nav_ipc(
+            "about:blank",
+            Some("https://evil.com"),
+            "about:clear-history-all"
+        ));
+        assert!(!is_authorized_internal_nav_ipc(
+            "data:text/html,x",
+            Some("https://evil.com"),
+            "about:import-all-0"
+        ));
+        assert!(!is_authorized_internal_nav_ipc(
+            "https://evil.com",
+            Some("about:welcome"),
+            "about:clear-history-all"
+        ));
+        assert!(!is_authorized_internal_nav_ipc(
+            "about:blank",
+            Some("about:blank"),
+            "about:clear-history-all"
+        ));
     }
 
     #[test]
