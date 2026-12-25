@@ -287,9 +287,12 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
         "settings" => {
             let cx = x + s * 0.5;
             let cy = y + s * 0.5;
-            let r = s * 0.3;
-            let k = r * 0.55;
+            let r = s * 0.24;
+            let outer = s * 0.38;
+            let thin = make_stroke((s * 0.085).max(1.0));
             let mut pb = PathBuilder::new();
+            // Center gear circle
+            let k = r * 0.55;
             pb.move_to(cx, cy - r);
             pb.quad_to(cx + k, cy - r, cx + r, cy - k);
             pb.quad_to(cx + r, cy, cx + r, cy + k);
@@ -299,24 +302,86 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
             pb.quad_to(cx - r, cy, cx - r, cy - k);
             pb.quad_to(cx - k, cy - r, cx, cy - r);
             pb.close();
-            if let Some(p) = pb.finish() {
-                pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            // 6 radial ticks
+            for i in 0..6 {
+                let angle = (i as f32) * std::f32::consts::PI / 3.0;
+                let (sin_a, cos_a) = angle.sin_cos();
+                pb.move_to(cx + r * cos_a, cy + r * sin_a);
+                pb.line_to(cx + outer * cos_a, cy + outer * sin_a);
             }
-            // Center dot
-            let mut pb2 = PathBuilder::new();
-            let dr = s * 0.08;
-            pb2.move_to(cx, cy - dr);
-            pb2.quad_to(cx + dr * 0.55, cy - dr, cx + dr, cy - dr * 0.55);
-            pb2.quad_to(cx + dr, cy, cx + dr * 0.55, cy + dr);
-            pb2.quad_to(cx, cy + dr, cx - dr * 0.55, cy + dr);
-            pb2.quad_to(cx - dr, cy + dr, cx - dr, cy + dr * 0.55);
-            pb2.quad_to(cx - dr, cy, cx - dr * 0.55, cy - dr);
-            pb2.quad_to(cx, cy - dr, cx, cy - dr);
-            pb2.close();
-            if let Some(p) = pb2.finish() {
-                let mut white_paint = Paint::default();
-                white_paint.set_color_rgba8(255, 255, 255, 255);
-                pixmap.fill_path(&p, &white_paint, FillRule::Winding, Transform::identity(), None);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &paint, &thin, Transform::identity(), None);
+            }
+        }
+        "win_minimize" => {
+            let y_mid = (y + s * 0.5).round() + 0.5;
+            let thin = Stroke {
+                width: (s * 0.1).clamp(1.0, 1.25),
+                miter_limit: 4.0,
+                line_cap: tiny_skia::LineCap::Butt,
+                line_join: tiny_skia::LineJoin::Miter,
+                dash: None,
+            };
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + s * 0.05, y_mid);
+            pb.line_to(x + s * 0.95, y_mid);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &paint, &thin, Transform::identity(), None);
+            }
+        }
+        "win_maximize" => {
+            let thin = Stroke {
+                width: (s * 0.1).clamp(1.0, 1.25),
+                miter_limit: 4.0,
+                line_cap: tiny_skia::LineCap::Square,
+                line_join: tiny_skia::LineJoin::Miter,
+                dash: None,
+            };
+            let pad = s * 0.08;
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + pad, y + pad);
+            pb.line_to(x + s - pad, y + pad);
+            pb.line_to(x + s - pad, y + s - pad);
+            pb.line_to(x + pad, y + s - pad);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &paint, &thin, Transform::identity(), None);
+            }
+        }
+        "win_restore" => {
+            let thin = Stroke {
+                width: (s * 0.1).clamp(1.0, 1.2),
+                miter_limit: 4.0,
+                line_cap: tiny_skia::LineCap::Square,
+                line_join: tiny_skia::LineJoin::Miter,
+                dash: None,
+            };
+            // Back square (top-right offset)
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + s * 0.28, y + s * 0.24);
+            pb.line_to(x + s * 0.28, y + s * 0.08);
+            pb.line_to(x + s * 0.92, y + s * 0.08);
+            pb.line_to(x + s * 0.92, y + s * 0.72);
+            pb.line_to(x + s * 0.76, y + s * 0.72);
+            // Front square
+            pb.move_to(x + s * 0.08, y + s * 0.28);
+            pb.line_to(x + s * 0.72, y + s * 0.28);
+            pb.line_to(x + s * 0.72, y + s * 0.92);
+            pb.line_to(x + s * 0.08, y + s * 0.92);
+            pb.close();
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &paint, &thin, Transform::identity(), None);
+            }
+        }
+        "win_close" => {
+            let thin = make_stroke((s * 0.1).clamp(1.0, 1.25));
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + s * 0.1, y + s * 0.1);
+            pb.line_to(x + s * 0.9, y + s * 0.9);
+            pb.move_to(x + s * 0.9, y + s * 0.1);
+            pb.line_to(x + s * 0.1, y + s * 0.9);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &paint, &thin, Transform::identity(), None);
             }
         }
         "key" => {
@@ -622,6 +687,10 @@ mod tests {
             "extension",
             "devtools",
             "incognito",
+            "win_minimize",
+            "win_maximize",
+            "win_restore",
+            "win_close",
         ];
         let color = Color::from_f32(0.1, 0.2, 0.3, 1.0);
         for name in names {

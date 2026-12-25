@@ -13,6 +13,7 @@ const INTERNAL_PAGES: &[(&str, &str)] = &[
     ("OxiVault — Şifre Kasası", "about:vault"),
     ("Güvenlik ve TLS", "about:security"),
     ("OxiShield — Koruma", "about:shield"),
+    ("Performans ve Hızlandırma", "about:performance"),
     ("Yer İmleri", "about:bookmarks"),
     ("Geçmiş", "about:history"),
     ("İndirilenler", "about:downloads"),
@@ -210,20 +211,18 @@ pub fn draw_omnibox(
             );
         }
 
-        let (badge_label, badge_color) = match item.kind {
-            SuggestionKind::Bookmark => ("★", Color::new(249, 171, 0, 255)),
-            SuggestionKind::History => ("↺", Color::new(95, 99, 104, 255)),
-            SuggestionKind::InternalPage => ("⚙", Color::new(26, 115, 232, 255)),
+        let (icon_name, badge_color) = match item.kind {
+            SuggestionKind::Bookmark => ("star", Color::new(249, 171, 0, 255)),
+            SuggestionKind::History => ("history", Color::new(95, 99, 104, 255)),
+            SuggestionKind::InternalPage => ("settings", Color::new(26, 115, 232, 255)),
         };
-        crate::render::draw_ui_text(
+        crate::icons::draw_icon(
             pixmap,
-            badge_label,
+            icon_name,
             18.0 * scale,
             (row_y + 7.0) * scale,
-            20.0 * scale,
-            12.0 * scale,
+            14.0 * scale,
             badge_color,
-            TextAlign::Left,
         );
 
         let title_x = 40.0;

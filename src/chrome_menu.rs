@@ -30,6 +30,7 @@ pub enum MenuAction {
     ZoomIn,
     Security,
     Shield,
+    Performance,
     Settings,
 }
 
@@ -47,6 +48,7 @@ const MENU_ITEMS: &[(MenuAction, &str, f32)] = &[
     (MenuAction::ZoomIn, "+", 28.0),
     (MenuAction::Security, "Güvenlik", 66.0),
     (MenuAction::Shield, "Kalkan", 56.0),
+    (MenuAction::Performance, "Performans", 70.0),
     (MenuAction::Settings, "Ayarlar", 58.0),
 ];
 

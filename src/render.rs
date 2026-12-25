@@ -248,12 +248,13 @@ fn draw_text(
             TextAlign::Right => x + (max_width - line_width).max(0.0),
             TextAlign::Left | TextAlign::Justify => x,
         };
-        let baseline = line_top + ascent;
+        let baseline = (line_top + ascent).round();
         let mut caret = line_x;
 
         for ch in line.chars() {
             let glyph_id = font.glyph_id(ch);
-            let glyph = glyph_id.with_scale_and_position(scale, point(caret, baseline));
+            let snapped_x = caret.round();
+            let glyph = glyph_id.with_scale_and_position(scale, point(snapped_x, baseline));
 
             if let Some(outlined) = font.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
@@ -330,6 +331,17 @@ fn load_system_font() -> Option<FontArc> {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
 
+    #[cfg(target_os = "windows")]
+    let families = [
+        fontdb::Family::Name("Segoe UI Variable Text"),
+        fontdb::Family::Name("Segoe UI Variable"),
+        fontdb::Family::Name("Segoe UI"),
+        fontdb::Family::Name("Tahoma"),
+        fontdb::Family::Name("Arial"),
+        fontdb::Family::SansSerif,
+        fontdb::Family::Serif,
+    ];
+    #[cfg(not(target_os = "windows"))]
     let families = [
         fontdb::Family::Name("Helvetica Neue"),
         fontdb::Family::Name("Helvetica"),
@@ -497,7 +509,13 @@ fn blend_pixel(pixmap: &mut tiny_skia::Pixmap, x: i32, y: i32, color: Color, cov
         return;
     }
 
-    let alpha = (color.a * coverage).clamp(0.0, 1.0);
+    let is_dark_ink = (color.r + color.g + color.b) < 1.5;
+    let eff_cov = if is_dark_ink {
+        coverage.clamp(0.0, 1.0).powf(0.76)
+    } else {
+        coverage.clamp(0.0, 1.0)
+    };
+    let alpha = (color.a * eff_cov).clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return;
     }
@@ -765,5 +783,31 @@ mod tests {
         assert!(pixmap.pixel(16, 14).unwrap().alpha() > 0);
         assert!(pixmap.pixel(44, 22).unwrap().alpha() > 0);
         assert!(pixmap.pixel(4, 36).unwrap().alpha() > 0);
+    }
+
+    #[test]
+    fn blend_pixel_dark_ink_contrast_curve_darkens_mid_coverage_without_overflow() {
+        let mut pixmap = tiny_skia::Pixmap::new(4, 1).unwrap();
+        pixmap.fill(tiny_skia::Color::WHITE);
+
+        let dark_ink = Color::new(32, 33, 36, 255);
+        blend_pixel(&mut pixmap, 0, 0, dark_ink, 0.5);
+        let px_mid = pixmap.pixel(0, 0).unwrap();
+        // Linear 0.5 blend of 32 onto 255 would be ~144; powf(0.76) ~0.59 gives ~123 (darker)
+        let linear_mid = ((dark_ink.r * 0.5 + 1.0 * 0.5) * 255.0).round() as u8;
+        assert!(
+            px_mid.red() < linear_mid,
+            "expected dark ink contrast curve to darken mid-coverage ({} < {})",
+            px_mid.red(),
+            linear_mid
+        );
+
+        // Extreme coverage values must clamp cleanly to [0, 255]
+        blend_pixel(&mut pixmap, 1, 0, dark_ink, 0.0);
+        assert_eq!(pixmap.pixel(1, 0).unwrap().red(), 255);
+        blend_pixel(&mut pixmap, 2, 0, dark_ink, 2.5);
+        assert_eq!(pixmap.pixel(2, 0).unwrap().red(), 32);
+        blend_pixel(&mut pixmap, 3, 0, Color::new(255, 255, 255, 255), 0.5);
+        assert_eq!(pixmap.pixel(3, 0).unwrap().red(), 255);
     }
 }
