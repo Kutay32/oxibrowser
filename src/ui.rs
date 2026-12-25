@@ -24,6 +24,7 @@ const TOOLBAR_HEIGHT: f32 = 50.0;
 const CHROME_HEIGHT: f32 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + 1.0;
 const SCROLLBAR_WIDTH: f32 = 8.0;
 const SCROLL_EASE_SECONDS: f32 = 0.10;
+const MAX_VAULT_COPY_BYTES: usize = 8192;
 
 // Chrome hit region IDs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,6 +36,7 @@ enum ChromeHit {
     Bookmark,
     NewTab,
     CloseTab(usize),
+    Vault,
     Profile,
     Menu,
 }
@@ -83,6 +85,8 @@ impl BrowserUI {
             scale_factor: 1.0,
             url_input: crate::url_input::UrlInputState::new(),
             pending_shortcuts: Arc::new(Mutex::new(Vec::new())),
+            pending_vault_actions: Arc::new(Mutex::new(Vec::new())),
+            pending_copy_texts: Arc::new(Mutex::new(Vec::new())),
         };
 
         event_loop
@@ -116,6 +120,8 @@ struct BrowserApp {
     scale_factor: f64,
     url_input: crate::url_input::UrlInputState,
     pending_shortcuts: Arc<Mutex<Vec<String>>>,
+    pending_vault_actions: Arc<Mutex<Vec<(u32, String, serde_json::Value)>>>,
+    pending_copy_texts: Arc<Mutex<Vec<(u32, String, String)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,6 +131,8 @@ struct BrowserIpcMessage {
     username: Option<String>,
     password: Option<String>,
     action: Option<String>,
+    payload: Option<serde_json::Value>,
+    text: Option<String>,
 }
 
 #[derive(Clone)]
@@ -147,6 +155,7 @@ struct ChromeSnapshot {
     incognito: bool,
     user_display_name: String,
     user_avatar_color: u32,
+    vault_state: crate::vault_locker::VaultLockState,
 }
 
 #[derive(Clone)]
@@ -353,6 +362,9 @@ impl ApplicationHandler for BrowserApp {
                             if let Some(id) = target_id {
                                 self.close_tab(id);
                             }
+                        }
+                        Some(ChromeHit::Vault) => {
+                            self.navigate_active("about:vault");
                         }
                         Some(ChromeHit::Profile) => {
                             self.navigate_active("about:profile");
@@ -662,6 +674,11 @@ impl ApplicationHandler for BrowserApp {
                             drop(browser);
                             self.request_redraw();
                         }
+                        PhysicalKey::Code(KeyCode::KeyL) if primary && is_shift => {
+                            // Cmd/Ctrl + Shift + L → OxiVault kasasını kilitle
+                            drop(browser);
+                            self.lock_vault_now();
+                        }
                         PhysicalKey::Code(KeyCode::KeyL) if primary => {
                             // Cmd+L / Ctrl+L → focus URL bar
                             drop(browser);
@@ -702,6 +719,17 @@ impl ApplicationHandler for BrowserApp {
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
         self.drain_pending_shortcuts();
+        self.drain_pending_vault_actions();
+        self.drain_pending_copy_texts();
+        let auto_locked = {
+            let mut browser = self.lock_browser();
+            browser.vault_locker.check_auto_lock()
+        };
+        if auto_locked {
+            self.last_autofill_keys.clear();
+            self.refresh_active_if_vault_page();
+            self.request_redraw();
+        }
         self.apply_password_autofill();
         let browser_loading = self
             .ui
@@ -801,6 +829,8 @@ impl BrowserApp {
         let browser_for_download_finished = self.ui.clone();
         let browser_for_ipc = self.ui.clone();
         let shortcuts_for_ipc = self.pending_shortcuts.clone();
+        let vault_actions_for_ipc = self.pending_vault_actions.clone();
+        let copy_texts_for_ipc = self.pending_copy_texts.clone();
 
         let init_script = format!(
             "{}\n{}",
@@ -854,6 +884,30 @@ impl BrowserApp {
                             if let Some(action) = parse_shortcut_action(&raw_action) {
                                 if let Ok(mut queue) = shortcuts_for_ipc.lock() {
                                     queue.push(action.to_string());
+                                }
+                            }
+                        }
+                    }
+                    "vault-action" => {
+                        if is_internal_ipc_source(&source_url)
+                            && !source_url.trim().starts_with("file://")
+                        {
+                            if let Some(payload) = message.payload {
+                                if let Ok(mut queue) = vault_actions_for_ipc.lock() {
+                                    queue.push((tab_id, source_url, payload));
+                                }
+                            }
+                        }
+                    }
+                    "copy-text" => {
+                        if is_internal_ipc_source(&source_url)
+                            && !source_url.trim().starts_with("file://")
+                        {
+                            if let Some(text) = message.text {
+                                if text.len() <= MAX_VAULT_COPY_BYTES {
+                                    if let Ok(mut queue) = copy_texts_for_ipc.lock() {
+                                        queue.push((tab_id, source_url, text));
+                                    }
                                 }
                             }
                         }
@@ -1245,7 +1299,127 @@ impl BrowserApp {
                 "next-tab" => self.switch_to_next_tab(),
                 "back" => self.go_back_active(),
                 "forward" => self.go_forward_active(),
+                "lock-vault" => self.lock_vault_now(),
                 _ => {}
+            }
+        }
+    }
+
+    fn lock_vault_now(&mut self) {
+        {
+            let mut browser = self.lock_browser();
+            browser.vault_locker.lock();
+            browser.vault_generated_password.clear();
+            browser.vault_search_query.clear();
+            browser.vault_ui_feedback = Some((true, "OxiVault kilitlendi.".to_string()));
+            browser.status_message = "OxiVault kilitlendi.".to_string();
+        }
+        self.last_autofill_keys.clear();
+        self.refresh_active_if_vault_page();
+        self.request_redraw();
+    }
+
+    fn refresh_active_if_vault_page(&mut self) {
+        let maybe_refresh = {
+            let browser = self.lock_browser();
+            let active_is_vault = browser
+                .active_tab()
+                .map(|t| t.url == "about:vault")
+                .unwrap_or(false);
+            if active_is_vault {
+                let id = browser.active_tab_id();
+                let target = browser.navigation_target_for_url("about:vault");
+                Some((id, target))
+            } else {
+                None
+            }
+        };
+        if let Some((Some(tab_id), target)) = maybe_refresh {
+            if let Some(webview) = self.webviews.get(&tab_id) {
+                apply_navigation_target(webview, target);
+            }
+        }
+    }
+
+    fn drain_pending_vault_actions(&mut self) {
+        let actions: Vec<(u32, String, serde_json::Value)> = match self.pending_vault_actions.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        if actions.is_empty() {
+            return;
+        }
+        let mut should_clear_autofill = false;
+        let mut affected_tabs: Vec<u32> = Vec::new();
+        {
+            let mut browser = self.lock_browser();
+            for (tab_id, source_url, raw_payload) in actions {
+                let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                if !is_authorized_vault_ipc(&source_url, tab_url) {
+                    log::warn!(
+                        "Yetkisiz vault-action IPC reddedildi (tab={tab_id}, source={source_url}, tab_url={tab_url:?})"
+                    );
+                    continue;
+                }
+                if let Ok(payload) =
+                    serde_json::from_value::<crate::vault_locker::VaultActionPayload>(raw_payload)
+                {
+                    if payload.action == "lock" {
+                        should_clear_autofill = true;
+                    }
+                    let _ = browser.handle_vault_action(&payload);
+                    if !affected_tabs.contains(&tab_id) {
+                        affected_tabs.push(tab_id);
+                    }
+                }
+            }
+        }
+        if should_clear_autofill {
+            self.last_autofill_keys.clear();
+        }
+        for tab_id in affected_tabs {
+            let maybe_target = {
+                let browser = self.lock_browser();
+                let is_vault = browser
+                    .tab(tab_id)
+                    .map(|t| t.url == "about:vault")
+                    .unwrap_or(false);
+                if is_vault {
+                    Some(browser.navigation_target_for_url("about:vault"))
+                } else {
+                    None
+                }
+            };
+            if let Some(target) = maybe_target {
+                if let Some(webview) = self.webviews.get(&tab_id) {
+                    apply_navigation_target(webview, target);
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn drain_pending_copy_texts(&mut self) {
+        let items: Vec<(u32, String, String)> = match self.pending_copy_texts.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        if items.is_empty() {
+            return;
+        }
+        for (tab_id, source_url, text) in items {
+            if text.len() > MAX_VAULT_COPY_BYTES {
+                continue;
+            }
+            let authorized = {
+                let browser = self.lock_browser();
+                let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                is_authorized_vault_ipc(&source_url, tab_url)
+            };
+            if authorized {
+                crate::win_focus::clipboard_set_text(&text);
+            } else {
+                log::warn!("Yetkisiz copy-text IPC reddedildi (tab={tab_id}, source={source_url})");
             }
         }
     }
@@ -1606,6 +1780,7 @@ impl ChromeSnapshot {
             incognito,
             user_display_name,
             user_avatar_color,
+            vault_state: browser.vault_locker.state(),
         }
     }
 }
@@ -1689,6 +1864,15 @@ fn is_internal_ipc_source(source_url: &str) -> bool {
         || trimmed.starts_with("file://")
 }
 
+/// `vault-action` ve `copy-text` IPC mesajları için katı yetki doğrulaması.
+/// `file://` ve dış kaynaklar reddedilir; aktif sekmenin gerçek URL'i `about:vault` olmalıdır.
+fn is_authorized_vault_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
+    let trimmed = source_url.trim();
+    tab_url == Some("about:vault")
+        && is_internal_ipc_source(trimmed)
+        && !trimmed.starts_with("file://")
+}
+
 fn parse_shortcut_action(action: &str) -> Option<&'static str> {
     match action {
         "incognito-tab" => Some("incognito-tab"),
@@ -1701,6 +1885,7 @@ fn parse_shortcut_action(action: &str) -> Option<&'static str> {
         "next-tab" => Some("next-tab"),
         "back" => Some("back"),
         "forward" => Some("forward"),
+        "lock-vault" => Some("lock-vault"),
         _ => None,
     }
 }
@@ -1716,6 +1901,8 @@ fn shortcut_forwarder_script() -> &'static str {
     var action = null;
     if (primary && e.shiftKey && k === 'n') {
       action = 'incognito-tab';
+    } else if (primary && e.shiftKey && k === 'l') {
+      action = 'lock-vault';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'l') {
       action = 'focus-url';
     } else if (primary && !e.shiftKey && !e.altKey && k === 't') {
@@ -2112,7 +2299,7 @@ fn draw_toolbar(
 
     // URL bar
     let address_x = 128.0 * scale;
-    let address_w = (logical_width - 128.0 - 104.0).max(140.0) * scale;
+    let address_w = (logical_width - 128.0 - 126.0).max(140.0) * scale;
 
     // URL bar background
     let url_bg = if chrome.url_bar_focused {
@@ -2239,6 +2426,34 @@ fn draw_toolbar(
         y + 15.0 * scale,
         20.0 * scale,
         star_color,
+    );
+
+    // Vault button (OxiVault key icon)
+    let vault_x = width - 114.0 * scale;
+    let vault_hover = hovered_toolbar_btn == Some(ChromeHit::Vault);
+    if vault_hover {
+        fill_rounded_rect(
+            pixmap,
+            vault_x,
+            y + 12.0 * scale,
+            28.0 * scale,
+            28.0 * scale,
+            14.0 * scale,
+            Color::new(232, 234, 237, 255),
+        );
+    }
+    let vault_color = match chrome.vault_state {
+        crate::vault_locker::VaultLockState::Unlocked => Color::new(52, 168, 83, 255),
+        crate::vault_locker::VaultLockState::Locked => Color::new(217, 119, 6, 255),
+        crate::vault_locker::VaultLockState::Uninitialized => Color::new(95, 99, 104, 255),
+    };
+    icons::draw_icon(
+        pixmap,
+        "key",
+        vault_x + 4.0 * scale,
+        y + 16.0 * scale,
+        20.0 * scale,
+        vault_color,
     );
 
     // Profile button
@@ -2578,9 +2793,9 @@ fn hit_test(
         return Some(ChromeHit::Refresh);
     }
 
-    // URL bar: x=128..width-104, y=toolbar_y+8..toolbar_y+44
+    // URL bar: x=128..width-126, y=toolbar_y+8..toolbar_y+44
     let url_x = 128.0;
-    let url_right = (logical_width - 104.0).max(url_x + 100.0);
+    let url_right = (logical_width - 126.0).max(url_x + 100.0);
     // Bookmark star at the right side of URL bar
     if mx >= url_right - 42.0
         && mx < url_right - 10.0
@@ -2591,6 +2806,15 @@ fn hit_test(
     }
     if mx >= url_x && mx < url_right && my >= toolbar_y + 8.0 && my < toolbar_y + 44.0 {
         return Some(ChromeHit::UrlBar);
+    }
+
+    // Vault: x=width-114..width-86
+    if mx >= logical_width - 114.0
+        && mx < logical_width - 86.0
+        && my >= toolbar_y + 12.0
+        && my < toolbar_y + 40.0
+    {
+        return Some(ChromeHit::Vault);
     }
 
     // Profile: x=width-78..width-50
@@ -2666,8 +2890,12 @@ mod tests {
         assert_eq!(hit_test(95.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::Refresh));
         assert_eq!(hit_test(300.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::UrlBar));
         assert_eq!(
-            hit_test(w - 130.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            hit_test(w - 152.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
             Some(ChromeHit::Bookmark)
+        );
+        assert_eq!(
+            hit_test(w - 100.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            Some(ChromeHit::Vault)
         );
         assert_eq!(
             hit_test(w - 64.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
@@ -2708,6 +2936,18 @@ mod tests {
         assert!(is_internal_ipc_source("data:text/html,hi"));
         assert!(!is_internal_ipc_source("https://example.com"));
         assert!(!is_internal_ipc_source("http://evil.example/page"));
+    }
+
+    #[test]
+    fn authorized_vault_ipc_requires_about_vault_tab_and_blocks_file_origin() {
+        assert!(is_authorized_vault_ipc("", Some("about:vault")));
+        assert!(is_authorized_vault_ipc("about:blank", Some("about:vault")));
+        assert!(is_authorized_vault_ipc("data:text/html,ok", Some("about:vault")));
+        assert!(!is_authorized_vault_ipc("file:///C:/evil.html", Some("about:vault")));
+        assert!(!is_authorized_vault_ipc("https://evil.example", Some("about:vault")));
+        assert!(!is_authorized_vault_ipc("data:text/html,evil", Some("about:welcome")));
+        assert!(!is_authorized_vault_ipc("about:blank", Some("https://example.com")));
+        assert!(!is_authorized_vault_ipc("", None));
     }
 
     #[test]
