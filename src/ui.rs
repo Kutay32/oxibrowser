@@ -206,13 +206,14 @@ impl BrowserUI {
             pending_cookie_sweeps: Arc::new(Mutex::new(Vec::new())),
             pending_start_searches: Arc::new(Mutex::new(Vec::new())),
             pending_pick_download_dir: Arc::new(Mutex::new(false)),
+            pending_html_fullscreen: Arc::new(Mutex::new(None)),
             last_window_title: String::new(),
             last_titlebar_click: None,
             anim_last_frame: None,
             loading_phase: 0.0,
             close_hover_alpha: 0.0,
             is_maximized: false,
-            is_fullscreen: false,
+            fullscreen: FullscreenState::default(),
             tab_drag: None,
         };
 
@@ -284,14 +285,104 @@ struct BrowserApp {
     pending_cookie_sweeps: Arc<Mutex<Vec<(u32, String)>>>,
     pending_start_searches: Arc<Mutex<Vec<String>>>,
     pending_pick_download_dir: Arc<Mutex<bool>>,
+    pending_html_fullscreen: Arc<Mutex<Option<(u32, bool)>>>,
     last_window_title: String,
     last_titlebar_click: Option<(Instant, f32, f32)>,
     anim_last_frame: Option<Instant>,
     loading_phase: f32,
     close_hover_alpha: f32,
     is_maximized: bool,
-    is_fullscreen: bool,
+    fullscreen: FullscreenState,
     tab_drag: Option<TabDragState>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct FullscreenState {
+    user_fullscreen: bool,
+    html_tab_id: Option<u32>,
+    restore_maximized: bool,
+}
+
+impl FullscreenState {
+    fn is_active(&self) -> bool {
+        self.user_fullscreen || self.html_tab_id.is_some()
+    }
+
+    fn enter_user(&mut self, currently_maximized: bool) {
+        if !self.is_active() {
+            self.restore_maximized = currently_maximized;
+        }
+        self.user_fullscreen = true;
+    }
+
+    /// Kullanıcı veya OS tam ekrandan çıktığında önceki HTML5 sekme kimliğini ve
+    /// geri yüklenecek maximized bilgisini döndürüp tüm bayrakları temizler.
+    fn exit_all(&mut self) -> (Option<u32>, bool) {
+        let html_tab = self.html_tab_id.take();
+        let restore_max = self.restore_maximized;
+        self.user_fullscreen = false;
+        self.restore_maximized = false;
+        (html_tab, restore_max)
+    }
+
+    /// Aktif sekmeden gelen HTML5 fullscreen durumunu uygular.
+    /// `(durum_degisti, yeni_aktiflik, maximize_geri_yukle)` döndürür.
+    fn set_html(&mut self, tab_id: u32, active: bool, currently_maximized: bool) -> (bool, bool, bool) {
+        let was_active = self.is_active();
+        if active {
+            if !was_active {
+                self.restore_maximized = currently_maximized;
+            }
+            self.html_tab_id = Some(tab_id);
+            (was_active != self.is_active(), true, false)
+        } else {
+            if self.html_tab_id == Some(tab_id) {
+                self.html_tab_id = None;
+            }
+            let now_active = self.is_active();
+            if was_active && !now_active {
+                let restore_max = self.restore_maximized;
+                self.restore_maximized = false;
+                (true, false, restore_max)
+            } else {
+                (false, now_active, false)
+            }
+        }
+    }
+
+    /// Aktif sekme değiştiğinde veya kapandığında yalnızca HTML5 kaynaklı tam ekrandan çıkar.
+    /// `(pencere_degisti, eski_html_sekme_id, maximize_geri_yukle)` döndürür.
+    fn clear_html_if_other_tab(&mut self, active_tab_id: Option<u32>) -> (bool, Option<u32>, bool) {
+        let Some(fs_tab) = self.html_tab_id else {
+            return (false, None, false);
+        };
+        if active_tab_id == Some(fs_tab) {
+            return (false, None, false);
+        }
+        self.html_tab_id = None;
+        if self.user_fullscreen {
+            (false, Some(fs_tab), false)
+        } else {
+            let restore_max = self.restore_maximized;
+            self.restore_maximized = false;
+            (true, Some(fs_tab), restore_max)
+        }
+    }
+
+    fn sync_os_fullscreen(&mut self, os_active: bool) -> Option<u32> {
+        if !os_active && self.is_active() {
+            let html_tab = self.html_tab_id.take();
+            self.user_fullscreen = false;
+            self.restore_maximized = false;
+            return html_tab;
+        }
+        None
+    }
+}
+
+pub fn is_authorized_html_fullscreen_source(source_url: &str) -> bool {
+    let lower = source_url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,6 +398,7 @@ struct BrowserIpcMessage {
     total: Option<usize>,
     blocked_requests: Option<u64>,
     blocked_cookies: Option<u64>,
+    fullscreen: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -474,7 +566,10 @@ impl ApplicationHandler for BrowserApp {
                 }
                 if let Some(ref window) = self.window {
                     self.is_maximized = window.is_maximized();
-                    self.is_fullscreen = window.fullscreen().is_some();
+                    let os_fs = window.fullscreen().is_some();
+                    if let Some(html_tab) = self.fullscreen.sync_os_fullscreen(os_fs) {
+                        self.exit_fullscreen_in_page(html_tab);
+                    }
                 }
                 if size.width > 0 && size.height > 0 {
                     self.pixmap = Pixmap::new(size.width, size.height);
@@ -1006,8 +1101,8 @@ impl ApplicationHandler for BrowserApp {
                             }
                         }
                         Some(ChromeHit::WinMaximize) => {
-                            if self.is_fullscreen {
-                                self.toggle_fullscreen();
+                            if self.fullscreen.is_active() {
+                                self.exit_fullscreen();
                             } else if let Some(ref window) = self.window {
                                 let next = !window.is_maximized();
                                 window.set_maximized(next);
@@ -1131,8 +1226,8 @@ impl ApplicationHandler for BrowserApp {
                                 if is_double {
                                     self.last_titlebar_click = None;
                                     self.mouse_down = false;
-                                    if self.is_fullscreen {
-                                        self.toggle_fullscreen();
+                                    if self.fullscreen.is_active() {
+                                        self.exit_fullscreen();
                                     } else if let Some(ref window) = self.window {
                                         let next = !window.is_maximized();
                                         window.set_maximized(next);
@@ -1466,8 +1561,8 @@ impl ApplicationHandler for BrowserApp {
                         PhysicalKey::Code(KeyCode::F11) => {
                             self.toggle_fullscreen();
                         }
-                        PhysicalKey::Code(KeyCode::Escape) if self.is_fullscreen => {
-                            self.toggle_fullscreen();
+                        PhysicalKey::Code(KeyCode::Escape) if self.fullscreen.is_active() => {
+                            self.exit_fullscreen();
                         }
                         PhysicalKey::Code(KeyCode::PageUp)
                             if self.focus_target == FocusTarget::WebPage =>
@@ -1551,6 +1646,7 @@ impl ApplicationHandler for BrowserApp {
         self.drain_pending_https_upgrades();
         self.drain_pending_cookie_sweeps();
         self.drain_pending_shortcuts();
+        self.drain_pending_html_fullscreen();
         self.drain_pending_vault_actions();
         self.drain_pending_copy_texts();
         self.poll_ubol_background_tasks();
@@ -2013,38 +2109,105 @@ impl BrowserApp {
 
     fn snap_window(&mut self, side: crate::win_focus::SnapSide) {
         self.close_menu_popup(false);
+        let (html_tab, _) = self.fullscreen.exit_all();
+        if let Some(tab_id) = html_tab {
+            self.exit_fullscreen_in_page(tab_id);
+        }
         if let Some(ref window) = self.window {
-            if self.is_fullscreen || window.fullscreen().is_some() {
+            if window.fullscreen().is_some() {
                 window.set_fullscreen(None);
-                self.is_fullscreen = false;
             }
             if window.is_maximized() {
                 window.set_maximized(false);
             }
             crate::win_focus::snap_window_to_side(window, side);
             self.is_maximized = false;
-        } else {
-            self.is_fullscreen = false;
         }
         self.update_webview_bounds();
         self.request_redraw();
     }
 
     fn toggle_fullscreen(&mut self) {
-        self.close_menu_popup(false);
-        let next = !self.is_fullscreen;
-        self.is_fullscreen = next;
+        if self.fullscreen.is_active() {
+            self.exit_fullscreen();
+        } else {
+            let currently_max = self
+                .window
+                .as_ref()
+                .map(|w| w.is_maximized())
+                .unwrap_or(self.is_maximized);
+            self.fullscreen.enter_user(currently_max);
+            self.apply_fullscreen_window(true, false);
+        }
+    }
+
+    fn exit_fullscreen(&mut self) {
+        if !self.fullscreen.is_active() {
+            return;
+        }
+        let (html_tab, restore_max) = self.fullscreen.exit_all();
+        if let Some(tab_id) = html_tab {
+            self.exit_fullscreen_in_page(tab_id);
+        }
+        self.apply_fullscreen_window(false, restore_max);
+    }
+
+    fn apply_fullscreen_window(&mut self, active: bool, restore_maximized: bool) {
+        if active {
+            self.close_menu_popup(false);
+        }
         if let Some(ref window) = self.window {
-            let fs = if next {
-                Some(winit::window::Fullscreen::Borderless(None))
+            if active {
+                // winit 0.30 Windows: WS_MAXIMIZE açıkken tam ekrana geçip çıkınca pencere
+                // (0,0)-(1920,1080) boyutunda takılı kalabildiğinden önce WS_MAXIMIZE temizlenir.
+                if window.is_maximized() {
+                    window.set_maximized(false);
+                }
+                window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
             } else {
-                None
-            };
-            window.set_fullscreen(fs);
-            self.is_maximized = window.is_maximized();
+                window.set_fullscreen(None);
+                if restore_maximized {
+                    window.set_maximized(true);
+                    self.is_maximized = true;
+                } else {
+                    self.is_maximized = window.is_maximized();
+                }
+            }
         }
         self.update_webview_bounds();
         self.request_redraw();
+    }
+
+    fn exit_fullscreen_in_page(&self, tab_id: u32) {
+        if let Some(wv) = self.webviews.get(&tab_id) {
+            let _ = wv.evaluate_script(
+                "if (document.fullscreenElement || document.webkitFullscreenElement) { var ex = document.exitFullscreen || document.webkitExitFullscreen; if (ex) ex.call(document); }",
+            );
+        }
+    }
+
+    fn drain_pending_html_fullscreen(&mut self) {
+        let update = match self.pending_html_fullscreen.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => return,
+        };
+        let Some((tab_id, active)) = update else {
+            return;
+        };
+        let active_tab_id = self.lock_browser().active_tab_id();
+        if active_tab_id != Some(tab_id) {
+            return;
+        }
+        let currently_max = self
+            .window
+            .as_ref()
+            .map(|w| w.is_maximized())
+            .unwrap_or(self.is_maximized);
+        let (changed, now_active, restore_max) =
+            self.fullscreen.set_html(tab_id, active, currently_max);
+        if changed {
+            self.apply_fullscreen_window(now_active, restore_max);
+        }
     }
 
     fn current_webview_bounds(&self) -> WryRect {
@@ -2053,7 +2216,7 @@ impl BrowserApp {
             .as_ref()
             .map(|window| window.inner_size())
             .unwrap_or_else(|| winit::dpi::PhysicalSize::new(1024, 768));
-        let top_chrome = if self.is_fullscreen {
+        let top_chrome = if self.fullscreen.is_active() {
             0.0
         } else {
             self.top_chrome_height() as f64
@@ -2080,6 +2243,15 @@ impl BrowserApp {
             .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
         self.tab_last_active
             .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
+
+        let (exit_fs_window, stale_html_tab, restore_max) =
+            self.fullscreen.clear_html_if_other_tab(active_id);
+        if let Some(fs_tab) = stale_html_tab {
+            self.exit_fullscreen_in_page(fs_tab);
+        }
+        if exit_fs_window {
+            self.apply_fullscreen_window(false, restore_max);
+        }
 
         if let Some(active_tab_id) = active_id {
             self.tab_last_active.insert(active_tab_id, Instant::now());
@@ -2223,6 +2395,7 @@ impl BrowserApp {
         let find_results_for_ipc = self.pending_find_results.clone();
         let start_searches_for_ipc = self.pending_start_searches.clone();
         let pick_dl_for_ipc = self.pending_pick_download_dir.clone();
+        let html_fullscreen_for_ipc = self.pending_html_fullscreen.clone();
 
         let init_script = build_tab_init_script(adblock_enabled, cookie_policy);
 
@@ -2384,6 +2557,15 @@ impl BrowserApp {
                                     message.blocked_cookies.unwrap_or(0),
                                 );
                                 browser.shield.record_tracker_tick(tab_id, reqs, cookies);
+                            }
+                        }
+                    }
+                    "html-fullscreen" => {
+                        if is_authorized_html_fullscreen_source(&source_url) {
+                            if let Some(active) = message.fullscreen {
+                                if let Ok(mut slot) = html_fullscreen_for_ipc.lock() {
+                                    *slot = Some((tab_id, active));
+                                }
                             }
                         }
                     }
@@ -3265,9 +3447,7 @@ impl BrowserApp {
                 "lock-vault" => self.lock_vault_now(),
                 "fullscreen" => self.toggle_fullscreen(),
                 "exit-fullscreen" => {
-                    if self.is_fullscreen {
-                        self.toggle_fullscreen();
-                    }
+                    self.exit_fullscreen();
                 }
                 "move-tab-left" => {
                     if self.lock_browser().move_active_tab_by(-1) {
@@ -3762,7 +3942,7 @@ impl BrowserApp {
             _ => 0.0,
         };
 
-        if !self.is_fullscreen {
+        if !self.fullscreen.is_active() {
             draw_chrome_shell(
                 pixmap,
                 width,
@@ -3853,7 +4033,7 @@ impl BrowserApp {
                 let buf_w = buffer.width().get() as usize;
                 let buf_h = buffer.height().get() as usize;
                 let max_rows = buf_h.min(height as usize);
-                let rows_to_blit = if self.is_fullscreen && has_active_webview {
+                let rows_to_blit = if self.fullscreen.is_active() && has_active_webview {
                     0
                 } else if has_active_webview && !has_page_pixmap {
                     max_rows.min(chrome_px)
@@ -4353,6 +4533,15 @@ fn shortcut_forwarder_script() -> &'static str {
   }
   document.addEventListener('focusin', notifyFocus, true);
   document.addEventListener('pointerdown', notifyFocus, true);
+  function syncHtmlFullscreen() {
+    if (window.top !== window) return;
+    var active = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    try {
+      window.ipc.postMessage(JSON.stringify({ kind: 'html-fullscreen', fullscreen: active }));
+    } catch (_) {}
+  }
+  document.addEventListener('fullscreenchange', syncHtmlFullscreen, true);
+  document.addEventListener('webkitfullscreenchange', syncHtmlFullscreen, true);
   document.addEventListener('keydown', function (e) {
     var altGr = e.ctrlKey && e.altKey && !e.metaKey;
     var editable = isEditable(e.target);
@@ -5750,6 +5939,49 @@ mod tests {
         assert!(is_internal_ipc_source("data:text/html,hi"));
         assert!(!is_internal_ipc_source("https://example.com"));
         assert!(!is_internal_ipc_source("http://evil.example/page"));
+    }
+
+    #[test]
+    fn html_fullscreen_state_handles_html_user_tab_switch_and_maximize_restore() {
+        let mut st = FullscreenState::default();
+        assert!(!st.is_active());
+
+        // Büyütülmüş pencereden HTML5 fullscreen'e giriş/çıkış maximize durumunu korur
+        assert_eq!(st.set_html(1, true, true), (true, true, false));
+        assert!(st.is_active());
+        assert_eq!(st.set_html(1, false, false), (true, false, true));
+        assert!(!st.is_active());
+
+        // F11 açıkken HTML5 çıkışı F11'i kapatmaz
+        st.enter_user(true);
+        assert_eq!(st.set_html(2, true, false), (false, true, false));
+        assert_eq!(st.set_html(2, false, false), (false, true, false));
+        assert!(st.is_active());
+        assert_eq!(st.exit_all(), (None, true));
+        assert!(!st.is_active());
+
+        // Başka sekmeye geçişte yalnızca HTML5 tam ekranı kapanır
+        assert_eq!(st.set_html(3, true, true), (true, true, false));
+        assert_eq!(st.clear_html_if_other_tab(Some(3)), (false, None, false));
+        assert_eq!(st.clear_html_if_other_tab(Some(4)), (true, Some(3), true));
+        assert!(!st.is_active());
+
+        // Arka plan sekmesi çıkış sinyali aktif sekmenin tam ekranını bozmaz
+        assert_eq!(st.set_html(5, true, false), (true, true, false));
+        assert_eq!(st.set_html(6, false, false), (false, true, false));
+        assert!(st.is_active());
+    }
+
+    #[test]
+    fn html_fullscreen_source_and_init_script_guards() {
+        assert!(is_authorized_html_fullscreen_source("https://www.youtube.com/watch?v=abc"));
+        assert!(is_authorized_html_fullscreen_source("http://127.0.0.1:8080/video"));
+        assert!(!is_authorized_html_fullscreen_source("file:///C:/evil.html"));
+        assert!(!is_authorized_html_fullscreen_source("javascript:alert(1)"));
+        let script = build_tab_init_script(false, crate::cookies::CookiePolicyMode::AllowAll);
+        assert!(script.contains("fullscreenchange"));
+        assert!(script.contains("webkitfullscreenchange"));
+        assert!(script.contains("html-fullscreen"));
     }
 
     #[test]
