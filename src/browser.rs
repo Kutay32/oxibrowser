@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_ZOOM_PERCENT: u16 = 100;
+pub const MAX_CLOSED_TABS: usize = 25;
 pub const ZOOM_PRESETS: &[u16] = &[
     25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500,
 ];
@@ -41,6 +42,16 @@ pub struct Tab {
     pub loading: bool,
     #[serde(default)]
     pub incognito: bool,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTab {
+    pub title: String,
+    pub url: String,
+    pub zoom_percent: u16,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,6 +138,8 @@ pub struct BrowserSettings {
     pub extension_store_url: String,
     #[serde(default)]
     pub user_profile: Option<UserProfile>,
+    #[serde(default)]
+    pub show_bookmarks_bar: bool,
 }
 
 impl Default for BrowserSettings {
@@ -138,6 +151,7 @@ impl Default for BrowserSettings {
             sync_snapshot_path: None,
             extension_store_url: default_extension_store_url(),
             user_profile: None,
+            show_bookmarks_bar: false,
         }
     }
 }
@@ -326,6 +340,7 @@ pub struct Browser {
     pub vault_search_query: String,
     pub vault_generated_password: String,
     pub shield: crate::shield::PrivacyShield,
+    pub closed_tabs: Vec<ClosedTab>,
 }
 
 impl Browser {
@@ -363,6 +378,7 @@ impl Browser {
             vault_search_query: String::new(),
             vault_generated_password: String::new(),
             shield: crate::shield::PrivacyShield::new(),
+            closed_tabs: Vec::new(),
         }
     }
 
@@ -398,6 +414,7 @@ impl Browser {
             zoom_percent: DEFAULT_ZOOM_PERCENT,
             loading: false,
             incognito,
+            pinned: false,
         };
 
         self.tabs.push(tab);
@@ -482,14 +499,98 @@ impl Browser {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return false;
         };
+        if self.tabs[index].pinned {
+            self.status_message = "Sabitlenmiş sekme kapatılamaz (önce sabitlemeyi kaldırın).".to_string();
+            return false;
+        }
         self.shield.clear_tab(id);
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        if !removed.incognito && removed.url != "about:blank" {
+            self.closed_tabs.push(ClosedTab {
+                title: removed.title,
+                url: removed.url,
+                zoom_percent: removed.zoom_percent,
+                pinned: removed.pinned,
+            });
+            if self.closed_tabs.len() > MAX_CLOSED_TABS {
+                let overflow = self.closed_tabs.len() - MAX_CLOSED_TABS;
+                self.closed_tabs.drain(0..overflow);
+            }
+        }
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
         self.sync_active_tab_to_globals();
         self.persist_session();
         true
+    }
+
+    pub fn reopen_last_closed_tab(&mut self) -> Option<u32> {
+        let closed = self.closed_tabs.pop()?;
+        let id = self.new_tab_with_options(&closed.url, false);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            if !closed.title.is_empty() {
+                tab.title = closed.title;
+            }
+            tab.zoom_percent = closed.zoom_percent;
+            tab.pinned = closed.pinned;
+        }
+        if closed.pinned {
+            self.tabs.sort_by_key(|t| !t.pinned);
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                self.active_tab = idx;
+            }
+        }
+        self.sync_active_tab_to_globals();
+        self.persist_session();
+        Some(id)
+    }
+
+    pub fn toggle_pin_tab(&mut self, id: u32) -> bool {
+        let active_id = self.active_tab_id();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        tab.pinned = !tab.pinned;
+        let now_pinned = tab.pinned;
+        self.tabs.sort_by_key(|t| !t.pinned);
+        if let Some(aid) = active_id {
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == aid) {
+                self.active_tab = idx;
+            }
+        }
+        self.sync_active_tab_to_globals();
+        self.persist_session();
+        now_pinned
+    }
+
+    pub fn switch_to_tab_index(&mut self, idx: usize) -> bool {
+        if idx >= self.tabs.len() {
+            return false;
+        }
+        self.active_tab = idx;
+        self.sync_active_tab_to_globals();
+        true
+    }
+
+    pub fn switch_to_prev_tab(&mut self) -> Option<u32> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        self.active_tab = if self.active_tab == 0 {
+            self.tabs.len() - 1
+        } else {
+            self.active_tab - 1
+        };
+        self.sync_active_tab_to_globals();
+        self.active_tab_id()
+    }
+
+    pub fn toggle_bookmarks_bar(&mut self) -> bool {
+        let next = !self.profile.data.settings.show_bookmarks_bar;
+        self.profile.data.settings.show_bookmarks_bar = next;
+        let _ = self.profile.save();
+        next
     }
 
     pub fn plan_navigation(&mut self, input: &str) -> NavigationTarget {
@@ -3852,6 +3953,129 @@ mod tests {
             zoom_percent: DEFAULT_ZOOM_PERCENT,
             loading: false,
             incognito: false,
+            pinned: false,
         }
+    }
+
+    #[test]
+    fn reopen_closed_tab_is_lifo_and_restores_zoom() {
+        let guard = TempProfileGuard::new("reopen_lifo");
+        let mut browser = guard.browser();
+        let _t1 = browser.new_tab("https://a.example");
+        let t2 = browser.new_tab("https://b.example");
+        let t3 = browser.new_tab("https://c.example");
+        if let Some(tab) = browser.tabs.iter_mut().find(|t| t.id == t2) {
+            tab.zoom_percent = 125;
+            tab.title = "B Sayfası".to_string();
+        }
+        assert!(browser.close_tab_by_id(t2));
+        assert!(browser.close_tab_by_id(t3));
+
+        let r1 = browser.reopen_last_closed_tab().expect("c should reopen first");
+        assert_eq!(browser.tab(r1).unwrap().url, "https://c.example");
+
+        let r2 = browser.reopen_last_closed_tab().expect("b should reopen second");
+        let tab_b = browser.tab(r2).unwrap();
+        assert_eq!(tab_b.url, "https://b.example");
+        assert_eq!(tab_b.title, "B Sayfası");
+        assert_eq!(tab_b.zoom_percent, 125);
+        assert!(browser.reopen_last_closed_tab().is_none());
+    }
+
+    #[test]
+    fn incognito_and_blank_tabs_never_enter_closed_tabs() {
+        let guard = TempProfileGuard::new("closed_incog");
+        let mut browser = guard.browser();
+        let _base = browser.new_tab("https://base.example");
+        let incog = browser.new_incognito_tab("https://secret.example");
+        let blank = browser.new_tab("about:blank");
+
+        assert!(browser.close_tab_by_id(incog));
+        assert!(browser.close_tab_by_id(blank));
+        assert!(browser.closed_tabs.is_empty());
+        assert!(browser.reopen_last_closed_tab().is_none());
+    }
+
+    #[test]
+    fn closed_tabs_capped_at_max_25_dropping_oldest() {
+        let guard = TempProfileGuard::new("closed_cap");
+        let mut browser = guard.browser();
+        let _base = browser.new_tab("https://base.example");
+        for i in 0..30 {
+            let id = browser.new_tab(&format!("https://site{i}.example"));
+            assert!(browser.close_tab_by_id(id));
+        }
+        assert_eq!(browser.closed_tabs.len(), MAX_CLOSED_TABS);
+        assert_eq!(browser.closed_tabs.first().unwrap().url, "https://site5.example");
+        assert_eq!(browser.closed_tabs.last().unwrap().url, "https://site29.example");
+    }
+
+    #[test]
+    fn pinned_tab_cannot_be_closed_and_moves_left_keeping_active_tab() {
+        let guard = TempProfileGuard::new("pin_tab");
+        let mut browser = guard.browser();
+        let t1 = browser.new_tab("https://one.example");
+        let t2 = browser.new_tab("https://two.example");
+        let t3 = browser.new_tab("https://three.example");
+        assert!(browser.switch_to_tab_id(t2));
+
+        // t3'ü sabitle → sola taşınmalı, aktif sekme hâlâ t2 kalmalı
+        assert!(browser.toggle_pin_tab(t3));
+        assert_eq!(browser.tabs[0].id, t3);
+        assert_eq!(browser.tabs[1].id, t1);
+        assert_eq!(browser.tabs[2].id, t2);
+        assert_eq!(browser.active_tab_id(), Some(t2));
+
+        // Sabit sekme kapatılamaz
+        assert!(!browser.close_tab_by_id(t3));
+        assert!(browser.status_message.contains("Sabitlenmiş"));
+        assert!(browser.tab(t3).is_some());
+
+        // Sabitlemeyi kaldır → artık kapatılabilir
+        assert!(!browser.toggle_pin_tab(t3));
+        assert!(browser.close_tab_by_id(t3));
+        assert!(browser.tab(t3).is_none());
+    }
+
+    #[test]
+    fn switch_to_tab_index_checks_bounds() {
+        let guard = TempProfileGuard::new("tab_idx");
+        let mut browser = guard.browser();
+        let t1 = browser.new_tab("https://one.example");
+        let t2 = browser.new_tab("https://two.example");
+
+        assert!(browser.switch_to_tab_index(0));
+        assert_eq!(browser.active_tab_id(), Some(t1));
+        assert!(browser.switch_to_tab_index(1));
+        assert_eq!(browser.active_tab_id(), Some(t2));
+        assert!(!browser.switch_to_tab_index(2));
+        assert_eq!(browser.active_tab_id(), Some(t2));
+    }
+
+    #[test]
+    fn switch_to_prev_tab_wraps_around() {
+        let guard = TempProfileGuard::new("prev_tab");
+        let mut browser = guard.browser();
+        let t1 = browser.new_tab("https://one.example");
+        let t2 = browser.new_tab("https://two.example");
+        let t3 = browser.new_tab("https://three.example");
+
+        assert_eq!(browser.active_tab_id(), Some(t3));
+        assert_eq!(browser.switch_to_prev_tab(), Some(t2));
+        assert_eq!(browser.switch_to_prev_tab(), Some(t1));
+        assert_eq!(browser.switch_to_prev_tab(), Some(t3));
+    }
+
+    #[test]
+    fn toggle_bookmarks_bar_persists_to_disk() {
+        let guard = TempProfileGuard::new("bbar_persist");
+        {
+            let mut browser = guard.browser();
+            assert!(!browser.profile.data.settings.show_bookmarks_bar);
+            assert!(browser.toggle_bookmarks_bar());
+            assert!(browser.profile.data.settings.show_bookmarks_bar);
+        }
+        let reloaded = guard.browser();
+        assert!(reloaded.profile.data.settings.show_bookmarks_bar);
     }
 }

@@ -3,6 +3,7 @@
 pub mod autofill;
 pub mod autofill_banner;
 pub mod browser;
+pub mod chrome_menu;
 pub mod cookies;
 pub mod crypto;
 pub mod css;
@@ -14,6 +15,7 @@ pub mod input;
 pub mod js;
 pub mod layout;
 pub mod net;
+pub mod omnibox;
 pub mod page_styles;
 pub mod platform;
 pub mod render;
