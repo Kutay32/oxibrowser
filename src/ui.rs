@@ -139,7 +139,7 @@ struct BrowserApp {
     hovered_toolbar_btn: Option<ChromeHit>,
     active_autofill_banner: Option<crate::autofill_banner::AutofillBannerMode>,
     hovered_autofill_btn: Option<crate::autofill_banner::AutofillBannerHit>,
-    last_banner_check_key: Option<(u32, String, usize)>,
+    last_banner_check_key: Option<(u32, String, usize, u8)>,
     dismissed_unlock_banners: HashSet<(u32, String)>,
     hovered_link_url: Option<String>,
     window_width: f32,
@@ -541,6 +541,7 @@ impl ApplicationHandler for BrowserApp {
                                 };
                                 if let Some(url) = url_opt {
                                     let mut browser = self.lock_browser();
+                                    browser.vault_locker.touch_activity();
                                     browser.autofill.approve(tab_id, &url);
                                 }
                             }
@@ -1509,12 +1510,25 @@ impl BrowserApp {
         }
     }
 
+    fn vault_state_tag(state: crate::vault_locker::VaultLockState) -> u8 {
+        match state {
+            crate::vault_locker::VaultLockState::Uninitialized => 0,
+            crate::vault_locker::VaultLockState::Locked => 1,
+            crate::vault_locker::VaultLockState::Unlocked => 2,
+        }
+    }
+
     fn refresh_autofill_banner(&mut self) {
         let key_opt = {
             let browser = self.lock_browser();
-            browser
-                .active_tab()
-                .map(|tab| (tab.id, tab.url.clone(), browser.profile.data.passwords.len()))
+            browser.active_tab().map(|tab| {
+                (
+                    tab.id,
+                    tab.url.clone(),
+                    browser.profile.data.passwords.len() + browser.vault_locker.entry_count(),
+                    Self::vault_state_tag(browser.vault_locker.state()),
+                )
+            })
         };
         if key_opt.is_none() || self.last_banner_check_key == key_opt {
             return;
@@ -1528,14 +1542,17 @@ impl BrowserApp {
             let Some(tab) = browser.active_tab() else {
                 return;
             };
-            let key = (tab.id, tab.url.clone(), browser.profile.data.passwords.len());
+            let key = (
+                tab.id,
+                tab.url.clone(),
+                browser.profile.data.passwords.len() + browser.vault_locker.entry_count(),
+                Self::vault_state_tag(browser.vault_locker.state()),
+            );
             let banner = if tab.incognito || !tab.url.starts_with("https://") {
                 None
             } else {
                 let credentials = browser.credentials_for_url(&tab.url);
-                if credentials.is_empty() {
-                    None
-                } else {
+                if !credentials.is_empty() {
                     browser
                         .autofill
                         .should_prompt_banner(
@@ -1557,6 +1574,21 @@ impl BrowserApp {
                                 credential_count: prompt.credential_count,
                             }
                         })
+                } else if browser.vault_locked_for_url(&tab.url) {
+                    Browser::origin_for_url(&tab.url).and_then(|origin| {
+                        if self.dismissed_unlock_banners.contains(&(tab.id, origin.clone())) {
+                            None
+                        } else {
+                            Some(
+                                crate::autofill_banner::AutofillBannerMode::PromptUnlockVault {
+                                    tab_id: tab.id,
+                                    origin,
+                                },
+                            )
+                        }
+                    })
+                } else {
+                    None
                 }
             };
             (Some(key), banner)
@@ -1839,6 +1871,7 @@ impl BrowserApp {
         }
         self.last_autofill_keys.clear();
         self.refresh_active_if_vault_page();
+        self.refresh_autofill_banner_force();
         self.request_redraw();
     }
 
@@ -1919,6 +1952,7 @@ impl BrowserApp {
                 }
             }
         }
+        self.refresh_autofill_banner_force();
         self.request_redraw();
     }
 
@@ -2119,6 +2153,7 @@ impl BrowserApp {
 
         // Browser'dan render et (tek lock; HiDPI ölçekli)
         let scale = self.scale_factor as f32;
+        let banner_y = self.banner_y();
         let top_chrome = self.top_chrome_height();
         let (page_pixmap, chrome, scroll_offset, max_scroll, page_background) = {
             let ui = self.ui.clone();
@@ -2237,7 +2272,7 @@ impl BrowserApp {
             crate::autofill_banner::draw_autofill_banner(
                 pixmap,
                 width,
-                self.banner_y(),
+                banner_y,
                 banner_mode,
                 self.hovered_autofill_btn,
                 scale,
