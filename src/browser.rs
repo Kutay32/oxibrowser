@@ -528,6 +528,7 @@ pub struct Browser {
     pub pending_sleep_now: bool,
     pub ubol_status: crate::adblock::UbolStatus,
     pub pending_ubol_install: bool,
+    pub pending_cws_installs: Vec<String>,
     pub tracker_cookies_purged: u64,
     pub pending_cookie_purge: bool,
     pub startup_metrics: crate::telemetry::StartupMetrics,
@@ -586,6 +587,7 @@ impl Browser {
             pending_sleep_now: false,
             ubol_status,
             pending_ubol_install: false,
+            pending_cws_installs: Vec::new(),
             tracker_cookies_purged: 0,
             pending_cookie_purge: false,
             startup_metrics: crate::telemetry::StartupMetrics::new(),
@@ -679,7 +681,11 @@ impl Browser {
         let next = !self.profile.data.settings.adblock_ubol_enabled;
         self.profile.data.settings.adblock_ubol_enabled = next;
         self.shield.enabled = next;
-        let _ = crate::adblock::sync_active_extensions_dir(&self.profile_dir(), next);
+        let _ = crate::extensions::sync_all_active_extensions(
+            &self.profile_dir(),
+            next,
+            &self.profile.data.extensions,
+        );
         let _ = self.profile.save();
         self.status_message = if next {
             "Reklam engelleyici (uBlock Origin Lite + OxiShield) açıldı.".to_string()
@@ -1049,7 +1055,105 @@ impl Browser {
         next
     }
 
+    pub fn queue_cws_extension_install(&mut self, ext_id: String) -> bool {
+        let id = ext_id.trim().to_ascii_lowercase();
+        if !crate::extensions::is_valid_extension_id(&id) {
+            self.status_message = "Geçersiz Chrome uzantı kimliği.".to_string();
+            return false;
+        }
+        if self.pending_cws_installs.iter().any(|existing| existing == &id) {
+            self.status_message = format!("Uzantı zaten indiriliyor ({id})...");
+            return false;
+        }
+        if self.pending_cws_installs.len() >= 8 {
+            self.status_message = "Uzantı kurulum kuyruğu dolu; lütfen bekleyin.".to_string();
+            return false;
+        }
+        self.pending_cws_installs.push(id.clone());
+        self.status_message = format!("Uzantı Chrome Web Store'dan indiriliyor ({id})...");
+        true
+    }
+
+    pub fn take_pending_cws_installs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_cws_installs)
+    }
+
+    pub fn record_extension_installed(&mut self, name: String, path: PathBuf, version: &str) {
+        let clean_name: String = name.trim().chars().take(120).collect();
+        let display_name = if clean_name.is_empty() {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Uzantı")
+                .to_string()
+        } else {
+            clean_name
+        };
+        if let Some(existing) = self
+            .profile
+            .data
+            .extensions
+            .iter_mut()
+            .find(|ext| ext.path == path)
+        {
+            existing.name = display_name.clone();
+            existing.enabled = true;
+            existing.installed_at = now_secs();
+        } else {
+            self.profile.data.extensions.push(ExtensionItem {
+                name: display_name.clone(),
+                path,
+                enabled: true,
+                installed_at: now_secs(),
+            });
+        }
+        let _ = self.profile.save();
+        self.status_message = format!("{display_name} v{version} kuruldu (yeni sekmelerde etkin).");
+    }
+
+    pub fn toggle_extension_at(&mut self, index: usize) {
+        let Some(item) = self.profile.data.extensions.get_mut(index) else {
+            self.status_message = "Geçersiz uzantı indeksi.".to_string();
+            return;
+        };
+        item.enabled = !item.enabled;
+        let name = item.name.clone();
+        let enabled = item.enabled;
+        let _ = self.profile.save();
+        self.status_message = if enabled {
+            format!("{name} etkinleştirildi (yeni sekmelerde yüklenir).")
+        } else {
+            format!("{name} devre dışı bırakıldı (yeni sekmelerde yüklenmez).")
+        };
+    }
+
+    pub fn remove_extension_at(&mut self, index: usize) {
+        if index >= self.profile.data.extensions.len() {
+            self.status_message = "Geçersiz uzantı indeksi.".to_string();
+            return;
+        }
+        let removed = self.profile.data.extensions.remove(index);
+        let _ = crate::extensions::remove_managed_extension_dir(&self.profile_dir(), &removed.path);
+        let _ = self.profile.save();
+        self.status_message = format!("{} kaldırıldı.", removed.name);
+    }
+
     pub fn handle_about_action(&mut self, action_url: &str) -> Option<NavigationTarget> {
+        if let Some(raw_idx) = action_url.strip_prefix("about:action/ext-toggle/") {
+            if let Ok(idx) = raw_idx.parse::<usize>() {
+                self.toggle_extension_at(idx);
+            } else {
+                self.status_message = "Geçersiz uzantı indeksi.".to_string();
+            }
+            return Some(self.finish_internal_action("about:extensions"));
+        }
+        if let Some(raw_idx) = action_url.strip_prefix("about:action/ext-remove/") {
+            if let Ok(idx) = raw_idx.parse::<usize>() {
+                self.remove_extension_at(idx);
+            } else {
+                self.status_message = "Geçersiz uzantı indeksi.".to_string();
+            }
+            return Some(self.finish_internal_action("about:extensions"));
+        }
         match action_url {
             "about:action/set-theme/system" => {
                 self.set_theme_mode(crate::theme::ThemeMode::System);
@@ -4329,29 +4433,58 @@ document.addEventListener('click', function (e) {
     fn extensions_html(&self) -> String {
         let mut items = String::new();
         items.push_str(&format!(
-            r#"<li><a href="{store}">Chrome Web Store'u aç</a><small>Wry WebView Chrome Web Store uzantı kurulumunu macOS'ta doğrudan desteklemez; mağaza sayfası normal web sayfası olarak açılır.</small></li>"#,
+            r#"<li><a href="{store}">Chrome Web Store'u aç</a><small>Windows (WebView2): Chrome Web Store'da "Chrome'a ekle" dediğinizde CRX3 paketi otomatik olarak resmi Google sunucusundan indirilir, açılır ve yeni sekmelerde yüklenir. macOS/Linux WKWebView doğrudan kurulumu desteklemez.</small></li>"#,
             store = Self::escape_html(&self.profile.data.settings.extension_store_url)
         ));
-        for extension in &self.profile.data.extensions {
-            let state = if extension.enabled {
-                "Etkin"
+        items.push_str(
+            r#"<li><strong>Kimlik veya mağaza bağlantısıyla kur</strong><div class="toolbar-row" style="margin-top:8px;margin-bottom:4px;"><input id="ext-install-input" type="text" maxlength="512" placeholder="https://chromewebstore.google.com/detail/... veya 32 karakterlik kimlik"><button id="ext-install-btn" class="btn-primary" type="button">Kur</button></div><small>Yalnızca Manifest V3 uzantılar desteklenir. Kurulan veya değiştirilen uzantılar yeni açılan sekmelerde etkinleşir.</small></li>"#,
+        );
+        if !self.status_message.trim().is_empty() {
+            items.push_str(&format!(
+                r#"<li><strong>Durum</strong><small>{status}</small></li>"#,
+                status = Self::escape_html(&self.status_message)
+            ));
+        }
+        for (idx, extension) in self.profile.data.extensions.iter().enumerate() {
+            let (badge_cls, state_label, toggle_label) = if extension.enabled {
+                ("badge-ok", "Etkin", "Devre dışı bırak")
             } else {
-                "Kapalı"
+                ("badge-warn", "Kapalı", "Etkinleştir")
             };
             items.push_str(&format!(
-                r#"<li><strong>{name}</strong><small>{state} · {path}</small></li>"#,
+                r#"<li><strong>{name} <span class="{badge_cls}">{state_label}</span></strong><small>{path}</small><div class="item-actions"><a href="about:action/ext-toggle/{idx}">{toggle_label}</a><a href="about:action/ext-remove/{idx}">Kaldır</a></div></li>"#,
                 name = Self::escape_html(&extension.name),
-                state = state,
-                path = Self::escape_html(&extension.path.display().to_string())
+                badge_cls = badge_cls,
+                state_label = state_label,
+                path = Self::escape_html(&extension.path.display().to_string()),
+                idx = idx,
+                toggle_label = toggle_label
             ));
         }
         if self.profile.data.extensions.is_empty() {
-            items.push_str("<li>Yerel unpacked uzantı kaydı yok.</li>");
+            items.push_str("<li>Henüz kurulu uzantı yok.</li>");
         }
-        self.list_page_html(
+        let ext_script = r#"<script>
+(function () {
+  var inp = document.getElementById('ext-install-input');
+  var btn = document.getElementById('ext-install-btn');
+  function submit() {
+    var val = inp ? inp.value.trim() : '';
+    if (!val) return;
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify({ kind: 'ext-install', text: val }));
+    }
+  }
+  if (btn) btn.addEventListener('click', submit);
+  if (inp) inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit(); });
+})();
+</script>"#;
+        self.list_page_html_with_extra(
             "Uzantılar",
-            "Chrome Web Store erişimi ve WebView'in izin verdiği yerel uzantı yönetimi",
+            "Chrome Web Store CRX3 indirme köprüsü ve WebView2 unpacked uzantı yöneticisi",
+            "",
             &items,
+            ext_script,
         )
     }
 
@@ -6709,6 +6842,45 @@ mod tests {
         let reloaded = ProfileStore::load_from_path(guard.path.clone());
         assert!(reloaded.data.settings.vertical_tabs);
         assert_eq!(reloaded.data.settings.theme_mode, crate::theme::ThemeMode::System);
+        drop(guard);
+    }
+
+    #[test]
+    fn cws_extension_queue_toggle_remove_and_xss_escape_work() {
+        let guard = TempProfileGuard::new("cws-ext");
+        let mut browser = Browser::with_profile(ProfileStore::load_from_path(guard.path.clone()));
+        let valid_id = "jghecgabfgfdldnmbfkhmffcabddioke";
+
+        assert!(!browser.queue_cws_extension_install("../../evil".to_string()));
+        assert!(browser.queue_cws_extension_install(valid_id.to_string()));
+        assert!(!browser.queue_cws_extension_install(valid_id.to_string()));
+        assert_eq!(browser.take_pending_cws_installs(), vec![valid_id.to_string()]);
+        assert!(browser.take_pending_cws_installs().is_empty());
+
+        let ext_dir = browser.profile_dir().join("extensions").join(format!("cws-{valid_id}"));
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"<script>alert(1)</script>","version":"2.4.0"}"#,
+        )
+        .unwrap();
+        browser.record_extension_installed("<script>alert(1)</script>".to_string(), ext_dir.clone(), "2.4.0");
+        assert_eq!(browser.profile.data.extensions.len(), 1);
+        assert!(browser.profile.data.extensions[0].enabled);
+
+        let html = browser.extensions_html();
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("ext-install-btn"));
+        assert!(html.contains("about:action/ext-toggle/0"));
+        assert!(html.contains("about:action/ext-remove/0"));
+
+        let _ = browser.plan_navigation("about:action/ext-toggle/0");
+        assert!(!browser.profile.data.extensions[0].enabled);
+
+        let _ = browser.plan_navigation("about:action/ext-remove/0");
+        assert!(browser.profile.data.extensions.is_empty());
+        assert!(!ext_dir.exists());
         drop(guard);
     }
 }

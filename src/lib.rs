@@ -13,6 +13,7 @@ pub mod crypto;
 pub mod css;
 pub mod dns;
 pub mod dom;
+pub mod extensions;
 pub mod favicon_cache;
 pub mod find_bar;
 pub mod html;

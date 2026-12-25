@@ -96,7 +96,7 @@ impl BrowserUI {
         let event_loop =
             EventLoop::new().map_err(|e| format!("Event loop oluşturulamadı: {}", e))?;
 
-        let (profile_dir, hw_profile, dns_provider, ubol_enabled, cookie_policy) = self
+        let (profile_dir, hw_profile, dns_provider, ubol_enabled, cookie_policy, initial_exts) = self
             .browser
             .lock()
             .map(|b| {
@@ -106,6 +106,7 @@ impl BrowserUI {
                     b.profile.data.settings.dns_provider,
                     b.profile.data.settings.adblock_ubol_enabled,
                     b.profile.data.settings.cookie_policy,
+                    b.profile.data.extensions.clone(),
                 )
             })
             .unwrap_or_else(|_| {
@@ -115,6 +116,7 @@ impl BrowserUI {
                     crate::dns::DnsProvider::Cloudflare,
                     true,
                     crate::cookies::CookiePolicyMode::StandardBlockTrackers,
+                    Vec::new(),
                 )
             });
 
@@ -125,16 +127,22 @@ impl BrowserUI {
             cookie_policy != crate::cookies::CookiePolicyMode::AllowAll,
         );
         let launch_hw_args = crate::hw_accel::build_browser_launch_args(hw_profile, dns_provider);
-        let active_extensions_dir =
-            crate::adblock::sync_active_extensions_dir(&profile_dir, ubol_enabled);
+        let active_extensions_dir = crate::extensions::sync_all_active_extensions(
+            &profile_dir,
+            ubol_enabled,
+            &initial_exts,
+        );
         let web_context = wry::WebContext::new(Some(webview_data_dir));
         let pending_ubol_result: Arc<
             Mutex<Option<Result<crate::adblock::UbolMetadata, String>>>,
         > = Arc::new(Mutex::new(None));
+        let pending_cws_install_results: Arc<
+            Mutex<Vec<(String, Result<crate::extensions::InstalledExtension, String>)>>,
+        > = Arc::new(Mutex::new(Vec::new()));
         let mut ubol_install_running = false;
 
         if ubol_enabled
-            && active_extensions_dir.is_none()
+            && crate::adblock::detect_installed_ubol(&profile_dir).is_none()
             && std::env::var_os("OXIBROWSER_OFFLINE").is_none()
         {
             if let Ok(mut b) = self.browser.lock() {
@@ -169,6 +177,8 @@ impl BrowserUI {
             active_extensions_dir,
             ubol_install_running,
             pending_ubol_result,
+            cws_installs_in_flight: HashSet::new(),
+            pending_cws_install_results,
             tab_last_active: HashMap::new(),
             last_sleep_sweep: Instant::now(),
             scroll_target: 0.0,
@@ -295,6 +305,9 @@ struct BrowserApp {
     active_extensions_dir: Option<PathBuf>,
     ubol_install_running: bool,
     pending_ubol_result: Arc<Mutex<Option<Result<crate::adblock::UbolMetadata, String>>>>,
+    cws_installs_in_flight: HashSet<String>,
+    pending_cws_install_results:
+        Arc<Mutex<Vec<(String, Result<crate::extensions::InstalledExtension, String>)>>>,
     tab_last_active: HashMap<u32, Instant>,
     last_sleep_sweep: Instant,
     scroll_target: f32,
@@ -3844,11 +3857,7 @@ impl BrowserApp {
 
         let bounds = self.current_webview_bounds();
         let launch_args = self.launch_hw_args.clone();
-        let active_ext_dir = if adblock_enabled {
-            self.active_extensions_dir.clone()
-        } else {
-            None
-        };
+        let active_ext_dir = self.active_extensions_dir.clone();
 
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
@@ -3989,6 +3998,22 @@ impl BrowserApp {
                             }
                         }
                     }
+                    "ext-install" => {
+                        if let Ok(mut browser) = browser_for_ipc.lock() {
+                            let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                            if is_authorized_extensions_ipc(&source_url, tab_url) {
+                                if let Some(raw) = message.text {
+                                    if let Some(ext_id) =
+                                        crate::extensions::extract_cws_extension_id_from_input(&raw)
+                                    {
+                                        browser.queue_cws_extension_install(ext_id);
+                                    } else {
+                                        browser.status_message = "Geçerli bir Chrome Web Store bağlantısı veya 32 karakterlik uzantı kimliği girin.".to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     "tracker-blocked" => {
                         if let Ok(mut browser) = browser_for_ipc.lock() {
                             let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
@@ -4119,6 +4144,14 @@ impl BrowserApp {
                 NewWindowResponse::Deny
             })
             .with_download_started_handler(move |url, path| {
+                if let Some(ext_id) =
+                    crate::extensions::extract_cws_extension_id_from_download_url(&url)
+                {
+                    if let Ok(mut browser) = browser_for_download_started.lock() {
+                        browser.queue_cws_extension_install(ext_id);
+                    }
+                    return false;
+                }
                 let downloads_dir = browser_for_download_started
                     .lock()
                     .map(|b| b.effective_download_dir())
@@ -4253,7 +4286,7 @@ impl BrowserApp {
                 }
             }
         }
-        let (tab_id, target) = {
+        let (tab_id, target, synced_ext_dir) = {
             let mut browser = self.lock_browser();
             if let Some(cookies) = maybe_cookies {
                 browser.sync_cookies_from_webview(cookies);
@@ -4262,8 +4295,22 @@ impl BrowserApp {
             if normalized_preview == "about:purge-tracker-cookies" && wv_purged > 0 {
                 browser.status_message = format!("{wv_purged} izleyici çerez otomatik temizlendi.");
             }
-            (browser.active_tab_id(), target)
+            let ext_dir = if normalized_preview.starts_with("about:action/ext-")
+                || normalized_preview == "about:adblock-toggle"
+            {
+                Some(crate::extensions::sync_all_active_extensions(
+                    &browser.profile_dir(),
+                    browser.profile.data.settings.adblock_ubol_enabled,
+                    &browser.profile.data.extensions,
+                ))
+            } else {
+                None
+            };
+            (browser.active_tab_id(), target, ext_dir)
         };
+        if let Some(dir) = synced_ext_dir {
+            self.active_extensions_dir = dir;
+        }
 
         self.sync_webviews();
         if let Some(tab_id) = tab_id {
@@ -5171,9 +5218,10 @@ impl BrowserApp {
                             meta.version
                         );
                         browser.ubol_status = crate::adblock::UbolStatus::Installed(meta);
-                        Some(crate::adblock::sync_active_extensions_dir(
+                        Some(crate::extensions::sync_all_active_extensions(
                             &profile_dir,
                             enabled,
+                            &browser.profile.data.extensions,
                         ))
                     }
                     Err(err) => {
@@ -5190,6 +5238,76 @@ impl BrowserApp {
                         browser.navigation_target_for_url(u),
                     )),
                     _ => None,
+                };
+                (updated_dir, tgt)
+            };
+            if let Some(dir) = new_active_dir {
+                self.active_extensions_dir = dir;
+            }
+            if let Some((Some(tab_id), target)) = refresh_target {
+                if let Some(wv) = self.webviews.get(&tab_id) {
+                    apply_navigation_target(wv, target);
+                }
+            }
+            self.request_redraw();
+        }
+
+        let (cws_profile_dir, queued_cws) = {
+            let mut browser = self.lock_browser();
+            (browser.profile_dir(), browser.take_pending_cws_installs())
+        };
+        for ext_id in queued_cws {
+            if !self.cws_installs_in_flight.insert(ext_id.clone()) {
+                continue;
+            }
+            self.request_redraw();
+            let p_dir = cws_profile_dir.clone();
+            let slot = self.pending_cws_install_results.clone();
+            let ext_id_for_thread = ext_id.clone();
+            let _ = std::thread::Builder::new()
+                .name("oxibrowser-cws-install".to_string())
+                .spawn(move || {
+                    let res =
+                        crate::extensions::install_cws_extension(&p_dir, &ext_id_for_thread);
+                    if let Ok(mut guard) = slot.lock() {
+                        guard.push((ext_id_for_thread, res));
+                    }
+                });
+        }
+
+        let cws_results: Vec<(String, Result<crate::extensions::InstalledExtension, String>)> =
+            match self.pending_cws_install_results.lock() {
+                Ok(mut guard) => std::mem::take(&mut *guard),
+                Err(_) => Vec::new(),
+            };
+        for (ext_id, res) in cws_results {
+            self.cws_installs_in_flight.remove(&ext_id);
+            let (new_active_dir, refresh_target) = {
+                let mut browser = self.lock_browser();
+                let profile_dir = browser.profile_dir();
+                let ubol_enabled = browser.profile.data.settings.adblock_ubol_enabled;
+                let updated_dir = match res {
+                    Ok(ext) => {
+                        browser.record_extension_installed(ext.name, ext.dir, &ext.version);
+                        Some(crate::extensions::sync_all_active_extensions(
+                            &profile_dir,
+                            ubol_enabled,
+                            &browser.profile.data.extensions,
+                        ))
+                    }
+                    Err(err) => {
+                        browser.status_message = format!("Uzantı kurulamadı ({ext_id}): {err}");
+                        None
+                    }
+                };
+                let active_url = browser.active_tab().map(|t| t.url.clone());
+                let tgt = if active_url.as_deref() == Some("about:extensions") {
+                    Some((
+                        browser.active_tab_id(),
+                        browser.navigation_target_for_url("about:extensions"),
+                    ))
+                } else {
+                    None
                 };
                 (updated_dir, tgt)
             };
@@ -5983,6 +6101,14 @@ pub fn is_authorized_start_page_ipc(source_url: &str, tab_url: Option<&str>) -> 
 pub fn is_authorized_settings_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
     let trimmed = source_url.trim();
     tab_url == Some("about:settings")
+        && is_internal_ipc_source(trimmed)
+        && !trimmed.starts_with("file://")
+}
+
+/// Uzantılar (`about:extensions`) kurulum IPC mesajı için katı yetki doğrulaması.
+pub fn is_authorized_extensions_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
+    let trimmed = source_url.trim();
+    tab_url == Some("about:extensions")
         && is_internal_ipc_source(trimmed)
         && !trimmed.starts_with("file://")
 }
@@ -8051,6 +8177,9 @@ mod tests {
 
         assert!(is_authorized_settings_ipc("about:blank", Some("about:settings")));
         assert!(!is_authorized_settings_ipc("file:///C:/a.html", Some("about:settings")));
+        assert!(is_authorized_extensions_ipc("about:blank", Some("about:extensions")));
+        assert!(!is_authorized_extensions_ipc("https://chromewebstore.google.com/", Some("about:extensions")));
+        assert!(!is_authorized_extensions_ipc("about:blank", Some("about:settings")));
         assert!(!is_authorized_settings_ipc("about:blank", Some("about:welcome")));
         assert!(!is_authorized_settings_ipc("about:blank", None));
 
