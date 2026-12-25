@@ -10,6 +10,7 @@ use crate::types::Color;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_ZOOM_PERCENT: u16 = 100;
@@ -140,6 +141,12 @@ pub struct BrowserSettings {
     pub user_profile: Option<UserProfile>,
     #[serde(default)]
     pub show_bookmarks_bar: bool,
+    #[serde(default)]
+    pub hw_accel_profile: crate::hw_accel::HwAccelProfile,
+    #[serde(default = "default_true")]
+    pub memory_saver_enabled: bool,
+    #[serde(default = "default_tab_sleep_minutes")]
+    pub tab_sleep_minutes: u16,
 }
 
 impl Default for BrowserSettings {
@@ -152,6 +159,9 @@ impl Default for BrowserSettings {
             extension_store_url: default_extension_store_url(),
             user_profile: None,
             show_bookmarks_bar: false,
+            hw_accel_profile: crate::hw_accel::HwAccelProfile::Auto,
+            memory_saver_enabled: true,
+            tab_sleep_minutes: default_tab_sleep_minutes(),
         }
     }
 }
@@ -186,11 +196,23 @@ pub struct SyncSnapshotEnvelope {
     pub data: ProfileData,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProfileStore {
     pub path: PathBuf,
     pub data: ProfileData,
     pub vault: VaultCipher,
+    bg_writer: Option<Arc<crate::hw_accel::AsyncProfileWriter>>,
+}
+
+impl std::fmt::Debug for ProfileStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileStore")
+            .field("path", &self.path)
+            .field("data", &self.data)
+            .field("vault", &self.vault)
+            .field("bg_writer", &self.bg_writer.is_some())
+            .finish()
+    }
 }
 
 impl ProfileStore {
@@ -217,7 +239,12 @@ impl ProfileStore {
                 VaultCipher::generate_random_key().unwrap_or([0x5A; 32]),
             )
         });
-        let mut store = Self { path, data, vault };
+        let mut store = Self {
+            path,
+            data,
+            vault,
+            bg_writer: None,
+        };
         // Eski düz metin parolaları otomatik olarak AES-256-GCM biçimine yükselt.
         let mut migrated = false;
         for cred in &mut store.data.passwords {
@@ -240,6 +267,35 @@ impl ProfileStore {
             .map_err(|e| format!("Profil JSON yazılamadı: {}", e))?;
         crate::crypto::write_file_atomic(&self.path, json.as_bytes(), false)
     }
+
+    pub fn save_background(&mut self) {
+        let Ok(json) = serde_json::to_string_pretty(&self.data) else {
+            return;
+        };
+        let writer = self
+            .bg_writer
+            .get_or_insert_with(|| {
+                Arc::new(crate::hw_accel::AsyncProfileWriter::new(self.path.clone()))
+            })
+            .clone();
+        if writer.enqueue(json.into_bytes()).is_err() {
+            let _ = self.save();
+        }
+    }
+
+    pub fn flush(&self) {
+        if let Some(writer) = &self.bg_writer {
+            writer.flush();
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_tab_sleep_minutes() -> u16 {
+    15
 }
 
 fn default_profile_path() -> PathBuf {
@@ -292,6 +348,7 @@ fn title_for_url(url: &str) -> String {
         "about:import-bookmarks" => "İçe Aktar".to_string(),
         "about:security" => "Güvenlik ve TLS".to_string(),
         "about:shield" => "OxiShield — Gizlilik Kalkanı".to_string(),
+        "about:performance" => "Performans ve Bellek".to_string(),
         _ => url.to_string(),
     }
 }
@@ -341,6 +398,9 @@ pub struct Browser {
     pub vault_generated_password: String,
     pub shield: crate::shield::PrivacyShield,
     pub closed_tabs: Vec<ClosedTab>,
+    pub live_webview_count: usize,
+    pub sleeping_tab_count: usize,
+    pub pending_sleep_now: bool,
 }
 
 impl Browser {
@@ -379,6 +439,9 @@ impl Browser {
             vault_generated_password: String::new(),
             shield: crate::shield::PrivacyShield::new(),
             closed_tabs: Vec::new(),
+            live_webview_count: 0,
+            sleeping_tab_count: 0,
+            pending_sleep_now: false,
         }
     }
 
@@ -596,6 +659,86 @@ impl Browser {
     pub fn plan_navigation(&mut self, input: &str) -> NavigationTarget {
         let search_template = self.profile.data.settings.default_search_url.clone();
         let url = net::normalize_url_with_search(input, &search_template);
+        if matches!(
+            url.as_str(),
+            "about:perf-hw-auto"
+                | "about:perf-hw-gpu"
+                | "about:perf-hw-lowend"
+                | "about:perf-hw-software"
+                | "about:perf-memory-saver-toggle"
+                | "about:perf-sleep-now"
+        ) {
+            match url.as_str() {
+                "about:perf-hw-auto" => {
+                    let profile = crate::hw_accel::HwAccelProfile::Auto;
+                    self.profile.data.settings.hw_accel_profile = profile;
+                    self.profile.data.settings.tab_sleep_minutes = profile.default_sleep_minutes();
+                    self.status_message = format!(
+                        "Donanım profili: {} (bir sonraki açılışta uygulanır).",
+                        profile.label_tr()
+                    );
+                }
+                "about:perf-hw-gpu" => {
+                    let profile = crate::hw_accel::HwAccelProfile::PerformanceGpu;
+                    self.profile.data.settings.hw_accel_profile = profile;
+                    self.profile.data.settings.tab_sleep_minutes = profile.default_sleep_minutes();
+                    self.status_message = format!(
+                        "Donanım profili: {} (bir sonraki açılışta uygulanır).",
+                        profile.label_tr()
+                    );
+                }
+                "about:perf-hw-lowend" => {
+                    let profile = crate::hw_accel::HwAccelProfile::LowEnd15Yr;
+                    self.profile.data.settings.hw_accel_profile = profile;
+                    self.profile.data.settings.tab_sleep_minutes = profile.default_sleep_minutes();
+                    self.status_message = format!(
+                        "Donanım profili: {} (bir sonraki açılışta uygulanır).",
+                        profile.label_tr()
+                    );
+                }
+                "about:perf-hw-software" => {
+                    let profile = crate::hw_accel::HwAccelProfile::SoftwareSafe;
+                    self.profile.data.settings.hw_accel_profile = profile;
+                    self.profile.data.settings.tab_sleep_minutes = profile.default_sleep_minutes();
+                    self.status_message = format!(
+                        "Donanım profili: {} (bir sonraki açılışta uygulanır).",
+                        profile.label_tr()
+                    );
+                }
+                "about:perf-memory-saver-toggle" => {
+                    self.profile.data.settings.memory_saver_enabled =
+                        !self.profile.data.settings.memory_saver_enabled;
+                    self.status_message = if self.profile.data.settings.memory_saver_enabled {
+                        "Memory Saver açıldı.".to_string()
+                    } else {
+                        "Memory Saver kapatıldı.".to_string()
+                    };
+                }
+                "about:perf-sleep-now" => {
+                    self.pending_sleep_now = true;
+                    self.status_message = "Uyutulabilir arka plan sekmeleri uyutuluyor...".to_string();
+                }
+                _ => {}
+            }
+            let _ = self.profile.save();
+            self.current_url = "about:performance".to_string();
+            self.url_bar_text = self.current_url.clone();
+            self.url_bar_focused = false;
+            self.url_bar_select_all = false;
+            self.find_bar_active = false;
+            self.scroll_offset = 0.0;
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = false;
+                tab.url = "about:performance".to_string();
+                tab.title = title_for_url("about:performance");
+            }
+            self.persist_session();
+            return NavigationTarget::Html {
+                html: self.about_page_html("about:performance"),
+                url: "about:performance".to_string(),
+            };
+        }
+
         if matches!(url.as_str(), "about:shield-toggle" | "about:shield-https-toggle") {
             if url == "about:shield-toggle" {
                 self.shield.enabled = !self.shield.enabled;
@@ -1075,7 +1218,7 @@ impl Browser {
             finished_at: None,
         });
         self.status_message = format!("İndirme başladı: {}", url);
-        let _ = self.profile.save();
+        self.profile.save_background();
     }
 
     pub fn record_download_finished(&mut self, url: String, path: Option<PathBuf>, success: bool) {
@@ -1102,7 +1245,7 @@ impl Browser {
         } else {
             "İndirme başarısız".to_string()
         };
-        let _ = self.profile.save();
+        self.profile.save_background();
     }
 
     pub fn clear_browsing_data(&mut self) {
@@ -1721,7 +1864,7 @@ impl Browser {
         };
         self.profile.data.session_tabs = normal_tabs;
         self.profile.data.active_tab = active_normal;
-        let _ = self.profile.save();
+        self.profile.save_background();
     }
 
     pub fn origin_for_url(url: &str) -> Option<String> {
@@ -1781,7 +1924,7 @@ impl Browser {
             let extra = self.profile.data.history.len() - 2000;
             self.profile.data.history.drain(0..extra);
         }
-        let _ = self.profile.save();
+        self.profile.save_background();
     }
 
     fn merge_profile_data(&mut self, imported: ProfileData) {
@@ -1867,6 +2010,7 @@ impl Browser {
             "about:import-bookmarks" => self.import_bookmarks_html(),
             "about:security" => self.security_html(),
             "about:shield" => self.shield_html(),
+            "about:performance" => self.performance_html(),
             _ => self.error_page_html("Bilinmeyen about sayfası", url, "Bu iç sayfa bulunamadı."),
         }
     }
@@ -2356,7 +2500,7 @@ document.addEventListener('click', function (e) {
         <div class="feature"><h3>Gezinme</h3><p>URL çubuğu, geri/ileri, yenileme, çoklu sekme, zoom, geçmiş ve oturum geri yükleme aktiftir.</p></div>
         <div class="feature"><h3>Güvenlik ve Şifreleme</h3><p>TLS 1.2/1.3 (rustls + ring / WebView2), AES-256-GCM parola kasası (Windows DPAPI), SHA-256 bütünlük doğrulaması. <a href="about:security">Güvenlik ve TLS raporu</a> · <a href="about:shield">OxiShield</a></p></div>
         <div class="feature"><h3>Gizli Mod</h3><p><span class="shortcut">Cmd/Ctrl + Shift + N</span> ile WebView InPrivate/gizli sekme açın. Gizli sekmelerde geçmiş, parola ve oturum diske yazılmaz.</p></div>
-        <div class="feature"><h3>Araçlar</h3><p><a href="about:vault">OxiVault</a> · <a href="about:bookmarks">Yer imleri</a> · <a href="about:downloads">İndirilenler</a> · <a href="about:passwords">Şifreler</a> · <a href="about:cookies">Cookie'ler</a> · <a href="about:sync">Sync</a> · <a href="about:extensions">Uzantılar</a> · <a href="about:devtools">DevTools</a></p></div>
+        <div class="feature"><h3>Araçlar</h3><p><a href="about:vault">OxiVault</a> · <a href="about:performance">Performans</a> · <a href="about:bookmarks">Yer imleri</a> · <a href="about:downloads">İndirilenler</a> · <a href="about:passwords">Şifreler</a> · <a href="about:cookies">Cookie'ler</a> · <a href="about:sync">Sync</a> · <a href="about:extensions">Uzantılar</a> · <a href="about:devtools">DevTools</a></p></div>
         <p><a href="about:profile">Profil</a> · <a href="about:settings">Ayarlar</a> · <a href="about:version">Sürüm bilgisi</a> · <a href="https://example.com">İnternet testi (example.com)</a></p>
     </div>
     {script}
@@ -2442,6 +2586,7 @@ document.addEventListener('click', function (e) {
             <li><strong>Session restore</strong><small>{restore}</small></li>
             <li><a href="about:security">Güvenlik, TLS ve Şifreleme</a><small>TLS 1.2/1.3, AES-256-GCM, SHA-256 ve DPAPI öz-testi</small></li>
             <li><a href="about:shield">OxiShield — Gizlilik Kalkanı</a><small>İzleyici/reklam/phishing engelleme ve HTTPS-Only modu ({blocked_count} engellendi)</small></li>
+            <li><a href="about:performance">Performans ve Bellek</a><small>Donanım hızlandırma profili, Memory Saver ve asenkron disk yazımı</small></li>
             <li><a href="about:bookmarks">Yer imleri</a><small>{bookmark_count} kayıtlı yer imi</small></li>
             <li><a href="about:import-bookmarks">Chrome'dan yer imi içe aktar</a><small>Yerel Chrome Bookmarks JSON dosyasını oku</small></li>
             <li><a href="about:vault">OxiVault — Ana Parolalı Şifre Kasası</a><small>PBKDF2-HMAC-SHA256 + AES-256-GCM kilitlenebilir yerel kasa ({vault_count} kayıt)</small></li>
@@ -3150,6 +3295,81 @@ document.addEventListener('click', function (e) {
         )
     }
 
+    fn performance_html(&self) -> String {
+        let settings = &self.profile.data.settings;
+        let active_profile = settings.hw_accel_profile;
+        let memory_saver_state = if settings.memory_saver_enabled {
+            "AÇIK"
+        } else {
+            "KAPALI"
+        };
+        let toggle_label = if settings.memory_saver_enabled {
+            "kapat"
+        } else {
+            "aç"
+        };
+        let args_escaped = Self::escape_html(&active_profile.additional_browser_args());
+
+        let profile_links = [
+            (crate::hw_accel::HwAccelProfile::Auto, "about:perf-hw-auto"),
+            (
+                crate::hw_accel::HwAccelProfile::PerformanceGpu,
+                "about:perf-hw-gpu",
+            ),
+            (
+                crate::hw_accel::HwAccelProfile::LowEnd15Yr,
+                "about:perf-hw-lowend",
+            ),
+            (
+                crate::hw_accel::HwAccelProfile::SoftwareSafe,
+                "about:perf-hw-software",
+            ),
+        ]
+        .iter()
+        .map(|(profile, route)| {
+            let badge = if *profile == active_profile {
+                r#" <span class="badge-ok">Aktif</span>"#
+            } else {
+                ""
+            };
+            format!(
+                r#"<li><a href="{route}">{label}{badge}</a><small>{desc} · Varsayılan uyutma: {mins} dk</small></li>"#,
+                route = route,
+                label = Self::escape_html(profile.label_tr()),
+                badge = badge,
+                desc = Self::escape_html(profile.description_tr()),
+                mins = profile.default_sleep_minutes(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let items = format!(
+            r#"
+            <li><strong>Aktif Donanım Profili: {active_label}</strong><small>WebView2 GPU ve süreç bayrakları bir sonraki açılışta uygulanır; Memory Saver canlı olarak çalışır.</small><small><code>{args_escaped}</code></small></li>
+            {profile_links}
+            <li><strong>Memory Saver: {memory_saver_state}</strong><small>Aktif WebView: {live} · Uyuyan Sekme: {sleeping} · Boşta uyutma süresi: {sleep_mins} dk</small></li>
+            <li><a href="about:perf-memory-saver-toggle">Memory Saver'ı {toggle_label}</a><small>Arka planda boşta kalan (sabitlenmemiş ve yüklenmeyen) sekmelerin WebView belleğini otomatik boşaltır.</small></li>
+            <li><a href="about:perf-sleep-now">Arka Plan Sekmelerini Şimdi Uyut</a><small>Aktif, sabitlenmiş ve yüklenen sekmeler korunarak diğer arka plan WebView'leri hemen kapatılır.</small></li>
+            <li><strong>Asenkron Birleştirilmiş Disk I/O</strong><small>Etkin — indirme ve gezinmede UI donmaz (tek <code>oxibrowser-io</code> iş parçacığı, atomik yazım).</small></li>
+            <li><div class="footer-links"><a href="about:settings">Ayarlar</a><a href="about:security">Güvenlik ve TLS</a><a href="about:shield">OxiShield</a><a href="about:welcome">Başlangıç sayfası</a></div></li>
+            "#,
+            active_label = Self::escape_html(active_profile.label_tr()),
+            args_escaped = args_escaped,
+            profile_links = profile_links,
+            memory_saver_state = memory_saver_state,
+            live = self.live_webview_count,
+            sleeping = self.sleeping_tab_count,
+            sleep_mins = settings.tab_sleep_minutes,
+            toggle_label = toggle_label,
+        );
+        self.list_page_html(
+            "Performans ve Bellek",
+            "Donanım hızlandırma profilleri, Memory Saver ve asenkron disk yazımı",
+            &items,
+        )
+    }
+
     fn list_page_html(&self, title: &str, subtitle: &str, items: &str) -> String {
         format!(
             r#"
@@ -3448,6 +3668,7 @@ mod tests {
                 ..ProfileData::default()
             },
             vault: VaultCipher::load_or_create_for_profile(&g.path).unwrap(),
+            bg_writer: None,
         };
         store.save().unwrap();
 
@@ -3533,6 +3754,7 @@ mod tests {
         assert!(browser.profile.data.history.is_empty());
 
         browser.persist_session();
+        browser.profile.flush();
         let disk = std::fs::read_to_string(&g.path).unwrap();
         assert!(!disk.contains("private.example"));
         assert!(disk.contains("normal.example"));
@@ -4078,5 +4300,57 @@ mod tests {
         }
         let reloaded = guard.browser();
         assert!(reloaded.profile.data.settings.show_bookmarks_bar);
+    }
+
+    #[test]
+    fn browser_settings_deserializes_legacy_json_without_perf_fields() {
+        let legacy_json = r#"{
+            "default_search_url": "https://duckduckgo.com/?q={query}",
+            "restore_session": false,
+            "home_url": "about:welcome"
+        }"#;
+        let parsed: BrowserSettings =
+            serde_json::from_str(legacy_json).expect("eski JSON ayarları çözülmeli");
+        assert_eq!(
+            parsed.hw_accel_profile,
+            crate::hw_accel::HwAccelProfile::Auto
+        );
+        assert!(parsed.memory_saver_enabled);
+        assert_eq!(parsed.tab_sleep_minutes, 15);
+    }
+
+    #[test]
+    fn about_performance_page_and_actions_work() {
+        let guard = TempProfileGuard::new("about_perf");
+        let mut browser = guard.browser();
+        browser.new_tab("about:welcome");
+        browser.live_webview_count = 2;
+        browser.sleeping_tab_count = 3;
+
+        let target = browser.plan_navigation("about:performance");
+        match target {
+            NavigationTarget::Html { url, html } => {
+                assert_eq!(url, "about:performance");
+                assert!(html.contains("Aktif WebView: 2"));
+                assert!(html.contains("Uyuyan Sekme: 3"));
+                assert!(html.contains("oxibrowser-io"));
+                assert!(html.contains("footer-links"));
+            }
+            other => panic!("about:performance Html dönmeliydi, dönen: {:?}", other),
+        }
+
+        let _ = browser.plan_navigation("about:perf-hw-lowend");
+        assert_eq!(
+            browser.profile.data.settings.hw_accel_profile,
+            crate::hw_accel::HwAccelProfile::LowEnd15Yr
+        );
+        assert_eq!(browser.profile.data.settings.tab_sleep_minutes, 5);
+
+        let _ = browser.plan_navigation("about:perf-memory-saver-toggle");
+        assert!(!browser.profile.data.settings.memory_saver_enabled);
+
+        assert!(!browser.pending_sleep_now);
+        let _ = browser.plan_navigation("about:perf-sleep-now");
+        assert!(browser.pending_sleep_now);
     }
 }

@@ -80,6 +80,12 @@ impl BrowserUI {
         let event_loop =
             EventLoop::new().map_err(|e| format!("Event loop oluşturulamadı: {}", e))?;
 
+        let launch_hw_args = self
+            .browser
+            .lock()
+            .map(|b| b.profile.data.settings.hw_accel_profile.additional_browser_args())
+            .unwrap_or_else(|_| crate::hw_accel::HwAccelProfile::Auto.additional_browser_args());
+
         let mut app = BrowserApp {
             ui: self.browser.clone(),
             pixmap: None,
@@ -91,6 +97,9 @@ impl BrowserUI {
             modifiers: winit::keyboard::ModifiersState::empty(),
             webviews: HashMap::new(),
             last_autofill_keys: HashMap::new(),
+            launch_hw_args,
+            tab_last_active: HashMap::new(),
+            last_sleep_sweep: Instant::now(),
             scroll_target: 0.0,
             scroll_animating: false,
             last_scroll_frame: None,
@@ -145,6 +154,9 @@ struct BrowserApp {
     modifiers: winit::keyboard::ModifiersState,
     webviews: HashMap<u32, WebView>,
     last_autofill_keys: HashMap<u32, String>,
+    launch_hw_args: String,
+    tab_last_active: HashMap<u32, Instant>,
+    last_sleep_sweep: Instant,
     scroll_target: f32,
     scroll_animating: bool,
     last_scroll_frame: Option<Instant>,
@@ -325,6 +337,7 @@ impl ApplicationHandler for BrowserApp {
             WindowEvent::CloseRequested => {
                 if let Ok(mut browser) = self.ui.lock() {
                     browser.persist_session();
+                    browser.profile.flush();
                 }
                 event_loop.exit();
             }
@@ -1224,6 +1237,41 @@ impl ApplicationHandler for BrowserApp {
             self.refresh_autofill_banner_force();
             self.request_redraw();
         }
+        let pending_sleep_now = {
+            let mut browser = self.lock_browser();
+            let flag = browser.pending_sleep_now;
+            browser.pending_sleep_now = false;
+            flag
+        };
+        if pending_sleep_now {
+            let slept = self.sleep_tabs(true);
+            let refresh_perf = {
+                let browser = self.lock_browser();
+                browser
+                    .active_tab()
+                    .map(|tab| {
+                        (
+                            tab.url == "about:performance",
+                            tab.id,
+                            browser.navigation_target_for_url("about:performance"),
+                        )
+                    })
+            };
+            if let Some((true, active_id, target)) = refresh_perf {
+                if let Some(webview) = self.webviews.get(&active_id) {
+                    apply_navigation_target(webview, target);
+                }
+            }
+            if slept > 0 {
+                self.request_redraw();
+            }
+        }
+        if self.last_sleep_sweep.elapsed() >= std::time::Duration::from_secs(30) {
+            self.last_sleep_sweep = Instant::now();
+            if self.sleep_tabs(false) > 0 {
+                self.request_redraw();
+            }
+        }
         self.drain_pending_webview_focus();
         self.drain_pending_find_results();
         self.refresh_autofill_banner();
@@ -1394,12 +1442,15 @@ impl BrowserApp {
 
         self.webviews
             .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
+        self.tab_last_active
+            .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
 
-        for tab in &tabs {
-            if !self.webviews.contains_key(&tab.id) {
-                match self.create_webview_for_tab(&window, tab.id) {
+        if let Some(active_tab_id) = active_id {
+            self.tab_last_active.insert(active_tab_id, Instant::now());
+            if !self.webviews.contains_key(&active_tab_id) {
+                match self.create_webview_for_tab(&window, active_tab_id) {
                     Ok(webview) => {
-                        self.webviews.insert(tab.id, webview);
+                        self.webviews.insert(active_tab_id, webview);
                     }
                     Err(err) => {
                         let mut browser = self.lock_browser();
@@ -1407,6 +1458,14 @@ impl BrowserApp {
                     }
                 }
             }
+        }
+
+        let live_count = self.webviews.len();
+        let total_tabs = tabs.len();
+        {
+            let mut browser = self.lock_browser();
+            browser.live_webview_count = live_count;
+            browser.sleeping_tab_count = total_tabs.saturating_sub(live_count);
         }
 
         let bounds = self.current_webview_bounds();
@@ -1421,6 +1480,77 @@ impl BrowserApp {
                 }
             }
         }
+    }
+
+    fn sleep_tabs(&mut self, force_all_background: bool) -> usize {
+        let now = Instant::now();
+        let (active_id, memory_saver_enabled, threshold_secs, tab_meta, total_tabs) = {
+            let browser = self.lock_browser();
+            let meta: Vec<(u32, bool, bool, bool)> = browser
+                .tabs
+                .iter()
+                .filter(|tab| self.webviews.contains_key(&tab.id))
+                .map(|tab| (tab.id, tab.pinned, tab.loading, tab.incognito))
+                .collect();
+            (
+                browser.active_tab_id(),
+                browser.profile.data.settings.memory_saver_enabled,
+                u64::from(browser.profile.data.settings.tab_sleep_minutes) * 60,
+                meta,
+                browser.tabs.len(),
+            )
+        };
+
+        let to_sleep = if force_all_background {
+            let candidates: Vec<(u32, bool, bool)> = tab_meta
+                .iter()
+                .map(|&(id, pinned, loading, _)| (id, pinned, loading))
+                .collect();
+            crate::hw_accel::select_all_sleepable_background_tabs(&candidates, active_id)
+        } else {
+            let candidates: Vec<(u32, bool, bool, u64)> = tab_meta
+                .iter()
+                .map(|&(id, pinned, loading, _)| {
+                    let idle_secs = self
+                        .tab_last_active
+                        .get(&id)
+                        .map(|t| now.saturating_duration_since(*t).as_secs())
+                        .unwrap_or(0);
+                    (id, pinned, loading, idle_secs)
+                })
+                .collect();
+            crate::hw_accel::select_tabs_to_sleep(
+                &candidates,
+                active_id,
+                memory_saver_enabled,
+                threshold_secs,
+            )
+        };
+
+        let mut slept = 0usize;
+        for tab_id in to_sleep {
+            let incognito = tab_meta
+                .iter()
+                .find(|&&(id, _, _, _)| id == tab_id)
+                .map(|&(_, _, _, incog)| incog)
+                .unwrap_or(false);
+            if let Some(webview) = self.webviews.remove(&tab_id) {
+                if incognito {
+                    let _ = webview.clear_all_browsing_data();
+                }
+                drop(webview);
+                slept += 1;
+            }
+        }
+
+        let live_count = self.webviews.len();
+        let mut browser = self.lock_browser();
+        browser.live_webview_count = live_count;
+        browser.sleeping_tab_count = total_tabs.saturating_sub(live_count);
+        if slept > 0 {
+            browser.status_message = format!("Memory Saver: {} arka plan sekmesi uyutuldu.", slept);
+        }
+        slept
     }
 
     fn create_webview_for_tab(&self, window: &Arc<Window>, tab_id: u32) -> Result<WebView, String> {
@@ -1623,6 +1753,12 @@ impl BrowserApp {
             NavigationTarget::Url(url) => builder.with_url(url),
             NavigationTarget::Html { html, .. } => builder.with_html(html),
         };
+
+        #[cfg(target_os = "windows")]
+        {
+            use wry::WebViewBuilderExtWindows;
+            builder = builder.with_additional_browser_args(self.launch_hw_args.clone());
+        }
 
         builder
             .build_as_child(window.as_ref())

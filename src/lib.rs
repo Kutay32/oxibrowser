@@ -10,6 +10,7 @@ pub mod css;
 pub mod dom;
 pub mod find_bar;
 pub mod html;
+pub mod hw_accel;
 pub mod icons;
 pub mod input;
 pub mod js;

@@ -1,0 +1,349 @@
+//! Donanım hızlandırma profilleri, arka plan sekme uyutma (Memory Saver)
+//! ve birleştirilmiş asenkron disk yazıcı (`AsyncProfileWriter`).
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Mutex;
+use std::thread::{self, JoinHandle};
+
+/// `wry 0.55.1` içinde `with_additional_browser_args` çağrıldığında varsayılan
+/// bayraklar ezilir; bu nedenle tüm profiller bu birleşik bayrağı korur.
+pub const WRY_DEFAULT_DISABLE_FEATURES: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+
+/// WebView2 donanım hızlandırma ve kaynak bütçesi profili.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HwAccelProfile {
+    /// Dengeli GPU raster, DXVA video çözme, zero-copy, BFCache ve yoğun uyandırma kısıtlama.
+    #[default]
+    Auto,
+    /// Maksimum GPU hızlandırma ve daha yüksek renderer süreç sınırı.
+    PerformanceGpu,
+    /// 15 yıllık bilgisayarlar (2–4 GB RAM, eski GPU, 5400 RPM HDD) için optimize edilmiş profil.
+    LowEnd15Yr,
+    /// Bozuk eski GPU sürücüleri için güvenli yazılımsal render modu.
+    SoftwareSafe,
+}
+
+impl HwAccelProfile {
+    pub const ALL: [Self; 4] = [
+        Self::Auto,
+        Self::PerformanceGpu,
+        Self::LowEnd15Yr,
+        Self::SoftwareSafe,
+    ];
+
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            Self::Auto => "Otomatik (Dengeli)",
+            Self::PerformanceGpu => "Yüksek GPU Performansı",
+            Self::LowEnd15Yr => "Düşük Donanım (15 Yıllık PC)",
+            Self::SoftwareSafe => "Güvenli Yazılım Modu",
+        }
+    }
+
+    pub fn description_tr(&self) -> &'static str {
+        match self {
+            Self::Auto => {
+                "Dengeli GPU rasterization, DXVA video çözme, zero-copy, BFCache ve arka plan zamanlayıcı kısıtlama (limit: 4)."
+            }
+            Self::PerformanceGpu => {
+                "Maksimum GPU hızlandırma, Canvas OOP rasterization, blocklist geçersiz kılma ve yüksek süreç limiti (limit: 6)."
+            }
+            Self::LowEnd15Yr => {
+                "2–4 GB RAM ve eski HDD'ler için: düşük renderer limiti (2), 512 MB JS yığın tavanı, 100 MB disk önbelleği."
+            }
+            Self::SoftwareSafe => {
+                "Sorunlu GPU sürücülerinde çökmeleri önlemek için GPU compositing kapalı güvenli mod (limit: 2)."
+            }
+        }
+    }
+
+    pub fn default_sleep_minutes(&self) -> u16 {
+        match self {
+            Self::Auto => 15,
+            Self::PerformanceGpu => 30,
+            Self::LowEnd15Yr => 5,
+            Self::SoftwareSafe => 10,
+        }
+    }
+
+    pub fn additional_browser_args(&self) -> String {
+        match self {
+            Self::Auto => format!(
+                "{WRY_DEFAULT_DISABLE_FEATURES} --enable-gpu-rasterization --enable-zero-copy --enable-accelerated-video-decode --enable-features=BackForwardCache,IntensiveWakeUpThrottling --renderer-process-limit=4"
+            ),
+            Self::PerformanceGpu => format!(
+                "{WRY_DEFAULT_DISABLE_FEATURES} --enable-gpu-rasterization --enable-zero-copy --enable-accelerated-video-decode --ignore-gpu-blocklist --enable-features=CanvasOopRasterization,BackForwardCache --renderer-process-limit=6"
+            ),
+            Self::LowEnd15Yr => format!(
+                "{WRY_DEFAULT_DISABLE_FEATURES} --enable-accelerated-video-decode --enable-features=BackForwardCache,IntensiveWakeUpThrottling,QuickIntensiveWakeUpThrottlingAfterLoading --renderer-process-limit=2 --js-flags=--max-old-space-size=512 --disk-cache-size=104857600"
+            ),
+            Self::SoftwareSafe => format!(
+                "{WRY_DEFAULT_DISABLE_FEATURES} --disable-gpu --disable-gpu-compositing --renderer-process-limit=2"
+            ),
+        }
+    }
+}
+
+/// Memory Saver: uyutulması gereken boşta kalan arka plan sekmelerini seçer.
+///
+/// `candidates` öğeleri: `(tab_id, pinned, loading, idle_secs)`.
+/// Aktif, sabitlenmiş (pinned) veya hâlâ yüklenen sekmeler asla seçilmez.
+pub fn select_tabs_to_sleep(
+    candidates: &[(u32, bool, bool, u64)],
+    active_tab_id: Option<u32>,
+    memory_saver_enabled: bool,
+    threshold_secs: u64,
+) -> Vec<u32> {
+    if !memory_saver_enabled || threshold_secs == 0 {
+        return Vec::new();
+    }
+    candidates
+        .iter()
+        .filter(|&&(tab_id, pinned, loading, idle_secs)| {
+            Some(tab_id) != active_tab_id && !pinned && !loading && idle_secs >= threshold_secs
+        })
+        .map(|&(tab_id, _, _, _)| tab_id)
+        .collect()
+}
+
+/// Manuel "Arka Plan Sekmelerini Şimdi Uyut" için uyutulabilir tüm sekmeleri seçer.
+///
+/// `candidates` öğeleri: `(tab_id, pinned, loading)`.
+/// Aktif, sabitlenmiş veya hâlâ yüklenen sekmeler asla seçilmez.
+pub fn select_all_sleepable_background_tabs(
+    candidates: &[(u32, bool, bool)],
+    active_tab_id: Option<u32>,
+) -> Vec<u32> {
+    candidates
+        .iter()
+        .filter(|&&(tab_id, pinned, loading)| Some(tab_id) != active_tab_id && !pinned && !loading)
+        .map(|&(tab_id, _, _)| tab_id)
+        .collect()
+}
+
+enum WriterMsg {
+    Write(Vec<u8>),
+    Flush(Sender<()>),
+    Shutdown(Sender<()>),
+}
+
+/// Arka plan iş parçacığında (`oxibrowser-io`) ardışık profil yazımlarını birleştirip
+/// atomik olarak diske kaydeden yazıcı.
+pub struct AsyncProfileWriter {
+    tx: Sender<WriterMsg>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AsyncProfileWriter {
+    pub fn new(path: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel::<WriterMsg>();
+        let handle = thread::Builder::new()
+            .name("oxibrowser-io".to_string())
+            .spawn(move || writer_loop(path, rx))
+            .ok();
+        Self {
+            tx,
+            handle: Mutex::new(handle),
+        }
+    }
+
+    pub fn enqueue(&self, json_bytes: Vec<u8>) -> Result<(), ()> {
+        self.tx.send(WriterMsg::Write(json_bytes)).map_err(|_| ())
+    }
+
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+impl Drop for AsyncProfileWriter {
+    fn drop(&mut self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(WriterMsg::Shutdown(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn writer_loop(path: PathBuf, rx: Receiver<WriterMsg>) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            WriterMsg::Write(mut latest) => {
+                let mut flush_acks = Vec::new();
+                let mut shutdown_acks = Vec::new();
+
+                loop {
+                    match rx.try_recv() {
+                        Ok(WriterMsg::Write(newer)) => {
+                            latest = newer;
+                        }
+                        Ok(WriterMsg::Flush(ack)) => {
+                            flush_acks.push(ack);
+                        }
+                        Ok(WriterMsg::Shutdown(ack)) => {
+                            shutdown_acks.push(ack);
+                        }
+                        Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                    }
+                }
+
+                if let Err(err) = crate::crypto::write_file_atomic(&path, &latest, false) {
+                    log::warn!("Arka plan profil yazımı başarısız ({}): {}", path.display(), err);
+                }
+
+                for ack in flush_acks {
+                    let _ = ack.send(());
+                }
+                if !shutdown_acks.is_empty() {
+                    for ack in shutdown_acks {
+                        let _ = ack.send(());
+                    }
+                    break;
+                }
+            }
+            WriterMsg::Flush(ack) => {
+                let _ = ack.send(());
+            }
+            WriterMsg::Shutdown(ack) => {
+                let _ = ack.send(());
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        dir: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("oxibrowser-hw-test-{prefix}-{pid}-{seq}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("geçici test dizini oluşturulmalı");
+            Self { dir }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn all_profiles_preserve_wry_default_disable_features_exactly_once() {
+        for profile in HwAccelProfile::ALL {
+            let args = profile.additional_browser_args();
+            assert_eq!(
+                args.matches("--disable-features=").count(),
+                1,
+                "{profile:?} birden fazla --disable-features= içeriyor: {args}"
+            );
+            assert!(
+                args.contains(WRY_DEFAULT_DISABLE_FEATURES),
+                "{profile:?} wry varsayılan bayraklarını korumuyor: {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_specific_flags_and_sleep_defaults() {
+        let auto = HwAccelProfile::Auto.additional_browser_args();
+        assert!(auto.contains("--enable-gpu-rasterization"));
+        assert!(auto.contains("--enable-zero-copy"));
+        assert!(auto.contains("--enable-accelerated-video-decode"));
+        assert!(auto.contains("BackForwardCache"));
+        assert!(auto.contains("IntensiveWakeUpThrottling"));
+        assert!(auto.contains("--renderer-process-limit=4"));
+        assert_eq!(HwAccelProfile::Auto.default_sleep_minutes(), 15);
+
+        let gpu = HwAccelProfile::PerformanceGpu.additional_browser_args();
+        assert!(gpu.contains("--ignore-gpu-blocklist"));
+        assert!(gpu.contains("CanvasOopRasterization"));
+        assert!(gpu.contains("--renderer-process-limit=6"));
+        assert_eq!(HwAccelProfile::PerformanceGpu.default_sleep_minutes(), 30);
+
+        let low = HwAccelProfile::LowEnd15Yr.additional_browser_args();
+        assert!(low.contains("--renderer-process-limit=2"));
+        assert!(low.contains("--js-flags=--max-old-space-size=512"));
+        assert!(low.contains("--disk-cache-size=104857600"));
+        assert!(low.contains("QuickIntensiveWakeUpThrottlingAfterLoading"));
+        assert_eq!(HwAccelProfile::LowEnd15Yr.default_sleep_minutes(), 5);
+
+        let sw = HwAccelProfile::SoftwareSafe.additional_browser_args();
+        assert!(sw.contains("--disable-gpu"));
+        assert!(sw.contains("--disable-gpu-compositing"));
+        assert!(sw.contains("--renderer-process-limit=2"));
+        assert_eq!(HwAccelProfile::SoftwareSafe.default_sleep_minutes(), 10);
+    }
+
+    #[test]
+    fn select_tabs_to_sleep_respects_active_pinned_loading_and_flags() {
+        let candidates = vec![
+            (1, false, false, 600), // aktif -> uyutulmaz
+            (2, true, false, 999),  // sabit -> uyutulmaz
+            (3, false, true, 999),  // yükleniyor -> uyutulmaz
+            (4, false, false, 299), // eşik altı -> uyutulmaz
+            (5, false, false, 300), // tam eşik -> uyutulur
+            (6, false, false, 900), // eşik üstü -> uyutulur
+        ];
+
+        assert_eq!(select_tabs_to_sleep(&candidates, Some(1), true, 300), vec![5, 6]);
+        assert!(select_tabs_to_sleep(&candidates, Some(1), false, 300).is_empty());
+        assert!(select_tabs_to_sleep(&candidates, Some(1), true, 0).is_empty());
+    }
+
+    #[test]
+    fn select_all_sleepable_background_tabs_skips_protected() {
+        let candidates = vec![
+            (1, false, false), // aktif
+            (2, true, false),  // sabit
+            (3, false, true),  // yükleniyor
+            (4, false, false), // uyutulabilir
+            (5, false, false), // uyutulabilir
+        ];
+        assert_eq!(
+            select_all_sleepable_background_tabs(&candidates, Some(1)),
+            vec![4, 5]
+        );
+    }
+
+    #[test]
+    fn async_profile_writer_coalesces_burst_and_persists_latest() {
+        let guard = TempDirGuard::new("writer");
+        let path = guard.dir.join("profile.json");
+        let writer = AsyncProfileWriter::new(path.clone());
+
+        for i in 0..50 {
+            let payload = format!(r#"{{"seq":{i}}}"#).into_bytes();
+            writer.enqueue(payload).expect("kuyruğa yazılmalı");
+        }
+        writer.flush();
+
+        let disk = std::fs::read_to_string(&path).expect("profil dosyası yazılmış olmalı");
+        assert_eq!(disk, r#"{"seq":49}"#);
+
+        drop(writer);
+    }
+}
