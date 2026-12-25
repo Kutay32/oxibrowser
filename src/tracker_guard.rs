@@ -174,7 +174,7 @@ pub fn tracker_guard_script(block_tracker_cookies: bool) -> String {
 
 const COOKIE_BLOCKER_JS: &str = r#"
   var TRACKER_COOKIE_PREFIXES = [
-    '_ga', '_ga_', '_gid', '_gat', '_gcl_', '_gac_',
+    '_ga_', '_gid', '_gat_', '_gcl_', '_gac_',
     '_fbp', '_fbc', '_uetvid', '_uetsid', '_ttp', '_tt_enable_cookie',
     '_hj', '__utm', 'ajs_', 'mp_', 'amplitude_', 'cto_',
     '_clck', '_clsk', '_ym_', '_pin_unauth', '_rdt_uuid',
@@ -183,7 +183,7 @@ const COOKIE_BLOCKER_JS: &str = r#"
     '_vis_opt_', 'intercom-id-'
   ];
   var TRACKER_COOKIE_EXACT = new Set([
-    'optimizelyEndUserId', 'IDE', 'DSID', 'RUL', 'test_cookie',
+    '_ga', '_gat', 'optimizelyEndUserId', 'IDE', 'DSID', 'RUL', 'test_cookie',
     'MUID', 'uuid2', 'anj', 'tuuid', 'li_fat_id', 'ln_or', '1P_JAR'
   ]);
   function isTrackerCookieName(name) {
@@ -688,9 +688,24 @@ mod tests {
         }
 
         assert!(with_cookies.contains("Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')"));
-        assert!(with_cookies.contains("'_ga_'"));
-        assert!(with_cookies.contains("'IDE'"));
-        assert!(with_cookies.contains("'1P_JAR'"));
+        let prefixes_block = with_cookies
+            .split("TRACKER_COOKIE_PREFIXES = [")
+            .nth(1)
+            .and_then(|s| s.split("];").next())
+            .expect("TRACKER_COOKIE_PREFIXES bloğu bulunmalı");
+        let exact_block = with_cookies
+            .split("TRACKER_COOKIE_EXACT = new Set([")
+            .nth(1)
+            .and_then(|s| s.split("]);").next())
+            .expect("TRACKER_COOKIE_EXACT bloğu bulunmalı");
+        assert!(prefixes_block.contains("'_ga_'"));
+        assert!(!prefixes_block.contains("'_ga',"));
+        assert!(exact_block.contains("'_ga'"));
+        assert!(prefixes_block.contains("'_gat_'"));
+        assert!(!prefixes_block.contains("'_gat',"));
+        assert!(exact_block.contains("'_gat'"));
+        assert!(exact_block.contains("'IDE'"));
+        assert!(exact_block.contains("'1P_JAR'"));
         assert!(!with_cookies.contains("'VISITOR_INFO1_LIVE'"));
         assert!(!with_cookies.contains("'LOGIN_INFO'"));
         assert!(!with_cookies.contains("'cf_clearance'"));
