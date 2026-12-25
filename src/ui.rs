@@ -157,6 +157,7 @@ impl ApplicationHandler for BrowserApp {
 
         let window_attrs = WindowAttributes::default()
             .with_title("OxiBrowser")
+            .with_window_icon(winit::window::Icon::from_rgba(icons::create_app_icon_rgba(64), 64, 64).ok())
             .with_inner_size(LogicalSize::new(1200.0, 800.0))
             .with_position(winit::dpi::LogicalPosition::new(100.0, 50.0))
             .with_visible(true)

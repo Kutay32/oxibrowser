@@ -471,3 +471,215 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: &str, x: f32, y: f32, size: f32, col
         }
     }
 }
+
+/// Helper to append a rounded rectangle path into a `PathBuilder`.
+fn push_rounded_rect(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.quad_to(x + w, y, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+}
+
+/// Renders the OxiBrowser application icon as straight (unpremultiplied) RGBA bytes.
+/// Uses a rounded blue-teal gradient badge with a subtle inner highlight and a crisp white "O" ring.
+pub fn create_app_icon_rgba(size: u32) -> Vec<u8> {
+    if size == 0 {
+        return Vec::new();
+    }
+    let Some(mut pixmap) = Pixmap::new(size, size) else {
+        return vec![0u8; (size as usize) * (size as usize) * 4];
+    };
+
+    let s = size as f32;
+    let margin = s * 0.06;
+    let badge_w = s - margin * 2.0;
+    let corner_r = s * 0.22;
+
+    // 1. Rounded badge with blue -> teal linear gradient fill
+    let mut bg_pb = PathBuilder::new();
+    push_rounded_rect(&mut bg_pb, margin, margin, badge_w, badge_w, corner_r);
+    if let Some(bg_path) = bg_pb.finish() {
+        let mut grad_paint = Paint::default();
+        grad_paint.anti_alias = true;
+        let shader = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(0.0, margin),
+            tiny_skia::Point::from_xy(s, s - margin),
+            vec![
+                tiny_skia::GradientStop::new(0.0, tiny_skia::Color::from_rgba8(30, 100, 200, 255)),
+                tiny_skia::GradientStop::new(0.55, tiny_skia::Color::from_rgba8(20, 148, 178, 255)),
+                tiny_skia::GradientStop::new(1.0, tiny_skia::Color::from_rgba8(15, 118, 110, 255)),
+            ],
+            tiny_skia::SpreadMode::Pad,
+            Transform::identity(),
+        );
+        if let Some(sh) = shader {
+            grad_paint.shader = sh;
+        } else {
+            grad_paint.set_color_rgba8(15, 118, 110, 255);
+        }
+        pixmap.fill_path(&bg_path, &grad_paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // 2. Subtle inner rounded overlay (matches scripts/generate_icons.py motif)
+    let inner_margin = s * 0.14;
+    let inner_w = s - inner_margin * 2.0;
+    let mut inner_pb = PathBuilder::new();
+    push_rounded_rect(&mut inner_pb, inner_margin, inner_margin, inner_w, inner_w, s * 0.16);
+    if let Some(inner_path) = inner_pb.finish() {
+        let mut overlay_paint = Paint::default();
+        overlay_paint.anti_alias = true;
+        overlay_paint.set_color_rgba8(255, 255, 255, 38);
+        pixmap.fill_path(&inner_path, &overlay_paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // 3. Crisp white "O" ring
+    let cx = s * 0.5;
+    let cy = s * 0.5;
+    let ring_r = s * 0.24;
+    if let Some(ring_path) = PathBuilder::from_circle(cx, cy, ring_r) {
+        let mut ring_paint = Paint::default();
+        ring_paint.anti_alias = true;
+        ring_paint.set_color_rgba8(255, 255, 255, 240);
+        let ring_stroke = make_stroke((s * 0.085).max(1.5));
+        pixmap.stroke_path(&ring_path, &ring_paint, &ring_stroke, Transform::identity(), None);
+    }
+
+    // Convert tiny-skia premultiplied RGBA -> straight RGBA for winit::window::Icon
+    let src = pixmap.data();
+    let mut out = Vec::with_capacity(src.len());
+    for px in src.chunks_exact(4) {
+        let a = px[3];
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(px);
+        } else {
+            let af = a as f32 / 255.0;
+            let r = ((px[0] as f32 / af).round()).clamp(0.0, 255.0) as u8;
+            let g = ((px[1] as f32 / af).round()).clamp(0.0, 255.0) as u8;
+            let b = ((px[2] as f32 / af).round()).clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count_non_transparent(pixmap: &Pixmap) -> usize {
+        pixmap
+            .data()
+            .chunks_exact(4)
+            .filter(|px| px[3] > 0)
+            .count()
+    }
+
+    #[test]
+    fn app_icon_rgba_has_expected_size_and_opaque_pixels() {
+        let rgba = create_app_icon_rgba(64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        let opaque_count = rgba.chunks_exact(4).filter(|px| px[3] == 255).count();
+        assert!(
+            opaque_count > 1000,
+            "expected substantial opaque pixels in 64x64 app icon, got {opaque_count}"
+        );
+        // Center pixel sits inside the rounded badge
+        let center_idx = (32 * 64 + 32) * 4;
+        assert_eq!(rgba[center_idx + 3], 255);
+    }
+
+    #[test]
+    fn all_vector_icons_draw_non_transparent_pixels() {
+        let names = [
+            "back",
+            "forward",
+            "refresh",
+            "close",
+            "plus",
+            "star",
+            "star_outline",
+            "user",
+            "menu",
+            "lock",
+            "search",
+            "download",
+            "history",
+            "bookmark",
+            "globe",
+            "settings",
+            "key",
+            "cookie",
+            "sync",
+            "extension",
+            "devtools",
+            "incognito",
+        ];
+        let color = Color::from_f32(0.1, 0.2, 0.3, 1.0);
+        for name in names {
+            let mut pixmap = Pixmap::new(32, 32).expect("32x32 pixmap");
+            draw_icon(&mut pixmap, name, 4.0, 4.0, 24.0, color);
+            let drawn = count_non_transparent(&pixmap);
+            assert!(
+                drawn > 0,
+                "icon '{name}' drew zero non-transparent pixels on 32x32 pixmap"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_app_icon_ico_exists_and_has_valid_header() {
+        let ico_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("AppIcon.ico");
+        let bytes = std::fs::read(&ico_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", ico_path.display()));
+        assert!(
+            bytes.len() >= 4,
+            "AppIcon.ico is unexpectedly small ({} bytes)",
+            bytes.len()
+        );
+        assert_eq!(
+            &bytes[0..4],
+            &[0x00, 0x00, 0x01, 0x00],
+            "AppIcon.ico missing valid ICO header"
+        );
+    }
+
+    #[test]
+    fn refresh_and_lock_icons_render_colored_strokes() {
+        let teal = Color::from_f32(0.06, 0.46, 0.43, 1.0);
+
+        let mut refresh_pm = Pixmap::new(32, 32).expect("32x32 pixmap");
+        draw_icon(&mut refresh_pm, "refresh", 4.0, 4.0, 24.0, teal);
+        let refresh_colored = refresh_pm
+            .data()
+            .chunks_exact(4)
+            .filter(|px| px[3] > 0 && px[1] > px[0])
+            .count();
+        assert!(
+            refresh_colored > 15,
+            "expected colored strokes for 'refresh' icon, got {refresh_colored}"
+        );
+
+        let mut lock_pm = Pixmap::new(32, 32).expect("32x32 pixmap");
+        draw_icon(&mut lock_pm, "lock", 4.0, 4.0, 24.0, teal);
+        let lock_colored = lock_pm
+            .data()
+            .chunks_exact(4)
+            .filter(|px| px[3] > 0 && px[1] > px[0])
+            .count();
+        assert!(
+            lock_colored > 15,
+            "expected colored strokes/fill for 'lock' icon, got {lock_colored}"
+        );
+    }
+}

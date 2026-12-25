@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
 OxiBrowser App Icon Generator
--macOS: .icns / .iconset
--iOS:   .xcassets
+-macOS:   .icns / .iconset
+-iOS:     .xcassets
+-Windows: .ico
 
-Kullanım: python3 scripts/generate_icons.py [--macos | --ios | --all]
+Kullanım: python3 scripts/generate_icons.py [--macos | --ios | --windows | --all]
 
 Requires: pip install Pillow
 """
@@ -21,6 +22,7 @@ MACOS_ICONSET = ASSETS_DIR / "AppIcon.iconset"
 MACOS_ICNS = ASSETS_DIR / "AppIcon.icns"
 
 IOS_APPICON = ASSETS_DIR / "AppIcon.xcassets" / "AppIcon.appiconset"
+WINDOWS_ICO = ASSETS_DIR / "AppIcon.ico"
 
 ICON_SIZES = {
     "macos": [
@@ -164,18 +166,33 @@ def generate_ios_icons():
     print("==> iOS ikonları tamamlandı.")
 
 
+def generate_windows_ico():
+    print("==> Windows ikonu oluşturuluyor...")
+    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+    create_base_icon(256).save(
+        WINDOWS_ICO,
+        format="ICO",
+        sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+    )
+    print(f"    Oluşturuldu: {WINDOWS_ICO}")
+    print("==> Windows ikonu tamamlandı.")
+
+
 def main():
     args = set(sys.argv[1:]) if len(sys.argv) > 1 else {"--all"}
     do_macos = "--macos" in args or "--all" in args
     do_ios = "--ios" in args or "--all" in args
+    do_windows = "--windows" in args or "--all" in args
 
     if do_macos:
         generate_macos_icons()
     if do_ios:
         generate_ios_icons()
+    if do_windows:
+        generate_windows_ico()
 
-    if not do_macos and not do_ios:
-        print("Kullanım: python3 scripts/generate_icons.py [--macos | --ios | --all]")
+    if not do_macos and not do_ios and not do_windows:
+        print("Kullanım: python3 scripts/generate_icons.py [--macos | --ios | --windows | --all]")
 
 
 if __name__ == "__main__":
