@@ -208,9 +208,13 @@ pub fn build_find_script(query: &str, backwards: bool) -> String {
   var q = {escaped};
   var backwards = {back_flag};
   try {{
+    if (!document.body) return;
+    function foldTr(s) {{
+      return s.toLocaleLowerCase('tr-TR');
+    }}
     window.find(q, false, backwards, true, false, false, false);
-    var bodyText = (document.body && document.body.innerText) ? document.body.innerText.toLocaleLowerCase() : '';
-    var needle = q.toLocaleLowerCase();
+    var bodyText = document.body.innerText ? foldTr(document.body.innerText) : '';
+    var needle = foldTr(q);
     var total = 0;
     if (needle.length > 0 && bodyText.length > 0) {{
       var pos = 0;
@@ -227,7 +231,7 @@ pub fn build_find_script(query: &str, backwards: bool) -> String {
         var pre = document.createRange();
         pre.selectNodeContents(document.body);
         pre.setEnd(r.startContainer, r.startOffset);
-        var beforeText = pre.toString().toLocaleLowerCase();
+        var beforeText = foldTr(pre.toString());
         var count = 0;
         var bpos = 0;
         while ((bpos = beforeText.indexOf(needle, bpos)) !== -1) {{
@@ -612,5 +616,13 @@ mod tests {
         assert!(script.contains("removeAllRanges"));
         assert!(script.contains("active:0,total:0"));
         assert!(!script.contains("window.find("));
+    }
+
+    #[test]
+    fn build_find_script_guards_null_body_and_uses_turkish_case_folding() {
+        let script = build_find_script("İSTANBUL", false);
+        assert!(script.contains("if (!document.body) return;"));
+        assert!(script.contains("toLocaleLowerCase('tr-TR')"));
+        assert!(!script.contains("toLocaleLowerCase()"));
     }
 }

@@ -101,7 +101,7 @@ impl BrowserUI {
             pending_vault_actions: Arc::new(Mutex::new(Vec::new())),
             pending_copy_texts: Arc::new(Mutex::new(Vec::new())),
             pending_webview_focus: Arc::new(Mutex::new(false)),
-            pending_find_results: Arc::new(Mutex::new(Vec::new())),
+            pending_find_results: Arc::new(Mutex::new(None)),
         };
 
         event_loop
@@ -141,7 +141,7 @@ struct BrowserApp {
     pending_vault_actions: Arc<Mutex<Vec<(u32, String, serde_json::Value)>>>,
     pending_copy_texts: Arc<Mutex<Vec<(u32, String, String)>>>,
     pending_webview_focus: Arc<Mutex<bool>>,
-    pending_find_results: Arc<Mutex<Vec<(usize, usize)>>>,
+    pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1149,8 +1149,8 @@ impl BrowserApp {
                     }
                     "find-result" => {
                         if let (Some(active), Some(total)) = (message.active, message.total) {
-                            if let Ok(mut queue) = find_results_for_ipc.lock() {
-                                queue.push((active, total));
+                            if let Ok(mut slot) = find_results_for_ipc.lock() {
+                                *slot = Some((tab_id, active, total));
                             }
                         }
                     }
@@ -1574,13 +1574,17 @@ impl BrowserApp {
     }
 
     fn drain_pending_find_results(&mut self) {
-        let results: Vec<(usize, usize)> = match self.pending_find_results.lock() {
-            Ok(mut queue) => queue.drain(..).collect(),
+        let result = match self.pending_find_results.lock() {
+            Ok(mut slot) => slot.take(),
             Err(_) => return,
         };
-        if let Some(&(active, total)) = results.last() {
-            self.find_bar.set_match_counts(active, total);
-            self.request_redraw();
+        if let Some((tab_id, active, total)) = result {
+            let active_id = self.lock_browser().active_tab_id();
+            if self.find_bar.open && active_id == Some(tab_id) {
+                let capped_total = total.min(1_000_000);
+                self.find_bar.set_match_counts(active, capped_total);
+                self.request_redraw();
+            }
         }
     }
 
