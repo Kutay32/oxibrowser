@@ -425,6 +425,57 @@ pub fn measure_ui_text_width(text: &str, font_size: f32) -> f32 {
     }
 }
 
+/// Metni verilen genişliğe `O(chars)` tek geçişte sığdırır, taşarsa sonuna `…` ekler.
+pub fn fit_text_exact(text: &str, font_size: f32, max_width: f32) -> String {
+    if max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    let ellipsis = '…';
+    let font = default_font();
+    let scaled = font.map(|f| (f, f.as_scaled(PxScale::from(font_size.max(1.0)))));
+    let fallback_w = (font_size * 0.55).max(0.0);
+
+    let char_width = |ch: char| -> f32 {
+        match &scaled {
+            Some((f, sf)) => sf.h_advance(f.glyph_id(ch)),
+            None => fallback_w,
+        }
+    };
+
+    let ellipsis_w = char_width(ellipsis);
+    let mut total_w = 0.0_f32;
+    let mut fit_byte_len = 0_usize;
+    let mut fit_with_ellipsis_done = false;
+    let mut overflowed = false;
+
+    for (byte_idx, ch) in text.char_indices() {
+        let adv = char_width(ch);
+        if !fit_with_ellipsis_done {
+            if total_w + adv + ellipsis_w <= max_width {
+                fit_byte_len = byte_idx + ch.len_utf8();
+            } else {
+                fit_with_ellipsis_done = true;
+            }
+        }
+        total_w += adv;
+        if total_w > max_width {
+            overflowed = true;
+            break;
+        }
+    }
+
+    if !overflowed {
+        return text.to_string();
+    }
+    if ellipsis_w > max_width {
+        return String::new();
+    }
+    let mut out = String::with_capacity(fit_byte_len + ellipsis.len_utf8());
+    out.push_str(&text[..fit_byte_len]);
+    out.push(ellipsis);
+    out
+}
+
 fn measure_text(font: &FontArc, text: &str, font_size: f32) -> f32 {
     let scale = PxScale::from(font_size.max(1.0));
     let scaled_font = font.as_scaled(scale);
@@ -491,6 +542,135 @@ pub fn fill_solid_rect(
     color: Color,
 ) {
     fill_colored_rect(pixmap, x, y, width, height, color);
+}
+
+fn build_rounded_rect_path(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    round_bottom: bool,
+) -> Option<tiny_skia::Path> {
+    let r = if round_bottom {
+        radius.min(width * 0.5).min(height * 0.5).max(0.0)
+    } else {
+        radius.min(width * 0.5).min(height).max(0.0)
+    };
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + width - r, y);
+    pb.quad_to(x + width, y, x + width, y + r);
+    if round_bottom {
+        pb.line_to(x + width, y + height - r);
+        pb.quad_to(x + width, y + height, x + width - r, y + height);
+        pb.line_to(x + r, y + height);
+        pb.quad_to(x, y + height, x, y + height - r);
+    } else {
+        pb.line_to(x + width, y + height);
+        pb.line_to(x, y + height);
+    }
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn color_paint(color: Color, anti_alias: bool) -> tiny_skia::Paint<'static> {
+    let mut paint = tiny_skia::Paint::default();
+    paint.anti_alias = anti_alias;
+    paint.set_color_rgba8(
+        (color.r.clamp(0.0, 1.0) * 255.0) as u8,
+        (color.g.clamp(0.0, 1.0) * 255.0) as u8,
+        (color.b.clamp(0.0, 1.0) * 255.0) as u8,
+        (color.a.clamp(0.0, 1.0) * 255.0) as u8,
+    );
+    paint
+}
+
+pub fn fill_rounded_rect(
+    pixmap: &mut tiny_skia::Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    color: Color,
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    if radius <= 0.0 {
+        fill_solid_rect(pixmap, x, y, width, height, color);
+        return;
+    }
+    if let Some(path) = build_rounded_rect_path(x, y, width, height, radius, true) {
+        let paint = color_paint(color, true);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+}
+
+pub fn fill_rounded_rect_top(
+    pixmap: &mut tiny_skia::Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    color: Color,
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    if radius <= 0.0 {
+        fill_solid_rect(pixmap, x, y, width, height, color);
+        return;
+    }
+    if let Some(path) = build_rounded_rect_path(x, y, width, height, radius, false) {
+        let paint = color_paint(color, true);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+}
+
+pub fn stroke_rounded_rect(
+    pixmap: &mut tiny_skia::Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    stroke_width: f32,
+    color: Color,
+) {
+    if width <= 0.0 || height <= 0.0 || stroke_width <= 0.0 {
+        return;
+    }
+    if let Some(path) = build_rounded_rect_path(x, y, width, height, radius, true) {
+        let paint = color_paint(color, true);
+        let stroke = tiny_skia::Stroke {
+            width: stroke_width,
+            ..tiny_skia::Stroke::default()
+        };
+        pixmap.stroke_path(
+            &path,
+            &paint,
+            &stroke,
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
 }
 
 fn fill_rect_safe(
@@ -562,5 +742,28 @@ mod tests {
         assert!(short > 0.0);
         assert!(medium > short);
         assert!(long > medium);
+    }
+
+    #[test]
+    fn fit_text_exact_keeps_short_and_truncates_long_with_utf8_safety() {
+        let short = "OxiBrowser";
+        assert_eq!(fit_text_exact(short, 12.5, 400.0), short);
+        assert_eq!(fit_text_exact(short, 12.5, 0.0), "");
+
+        let long = "Çok uzun bir Türkçe başlık: çağışöü — https://example.com/sayfa";
+        let fitted = fit_text_exact(long, 12.5, 140.0);
+        assert!(fitted.ends_with('…'));
+        assert!(measure_ui_text_width(&fitted, 12.5) <= 140.0 + 0.5);
+    }
+
+    #[test]
+    fn rounded_rect_helpers_render_pixels() {
+        let mut pixmap = tiny_skia::Pixmap::new(64, 48).unwrap();
+        fill_rounded_rect(&mut pixmap, 4.0, 4.0, 24.0, 20.0, 6.0, Color::new(15, 118, 110, 255));
+        fill_rounded_rect_top(&mut pixmap, 32.0, 4.0, 24.0, 20.0, 6.0, Color::new(66, 133, 244, 255));
+        stroke_rounded_rect(&mut pixmap, 4.0, 28.0, 24.0, 16.0, 4.0, 1.5, Color::new(32, 33, 36, 255));
+        assert!(pixmap.pixel(16, 14).unwrap().alpha() > 0);
+        assert!(pixmap.pixel(44, 22).unwrap().alpha() > 0);
+        assert!(pixmap.pixel(4, 36).unwrap().alpha() > 0);
     }
 }

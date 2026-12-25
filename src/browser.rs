@@ -222,16 +222,9 @@ impl ProfileStore {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Profil klasörü oluşturulamadı: {}", e))?;
-            }
-        }
-
         let json = serde_json::to_string_pretty(&self.data)
             .map_err(|e| format!("Profil JSON yazılamadı: {}", e))?;
-        std::fs::write(&self.path, json).map_err(|e| format!("Profil kaydedilemedi: {}", e))
+        crate::crypto::write_file_atomic(&self.path, json.as_bytes(), false)
     }
 }
 
@@ -284,6 +277,7 @@ fn title_for_url(url: &str) -> String {
         "about:search-engines" => "Arama Motorları".to_string(),
         "about:import-bookmarks" => "İçe Aktar".to_string(),
         "about:security" => "Güvenlik ve TLS".to_string(),
+        "about:shield" => "OxiShield — Gizlilik Kalkanı".to_string(),
         _ => url.to_string(),
     }
 }
@@ -331,6 +325,7 @@ pub struct Browser {
     pub vault_ui_feedback: Option<(bool, String)>,
     pub vault_search_query: String,
     pub vault_generated_password: String,
+    pub shield: crate::shield::PrivacyShield,
 }
 
 impl Browser {
@@ -367,6 +362,7 @@ impl Browser {
             vault_ui_feedback: None,
             vault_search_query: String::new(),
             vault_generated_password: String::new(),
+            shield: crate::shield::PrivacyShield::new(),
         }
     }
 
@@ -486,6 +482,7 @@ impl Browser {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return false;
         };
+        self.shield.clear_tab(id);
         self.tabs.remove(index);
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
@@ -498,6 +495,40 @@ impl Browser {
     pub fn plan_navigation(&mut self, input: &str) -> NavigationTarget {
         let search_template = self.profile.data.settings.default_search_url.clone();
         let url = net::normalize_url_with_search(input, &search_template);
+        if matches!(url.as_str(), "about:shield-toggle" | "about:shield-https-toggle") {
+            if url == "about:shield-toggle" {
+                self.shield.enabled = !self.shield.enabled;
+                self.status_message = if self.shield.enabled {
+                    "OxiShield etkinleştirildi.".to_string()
+                } else {
+                    "OxiShield devre dışı bırakıldı (tehlikeli şemalar hâlâ engellenir).".to_string()
+                };
+            } else {
+                self.shield.https_only = !self.shield.https_only;
+                self.status_message = if self.shield.https_only {
+                    "HTTPS-Only modu açıldı (localhost muaf).".to_string()
+                } else {
+                    "HTTPS-Only modu kapatıldı.".to_string()
+                };
+            }
+            self.current_url = "about:shield".to_string();
+            self.url_bar_text = self.current_url.clone();
+            self.url_bar_focused = false;
+            self.url_bar_select_all = false;
+            self.find_bar_active = false;
+            self.scroll_offset = 0.0;
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = false;
+                tab.url = "about:shield".to_string();
+                tab.title = title_for_url("about:shield");
+            }
+            self.persist_session();
+            return NavigationTarget::Html {
+                html: self.about_page_html("about:shield"),
+                url: "about:shield".to_string(),
+            };
+        }
+
         if matches!(url.as_str(), "about:sync-export" | "about:sync-import") {
             let result = if url == "about:sync-export" {
                 self.export_sync_snapshot()
@@ -812,13 +843,20 @@ impl Browser {
         if clean.is_empty() {
             return;
         }
+        let mut changed = false;
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-            tab.title = clean.to_string();
+            if tab.title != clean {
+                tab.title = clean.to_string();
+                changed = true;
+            }
         }
-        if self.active_tab_id() == Some(tab_id) {
+        if self.active_tab_id() == Some(tab_id) && self.page_title != clean {
             self.page_title = clean.to_string();
+            changed = true;
         }
-        self.persist_session();
+        if changed {
+            self.persist_session();
+        }
     }
 
     pub fn queue_new_tab(&mut self, url: String) {
@@ -1726,6 +1764,7 @@ impl Browser {
             "about:search-engines" => self.search_engines_html(),
             "about:import-bookmarks" => self.import_bookmarks_html(),
             "about:security" => self.security_html(),
+            "about:shield" => self.shield_html(),
             _ => self.error_page_html("Bilinmeyen about sayfası", url, "Bu iç sayfa bulunamadı."),
         }
     }
@@ -2078,7 +2117,8 @@ impl Browser {
     /// Sekmeyi kapat
     pub fn close_tab(&mut self, index: usize) {
         if index < self.tabs.len() && self.tabs.len() > 1 {
-            self.tabs.remove(index);
+            let removed = self.tabs.remove(index);
+            self.shield.clear_tab(removed.id);
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
@@ -2212,7 +2252,7 @@ document.addEventListener('click', function (e) {
         <h1>OxiBrowser</h1>
         <p>Rust kabuğu ve native WebView motoru ile geliştirilen Chrome-benzeri web tarayıcısı (MIT Lisansı).</p>
         <div class="feature"><h3>Gezinme</h3><p>URL çubuğu, geri/ileri, yenileme, çoklu sekme, zoom, geçmiş ve oturum geri yükleme aktiftir.</p></div>
-        <div class="feature"><h3>Güvenlik ve Şifreleme</h3><p>TLS 1.2/1.3 (rustls + ring / WebView2), AES-256-GCM parola kasası (Windows DPAPI), SHA-256 bütünlük doğrulaması. <a href="about:security">Güvenlik ve TLS raporu</a></p></div>
+        <div class="feature"><h3>Güvenlik ve Şifreleme</h3><p>TLS 1.2/1.3 (rustls + ring / WebView2), AES-256-GCM parola kasası (Windows DPAPI), SHA-256 bütünlük doğrulaması. <a href="about:security">Güvenlik ve TLS raporu</a> · <a href="about:shield">OxiShield</a></p></div>
         <div class="feature"><h3>Gizli Mod</h3><p><span class="shortcut">Cmd/Ctrl + Shift + N</span> ile WebView InPrivate/gizli sekme açın. Gizli sekmelerde geçmiş, parola ve oturum diske yazılmaz.</p></div>
         <div class="feature"><h3>Araçlar</h3><p><a href="about:vault">OxiVault</a> · <a href="about:bookmarks">Yer imleri</a> · <a href="about:downloads">İndirilenler</a> · <a href="about:passwords">Şifreler</a> · <a href="about:cookies">Cookie'ler</a> · <a href="about:sync">Sync</a> · <a href="about:extensions">Uzantılar</a> · <a href="about:devtools">DevTools</a></p></div>
         <p><a href="about:profile">Profil</a> · <a href="about:settings">Ayarlar</a> · <a href="about:version">Sürüm bilgisi</a> · <a href="https://example.com">İnternet testi (example.com)</a></p>
@@ -2299,6 +2339,7 @@ document.addEventListener('click', function (e) {
             <li><a href="about:search-engines">Arama motorunu değiştir</a><small>Google, Bing, DuckDuckGo, Yahoo</small></li>
             <li><strong>Session restore</strong><small>{restore}</small></li>
             <li><a href="about:security">Güvenlik, TLS ve Şifreleme</a><small>TLS 1.2/1.3, AES-256-GCM, SHA-256 ve DPAPI öz-testi</small></li>
+            <li><a href="about:shield">OxiShield — Gizlilik Kalkanı</a><small>İzleyici/reklam/phishing engelleme ve HTTPS-Only modu ({blocked_count} engellendi)</small></li>
             <li><a href="about:bookmarks">Yer imleri</a><small>{bookmark_count} kayıtlı yer imi</small></li>
             <li><a href="about:import-bookmarks">Chrome'dan yer imi içe aktar</a><small>Yerel Chrome Bookmarks JSON dosyasını oku</small></li>
             <li><a href="about:vault">OxiVault — Ana Parolalı Şifre Kasası</a><small>PBKDF2-HMAC-SHA256 + AES-256-GCM kilitlenebilir yerel kasa ({vault_count} kayıt)</small></li>
@@ -2319,6 +2360,7 @@ document.addEventListener('click', function (e) {
                 "Kapalı"
             },
             bookmark_count = self.profile.data.bookmarks.len(),
+            blocked_count = self.shield.total_blocked,
             vault_count = self.vault_locker.entry_count(),
             password_count = self.profile.data.passwords.len(),
             cookie_count = self.profile.data.cookies.len(),
@@ -2814,13 +2856,23 @@ document.addEventListener('click', function (e) {
   function byId(id) { return document.getElementById(id); }
 
   var initBtn = byId('vault-init-btn');
+  var initPw = byId('vault-init-pw');
+  var initConfirm = byId('vault-init-confirm');
   if (initBtn) {
-    initBtn.addEventListener('click', function () {
+    var doInit = function () {
       sendVault({
         action: 'init',
-        master_password: (byId('vault-init-pw') || {}).value || '',
-        confirm: (byId('vault-init-confirm') || {}).value || ''
+        master_password: initPw ? initPw.value : '',
+        confirm: initConfirm ? initConfirm.value : ''
       });
+    };
+    initBtn.addEventListener('click', doInit);
+    [initPw, initConfirm].forEach(function (el) {
+      if (el) {
+        el.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') doInit();
+        });
+      }
     });
   }
 
@@ -2940,6 +2992,7 @@ document.addEventListener('click', function (e) {
             <li><strong>Sync bütünlüğü</strong><small>SHA-256 zarf doğrulamalı JSON snapshot; parolalar taşınabilir snapshot'a düz metin olarak eklenmez.</small></li>
             <li><strong>Lisans</strong><small>{license} (LICENSE + THIRD_PARTY_NOTICES.md)</small></li>
             <li><a href="about:vault">OxiVault — Ana Parolalı Şifre Kasası</a><small>PBKDF2-HMAC-SHA256 (120.000 iterasyon) + AES-256-GCM anahtar sarma ve otomatik kilitleme.</small></li>
+            <li><a href="about:shield">OxiShield — Gizlilik ve Phishing Kalkanı</a><small>O(labels) izleyici/reklam/phishing engelleme, javascript:/vbscript: koruması ve HTTPS-Only modu.</small></li>
             <li><a href="https://example.com">Canlı HTTPS testi aç (example.com)</a><small>Yeşil kilit ikonu ve WebView2 TLS el sıkışmasını doğrulayın.</small></li>
             <li><a href="about:welcome">Başlangıç sayfasına dön</a></li>
             "#,
@@ -2958,6 +3011,39 @@ document.addEventListener('click', function (e) {
         self.list_page_html(
             "Güvenlik, TLS ve Şifreleme",
             "OxiBrowser kriptografik ve taşıma katmanı güvenlik özeti",
+            &items,
+        )
+    }
+
+    fn shield_html(&self) -> String {
+        let shield_state = if self.shield.enabled { "AÇIK" } else { "KAPALI" };
+        let https_state = if self.shield.https_only { "AÇIK" } else { "KAPALI" };
+        let active_blocked = self
+            .active_tab_id()
+            .map(|id| self.shield.blocked_for_tab(id))
+            .unwrap_or(0);
+        let items = format!(
+            r#"
+            <li><strong>OxiShield Durumu: {shield_state}</strong><small>Yerleşik kural sayısı: {rule_count} (O(labels) suffix eşleşme) · Özel engellenen: {custom_count} · İzin verilen: {allow_count}</small></li>
+            <li><a href="about:shield-toggle">OxiShield'ı {toggle_shield_label}</a><small>İzleyici, reklam ve phishing/malware alan adlarını engeller. (javascript:/vbscript: her zaman engellenir.)</small></li>
+            <li><strong>HTTPS-Only Modu: {https_state}</strong><small>Uzak http:// isteklerini otomatik https:// adresine yükseltir (localhost, 127.0.0.1 ve [::1] muaf).</small></li>
+            <li><a href="about:shield-https-toggle">HTTPS-Only modunu {toggle_https_label}</a><small>Yerel geliştirme sunucuları etkilenmez.</small></li>
+            <li><strong>Canlı Engelleme İstatistiği</strong><small>Bu oturumda toplam: {total_blocked} · Aktif sekmede: {active_blocked}</small></li>
+            <li><a href="about:security">Güvenlik ve TLS raporu</a> · <a href="about:welcome">Başlangıç sayfasına dön</a></li>
+            "#,
+            shield_state = shield_state,
+            rule_count = crate::shield::PrivacyShield::builtin_rule_count(),
+            custom_count = self.shield.custom_blocked.len(),
+            allow_count = self.shield.allowlist.len(),
+            toggle_shield_label = if self.shield.enabled { "kapat" } else { "aç" },
+            https_state = https_state,
+            toggle_https_label = if self.shield.https_only { "kapat" } else { "aç" },
+            total_blocked = self.shield.total_blocked,
+            active_blocked = active_blocked,
+        );
+        self.list_page_html(
+            "OxiShield — Gizlilik Kalkanı",
+            "Hızlı O(labels) izleyici, reklam, phishing ve tehlikeli şema koruması",
             &items,
         )
     }

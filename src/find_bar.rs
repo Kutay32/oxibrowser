@@ -1,8 +1,9 @@
 //! Sayfa içi bulma çubuğu (Find Bar) durumu, geometrisi, JS arama betiği ve çizimi.
 
+use crate::render::fill_rounded_rect;
 use crate::types::{Color, TextAlign};
 use crate::url_input::UrlInputState;
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+use tiny_skia::Pixmap;
 
 /// Find Bar mantıksal piksel yüksekliği.
 pub const FIND_BAR_HEIGHT: f32 = 40.0;
@@ -465,49 +466,6 @@ fn draw_bar_button(
         Color::new(60, 64, 67, 255),
         TextAlign::Center,
     );
-}
-
-fn fill_rounded_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    radius: f32,
-    color: Color,
-) {
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let radius = radius.min(width / 2.0).min(height / 2.0).max(0.0);
-    if radius <= 0.0 {
-        crate::render::fill_solid_rect(pixmap, x, y, width, height, color);
-        return;
-    }
-
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(
-        (color.r * 255.0) as u8,
-        (color.g * 255.0) as u8,
-        (color.b * 255.0) as u8,
-        (color.a * 255.0) as u8,
-    );
-
-    let mut path = PathBuilder::new();
-    path.move_to(x + radius, y);
-    path.line_to(x + width - radius, y);
-    path.quad_to(x + width, y, x + width, y + radius);
-    path.line_to(x + width, y + height - radius);
-    path.quad_to(x + width, y + height, x + width - radius, y + height);
-    path.line_to(x + radius, y + height);
-    path.quad_to(x, y + height, x, y + height - radius);
-    path.line_to(x, y + radius);
-    path.quad_to(x, y, x + radius, y);
-    path.close();
-
-    if let Some(path) = path.finish() {
-        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,9 @@
 use crate::icons;
-use crate::render::{draw_ui_text, fill_solid_rect, measure_ui_text_width};
+use crate::render::{
+    draw_ui_text, fill_rounded_rect, fill_solid_rect, fit_text_exact, stroke_rounded_rect,
+};
 use crate::types::{Color, TextAlign};
-use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::Pixmap;
 
 pub const AUTOFILL_BANNER_HEIGHT: f32 = 38.0;
 
@@ -102,79 +104,6 @@ pub fn hit_test(
     None
 }
 
-fn fill_rounded_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    color: Color,
-) {
-    let r = r.min(w * 0.5).min(h * 0.5);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
-        paint.set_color_rgba8(
-            (color.r.clamp(0.0, 1.0) * 255.0) as u8,
-            (color.g.clamp(0.0, 1.0) * 255.0) as u8,
-            (color.b.clamp(0.0, 1.0) * 255.0) as u8,
-            (color.a.clamp(0.0, 1.0) * 255.0) as u8,
-        );
-        pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-fn stroke_rounded_rect(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    stroke_w: f32,
-    color: Color,
-) {
-    let r = r.min(w * 0.5).min(h * 0.5);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
-    pb.close();
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
-        paint.set_color_rgba8(
-            (color.r.clamp(0.0, 1.0) * 255.0) as u8,
-            (color.g.clamp(0.0, 1.0) * 255.0) as u8,
-            (color.b.clamp(0.0, 1.0) * 255.0) as u8,
-            (color.a.clamp(0.0, 1.0) * 255.0) as u8,
-        );
-        let stroke = Stroke {
-            width: stroke_w,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
-}
-
 pub fn format_banner_message(mode: &AutofillBannerMode) -> String {
     match mode {
         AutofillBannerMode::PromptCredentials {
@@ -192,27 +121,7 @@ pub fn format_banner_message(mode: &AutofillBannerMode) -> String {
 }
 
 pub fn fit_text_to_width(text: &str, font_size: f32, max_width: f32) -> String {
-    if max_width <= 0.0 {
-        return String::new();
-    }
-    if measure_ui_text_width(text, font_size) <= max_width {
-        return text.to_string();
-    }
-    let ellipsis = "…";
-    let ellipsis_w = measure_ui_text_width(ellipsis, font_size);
-    if ellipsis_w >= max_width {
-        return String::new();
-    }
-    let mut out = String::new();
-    for ch in text.chars() {
-        out.push(ch);
-        if measure_ui_text_width(&out, font_size) + ellipsis_w > max_width {
-            out.pop();
-            break;
-        }
-    }
-    out.push_str(ellipsis);
-    out
+    fit_text_exact(text, font_size, max_width)
 }
 
 pub fn draw_autofill_banner(
@@ -485,7 +394,7 @@ mod tests {
         let long = "OxiVault: https://very-long-subdomain.example.com — very.long.username@example.com (12 kayıt)";
         let fitted = fit_text_to_width(long, 12.5, 160.0);
         assert!(fitted.ends_with('…'));
-        assert!(measure_ui_text_width(&fitted, 12.5) <= 160.0 + 1.0);
+        assert!(crate::render::measure_ui_text_width(&fitted, 12.5) <= 160.0 + 1.0);
     }
 
     #[test]
