@@ -253,6 +253,21 @@ impl BrowserUI {
             is_maximized: false,
             fullscreen: FullscreenState::default(),
             tab_drag: None,
+            a11y_adapter: None,
+            a11y_snapshot: Arc::new(Mutex::new(crate::a11y::ChromeA11ySnapshot {
+                window_title: "OxiBrowser".to_string(),
+                url_value: String::new(),
+                url_focused: false,
+                url_bounds: (194.0, TAB_STRIP_HEIGHT as f64 + 7.0, 800.0, 32.0),
+                tabs: Vec::new(),
+                back_bounds: (12.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                forward_bounds: (48.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                reload_bounds: (84.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                home_bounds: (120.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                new_tab_bounds: (0.0, 8.0, 28.0, 28.0),
+                menu_bounds: (1158.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                tablist_bounds: (0.0, 0.0, 1062.0, TAB_STRIP_HEIGHT as f64),
+            })),
         };
 
         event_loop
@@ -364,6 +379,31 @@ struct BrowserApp {
     is_maximized: bool,
     fullscreen: FullscreenState,
     tab_drag: Option<TabDragState>,
+    a11y_adapter: Option<accesskit_winit::Adapter>,
+    a11y_snapshot: Arc<Mutex<crate::a11y::ChromeA11ySnapshot>>,
+}
+
+struct OxiA11yActivationHandler {
+    last_snapshot: Arc<Mutex<crate::a11y::ChromeA11ySnapshot>>,
+}
+
+impl accesskit::ActivationHandler for OxiA11yActivationHandler {
+    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        let snap = self.last_snapshot.lock().ok()?.clone();
+        Some(crate::a11y::build_chrome_a11y_tree(&snap))
+    }
+}
+
+struct OxiA11yActionHandler;
+
+impl accesskit::ActionHandler for OxiA11yActionHandler {
+    fn do_action(&mut self, _request: accesskit::ActionRequest) {}
+}
+
+struct OxiA11yDeactivationHandler;
+
+impl accesskit::DeactivationHandler for OxiA11yDeactivationHandler {
+    fn deactivate_accessibility(&mut self) {}
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -594,7 +634,7 @@ impl ApplicationHandler for BrowserApp {
             .with_window_icon(winit::window::Icon::from_rgba(icons::create_app_icon_rgba(64), 64, 64).ok())
             .with_inner_size(LogicalSize::new(1200.0, 800.0))
             .with_position(winit::dpi::LogicalPosition::new(100.0, 50.0))
-            .with_visible(true)
+            .with_visible(false)
             .with_resizable(true)
             .with_decorations(false);
 
@@ -606,6 +646,18 @@ impl ApplicationHandler for BrowserApp {
         crate::win_focus::apply_win11_frameless_style_themed(&window, initial_palette.is_dark);
         self.last_applied_dark_mode = Some(initial_palette.is_dark);
         crate::win_focus::install_win11_nchittest_subclass(&window);
+
+        let a11y_adapter = accesskit_winit::Adapter::with_direct_handlers(
+            event_loop,
+            &window,
+            OxiA11yActivationHandler {
+                last_snapshot: Arc::clone(&self.a11y_snapshot),
+            },
+            OxiA11yActionHandler,
+            OxiA11yDeactivationHandler,
+        );
+        self.a11y_adapter = Some(a11y_adapter);
+        window.set_visible(true);
 
         let initial_sidebar_w = if self.lock_browser().profile.data.settings.vertical_tabs {
             VERTICAL_SIDEBAR_WIDTH
@@ -656,6 +708,9 @@ impl ApplicationHandler for BrowserApp {
         if self.palette_window.as_ref().map(|w| w.id()) == Some(window_id) {
             self.handle_palette_window_event(event);
             return;
+        }
+        if let (Some(ref mut adapter), Some(ref window)) = (&mut self.a11y_adapter, &self.window) {
+            adapter.process_event(window, &event);
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -2123,6 +2178,61 @@ impl BrowserApp {
             return 0.0;
         }
         self.sidebar_anim.value().clamp(0.0, VERTICAL_SIDEBAR_WIDTH)
+    }
+
+    fn sync_a11y_tree(&mut self, chrome: &ChromeSnapshot, logical_width: f32) {
+        let toolbar_y = TAB_STRIP_HEIGHT as f64;
+        let lw = logical_width as f64;
+        let url_x = 194.0_f64;
+        let url_right = (lw - 126.0).max(url_x + 100.0);
+        let (slots, plus_x) =
+            tab_drag::compute_tab_slots(chrome.tabs.len(), logical_width, CAPTION_AREA_WIDTH + 44.0);
+        let tabs: Vec<crate::a11y::A11yTabSnapshot> = chrome
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let bounds = slots
+                    .get(idx)
+                    .map(|s| (s.x as f64, s.y as f64, s.w as f64, s.h as f64))
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                crate::a11y::A11yTabSnapshot {
+                    id: tab.id,
+                    title: tab.title.clone(),
+                    selected: idx == chrome.active_tab_index,
+                    bounds,
+                }
+            })
+            .collect();
+        let snapshot = crate::a11y::ChromeA11ySnapshot {
+            window_title: if self.last_window_title.is_empty() {
+                "OxiBrowser".to_string()
+            } else {
+                self.last_window_title.clone()
+            },
+            url_value: chrome.url_bar_text.clone(),
+            url_focused: chrome.url_bar_focused,
+            url_bounds: (url_x, toolbar_y + 7.0, url_right - url_x, 32.0),
+            tabs,
+            back_bounds: (12.0, toolbar_y + 8.0, 30.0, 30.0),
+            forward_bounds: (48.0, toolbar_y + 8.0, 30.0, 30.0),
+            reload_bounds: (84.0, toolbar_y + 8.0, 30.0, 30.0),
+            home_bounds: (120.0, toolbar_y + 8.0, 30.0, 30.0),
+            new_tab_bounds: (
+                plus_x as f64,
+                8.0,
+                tab_drag::NEW_TAB_BTN_SIZE as f64,
+                tab_drag::NEW_TAB_BTN_SIZE as f64,
+            ),
+            menu_bounds: (lw - 42.0, toolbar_y + 8.0, 30.0, 30.0),
+            tablist_bounds: (0.0, 0.0, (lw - CAPTION_AREA_WIDTH as f64).max(0.0), toolbar_y),
+        };
+        if let Ok(mut guard) = self.a11y_snapshot.lock() {
+            *guard = snapshot.clone();
+        }
+        if let Some(ref mut adapter) = self.a11y_adapter {
+            adapter.update_if_active(|| crate::a11y::build_chrome_a11y_tree(&snapshot));
+        }
     }
 
     fn sync_nchittest_geometry(&self) {
@@ -5512,6 +5622,7 @@ impl BrowserApp {
                 let _ = buffer.present();
             }
         }
+        self.sync_a11y_tree(&chrome, logical_width);
         self.needs_redraw = false;
     }
 }

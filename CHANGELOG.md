@@ -4,7 +4,13 @@ Bu projedeki tüm önemli değişiklikler bu dosyada belgelenir. Biçim [Keep a 
 
 ## [0.2.0] - 2026-12-25
 
-### Eklendi
+### Eklendi (Faz 11)
+- **Keskin Tipografi (Faz 11A):** `ab_glyph`/`fontdb` yerine `cosmic-text 0.19` (HarfRust şekillendirme + Swash rasterizasyon) geçişi.
+- **Tema Sistemi ve Win11 Snap Layouts (Faz 11B):** Açık / Koyu / Sistem tema token sistemi (`src/theme.rs`), DWM koyu başlık senkronu ve çerçevesiz pencerede `HTMAXBUTTON` Windows 11 Snap Layouts desteği.
+- **Komut Paleti, Favicon, Sekme Grupları ve Split View (Faz 11C & 11D):** `WS_EX_NOACTIVATE` floating Omnibox/menü pencereleri, `Ctrl+K` Komut Paleti (`src/command_palette.rs`), SSRF/bomba korumalı favicon önbelleği (`src/favicon_cache.rs`), sekme sesi/sessize alma, dikey sekmeler, renkli/daraltılabilir sekme grupları ve bölünmüş görünüm (Split View, `src/tab_groups.rs`).
+- **Erişilebilirlik (Faz 11E):** `accesskit 0.25` + `accesskit_winit 0.34` ile çapraz platform erişilebilirlik ağacı (`src/a11y.rs`, Windows UIA / macOS NSAccessibility / Linux AT-SPI) ve Pentest Süiti 12 (SSRF favicon, `NC_HITTEST`, palet/split fuzz, a11y benzersiz ID ve origin doğrulaması).
+
+### Eklendi (Faz 7–8)
 - **Tüketici Giriş Sayfası ve Kategorize Ayarlar (Faz 7B):** Sakin ve odaklı `about:welcome` başlangıç sayfası, URL çubuğunda yer tutucu (placeholder) metni, Omnibox'ta gizli gelişmiş `about:*` sayfaları, `<details class="adv-box">` ile kategorize `about:settings`, araç çubuğunda Ana Sayfa (`Home`) düğmesi + `Alt+Home` kısayolu ve Windows `IFileOpenDialog` yerel indirme klasörü seçicisi.
 - **Yerleşik uBlock Origin Lite (MV3) ve Cloudflare DoH (Faz 7A):** Zip-Slip ve zip-bomb korumalı dinamik `uBlock Origin Lite` (MV3) uzantı yöneticisi, kozmetik reklam gizleme, paylaşımlı `WebContext` ve varsayılan **Cloudflare `1.1.1.1` DoH Güvenli DNS** (`1.1.1.2`, `1.1.1.3`, Google, Quad9 ve Sistem seçenekleriyle).
 - **Çerez Yönetişimi ve İzleyici Çerez Temizleyici (Faz 8A):** Zorunlu/oturum çerezlerini koruyan, üçüncü taraf ve izleyici çerezleri hedefleyen çerez yönetişimi ile canlı WebView2 izleyici çerez temizleyici.

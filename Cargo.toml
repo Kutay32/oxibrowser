@@ -48,6 +48,10 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # JavaScript - devre dışı (boa_engine uyumluluk sorunu)
 # boa_engine = "0.18"
 
+# Accessibility (Windows UIA, macOS NSAccessibility, Linux AT-SPI)
+accesskit = "0.25"
+accesskit_winit = "0.34"
+
 # Text & Fonts (HarfRust shaping + Swash rasterization)
 cosmic-text = "0.19"
 
