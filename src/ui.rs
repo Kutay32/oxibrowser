@@ -509,6 +509,18 @@ impl ApplicationHandler for BrowserApp {
                             drop(browser);
                             self.navigate_active("about:settings");
                         }
+                        PhysicalKey::Code(KeyCode::KeyA) if primary && is_shift => {
+                            let active_info = browser
+                                .active_tab()
+                                .filter(|t| !t.incognito && t.url.starts_with("https://"))
+                                .map(|t| (t.id, t.url.clone()));
+                            if let Some((tab_id, url)) = active_info {
+                                browser.autofill.approve(tab_id, &url);
+                            }
+                            drop(browser);
+                            self.apply_password_autofill();
+                            self.request_redraw();
+                        }
                         PhysicalKey::Code(KeyCode::KeyP) if primary && is_shift => {
                             drop(browser);
                             self.navigate_active("about:passwords");
@@ -929,6 +941,7 @@ impl BrowserApp {
         }
         {
             let mut browser = self.lock_browser();
+            browser.autofill.clear_tab(tab_id);
             browser.close_tab_by_id(tab_id);
         }
         self.sync_webviews();
@@ -1116,17 +1129,39 @@ impl BrowserApp {
         else {
             return;
         };
+        let mut hinted = false;
         let (url, credentials) = {
-            let browser = self.lock_browser();
-            let Some(tab) = browser.tab(tab_id) else {
+            let mut browser = self.lock_browser();
+            let Some(tab) = browser.tab(tab_id).cloned() else {
                 return;
             };
             // Güvenlik: Gizli sekmede ve HTTPS olmayan sitelerde otomatik doldurma yapma.
             if tab.incognito || !tab.url.starts_with("https://") {
                 return;
             }
-            (tab.url.clone(), browser.credentials_for_url(&tab.url))
+            let credentials = browser.credentials_for_url(&tab.url);
+            if !browser.autofill.can_autofill(tab_id, &tab.url, tab.incognito) {
+                if !credentials.is_empty()
+                    && !browser.autofill.is_denied(tab_id, &tab.url)
+                    && browser.autofill.mark_hinted(tab_id, &tab.url)
+                {
+                    browser.status_message = format!(
+                        "Kayıtlı şifre var ({}) — doldurmak için Ctrl+Shift+A",
+                        credentials.len()
+                    );
+                    hinted = true;
+                }
+                (String::new(), Vec::new())
+            } else {
+                (tab.url, credentials)
+            }
         };
+        if hinted {
+            self.needs_redraw = true;
+        }
+        if url.is_empty() {
+            return;
+        }
         let Some(credential) = credentials.last() else {
             return;
         };

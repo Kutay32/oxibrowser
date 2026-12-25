@@ -325,6 +325,7 @@ pub struct Browser {
     pub pending_internal_navs: Vec<(u32, String)>,
     pub last_find_query: String,
     pub find_bar_active: bool,
+    pub autofill: crate::autofill::AutofillConsentManager,
 }
 
 impl Browser {
@@ -355,6 +356,7 @@ impl Browser {
             pending_internal_navs: Vec::new(),
             last_find_query: String::new(),
             find_bar_active: false,
+            autofill: crate::autofill::AutofillConsentManager::new(),
         }
     }
 
@@ -527,6 +529,53 @@ impl Browser {
             return NavigationTarget::Html {
                 html: self.about_page_html("about:passwords"),
                 url: "about:passwords".to_string(),
+            };
+        }
+
+        if let Some(idx_str) = url.strip_prefix("about:delete-password-") {
+            if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                self.delete_password_at(idx);
+            } else {
+                self.status_message = "Geçersiz şifre kaydı indeksi".to_string();
+            }
+            self.current_url = "about:passwords".to_string();
+            self.url_bar_text = self.current_url.clone();
+            self.url_bar_focused = false;
+            self.url_bar_select_all = false;
+            self.find_bar_active = false;
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = false;
+                tab.url = "about:passwords".to_string();
+                tab.title = title_for_url("about:passwords");
+            }
+            self.persist_session();
+            return NavigationTarget::Html {
+                html: self.about_page_html("about:passwords"),
+                url: "about:passwords".to_string(),
+            };
+        }
+
+        if let Some(domain_raw) = url.strip_prefix("about:delete-cookies-") {
+            let domain = domain_raw.trim();
+            if !domain.is_empty() && !domain.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                self.delete_cookies_for_domain(domain);
+            } else {
+                self.status_message = "Geçersiz cookie alan adı".to_string();
+            }
+            self.current_url = "about:cookies".to_string();
+            self.url_bar_text = self.current_url.clone();
+            self.url_bar_focused = false;
+            self.url_bar_select_all = false;
+            self.find_bar_active = false;
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = false;
+                tab.url = "about:cookies".to_string();
+                tab.title = title_for_url("about:cookies");
+            }
+            self.persist_session();
+            return NavigationTarget::Html {
+                html: self.about_page_html("about:cookies"),
+                url: "about:cookies".to_string(),
             };
         }
 
@@ -782,7 +831,7 @@ impl Browser {
     }
 
     pub fn sync_cookies_from_webview(&mut self, cookies: Vec<CookieItem>) {
-        self.profile.data.cookies = cookies;
+        self.profile.data.cookies = crate::cookies::sanitize_cookies(cookies);
         self.status_message = format!(
             "{} cookie WebView deposundan yenilendi",
             self.profile.data.cookies.len()
@@ -945,6 +994,17 @@ impl Browser {
             .collect()
     }
 
+    pub fn delete_cookies_for_domain(&mut self, domain: &str) -> usize {
+        let removed = crate::cookies::remove_by_domain(&mut self.profile.data.cookies, domain);
+        if removed > 0 {
+            self.status_message = format!("{} için {} cookie silindi", domain.trim(), removed);
+            let _ = self.profile.save();
+        } else {
+            self.status_message = format!("{} için silinecek cookie bulunamadı", domain.trim());
+        }
+        removed
+    }
+
     pub fn clear_cookies(&mut self) {
         self.profile.data.cookies.clear();
         self.status_message = "Cookie'ler temizlendi".to_string();
@@ -1082,6 +1142,16 @@ impl Browser {
                 })
             })
             .collect()
+    }
+
+    pub fn delete_password_at(&mut self, index: usize) -> bool {
+        if index >= self.profile.data.passwords.len() {
+            return false;
+        }
+        let removed = self.profile.data.passwords.remove(index);
+        self.status_message = format!("{} için kayıtlı şifre silindi", removed.origin);
+        let _ = self.profile.save();
+        true
     }
 
     pub fn clear_passwords(&mut self) {
@@ -2044,16 +2114,20 @@ document.addEventListener('click', function (e) {
 
     fn passwords_html(&self) -> String {
         let mut items = String::new();
-        for credential in self.profile.data.passwords.iter().rev() {
+        items.push_str(
+            r#"<li><strong>Onaylı Otomatik Doldurma</strong><small>Ctrl+Shift+A ile onaylı doldurma — otomatik sessiz doldurma kapalıdır.</small></li>"#,
+        );
+        for (idx, credential) in self.profile.data.passwords.iter().enumerate().rev() {
             let masked = "•".repeat(credential.password.chars().count().clamp(8, 24));
             items.push_str(&format!(
-                r#"<li><strong>{origin}</strong><small>{username} · {masked}</small></li>"#,
+                r#"<li><strong>{origin}</strong><small>{username} · {masked}</small><small><a href="about:delete-password-{idx}">Sil</a></small></li>"#,
                 origin = Self::escape_html(&credential.origin),
                 username = Self::escape_html(&credential.username),
-                masked = masked
+                masked = masked,
+                idx = idx
             ));
         }
-        if items.is_empty() {
+        if self.profile.data.passwords.is_empty() {
             items.push_str("<li>Henüz kayıtlı şifre yok. Bir web formunda giriş yaptığında OxiBrowser yerel kasaya kaydeder.</li>");
         }
         items.push_str(
@@ -2068,6 +2142,22 @@ document.addEventListener('click', function (e) {
 
     fn cookies_html(&self) -> String {
         let mut items = String::new();
+        let summary = crate::cookies::domain_summary(&self.profile.data.cookies);
+        if !summary.is_empty() {
+            items.push_str("<li><strong>Alan Adı Özeti</strong><small>Her alan adı için cookie sayısı ve toplu silme bağlantısı</small></li>");
+            for (domain, count) in summary {
+                let escaped_domain = Self::escape_html(&domain);
+                if domain == "(bilinmeyen)" {
+                    items.push_str(&format!(
+                        r#"<li><strong>{escaped_domain}</strong><small>{count} cookie</small></li>"#
+                    ));
+                } else {
+                    items.push_str(&format!(
+                        r#"<li><strong>{escaped_domain}</strong><small>{count} cookie</small><small><a href="about:delete-cookies-{escaped_domain}">Bu alanın cookie&#39;lerini sil</a></small></li>"#
+                    ));
+                }
+            }
+        }
         for cookie in self.profile.data.cookies.iter().rev().take(200) {
             let expires = cookie
                 .expires_at
@@ -2087,7 +2177,7 @@ document.addEventListener('click', function (e) {
                 expires = expires
             ));
         }
-        if items.is_empty() {
+        if self.profile.data.cookies.is_empty() {
             items.push_str("<li>Henüz kayıtlı cookie yok. Web siteleri ziyaret edildiğinde cookie'ler yerel olarak saklanır.</li>");
         }
         items.push_str(
@@ -2792,6 +2882,84 @@ mod tests {
                 NavigationTarget::Url(_) => panic!("{url} should be an internal page"),
             }
         }
+    }
+
+    #[test]
+    fn delete_password_at_removes_entry_and_handles_oob() {
+        let g = TempProfileGuard::new("delete_pw_at");
+        let mut browser = g.browser();
+        assert!(browser.save_password_for_url("https://one.example/login", "u1", "pw1"));
+        assert!(browser.save_password_for_url("https://two.example/login", "u2", "pw2"));
+
+        assert!(!browser.delete_password_at(9));
+        assert!(browser.delete_password_at(0));
+        assert_eq!(browser.profile.data.passwords.len(), 1);
+        assert_eq!(browser.profile.data.passwords[0].origin, "https://two.example");
+    }
+
+    #[test]
+    fn delete_cookies_for_domain_and_sync_sanitization_work() {
+        let g = TempProfileGuard::new("delete_cookies");
+        let mut browser = g.browser();
+        browser.sync_cookies_from_webview(vec![
+            CookieItem {
+                name: "sid".to_string(),
+                value: "secret-1".to_string(),
+                domain: "Example.com".to_string(),
+                path: "/".to_string(),
+                created_at: 1,
+                expires_at: None,
+            },
+            CookieItem {
+                name: "pref".to_string(),
+                value: "secret-2".to_string(),
+                domain: "other.example".to_string(),
+                path: "/".to_string(),
+                created_at: 1,
+                expires_at: None,
+            },
+        ]);
+
+        assert!(browser.profile.data.cookies.iter().all(|c| c.value.is_empty()));
+        assert_eq!(browser.delete_cookies_for_domain("example.com"), 1);
+        assert_eq!(browser.profile.data.cookies.len(), 1);
+        assert_eq!(browser.profile.data.cookies[0].domain, "other.example");
+    }
+
+    #[test]
+    fn about_delete_actions_and_html_links_work() {
+        let g = TempProfileGuard::new("about_delete_actions");
+        let mut browser = g.browser();
+        browser.new_tab("about:passwords");
+        assert!(browser.save_password_for_url("https://example.com/login", "kutay", "Secret123"));
+        browser.add_cookie("session", "val", "example.com", "/", None);
+
+        match browser.navigation_target_for_url("about:passwords") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("about:delete-password-0"));
+                assert!(html.contains("Ctrl+Shift+A"));
+            }
+            NavigationTarget::Url(_) => panic!("about:passwords must return HTML"),
+        }
+
+        match browser.navigation_target_for_url("about:cookies") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("about:delete-cookies-example.com"));
+            }
+            NavigationTarget::Url(_) => panic!("about:cookies must return HTML"),
+        }
+
+        match browser.plan_navigation("about:delete-password-0") {
+            NavigationTarget::Html { url, .. } => assert_eq!(url, "about:passwords"),
+            NavigationTarget::Url(_) => panic!("delete-password must return HTML"),
+        }
+        assert!(browser.profile.data.passwords.is_empty());
+
+        match browser.plan_navigation("about:delete-cookies-example.com") {
+            NavigationTarget::Html { url, .. } => assert_eq!(url, "about:cookies"),
+            NavigationTarget::Url(_) => panic!("delete-cookies must return HTML"),
+        }
+        assert!(browser.profile.data.cookies.is_empty());
     }
 
     fn test_tab(id: u32, url: &str) -> Tab {
