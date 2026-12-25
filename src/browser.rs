@@ -179,6 +179,12 @@ pub struct BrowserSettings {
     pub download_dir: Option<PathBuf>,
     #[serde(default)]
     pub new_tab_uses_home: bool,
+    #[serde(default)]
+    pub cookie_policy: crate::cookies::CookiePolicyMode,
+    #[serde(default = "default_true")]
+    pub auto_purge_tracker_cookies: bool,
+    #[serde(default)]
+    pub cookie_allowlist: Vec<String>,
 }
 
 impl Default for BrowserSettings {
@@ -198,6 +204,9 @@ impl Default for BrowserSettings {
             adblock_ubol_enabled: true,
             download_dir: None,
             new_tab_uses_home: false,
+            cookie_policy: crate::cookies::CookiePolicyMode::StandardBlockTrackers,
+            auto_purge_tracker_cookies: true,
+            cookie_allowlist: Vec::new(),
         }
     }
 }
@@ -496,6 +505,8 @@ pub struct Browser {
     pub pending_sleep_now: bool,
     pub ubol_status: crate::adblock::UbolStatus,
     pub pending_ubol_install: bool,
+    pub tracker_cookies_purged: u64,
+    pub pending_cookie_purge: bool,
 }
 
 impl Browser {
@@ -551,6 +562,8 @@ impl Browser {
             pending_sleep_now: false,
             ubol_status,
             pending_ubol_install: false,
+            tracker_cookies_purged: 0,
+            pending_cookie_purge: false,
         }
     }
 
@@ -568,6 +581,69 @@ impl Browser {
         let _ = crate::dns::apply_doh_to_webview_local_state(&webview_dir, provider);
         let _ = self.profile.save();
         self.status_message = format!("DNS: {} (yeni açılışta tam uygulanır)", provider.label_tr());
+    }
+
+    pub fn set_cookie_policy(&mut self, policy: crate::cookies::CookiePolicyMode) {
+        self.profile.data.settings.cookie_policy = policy;
+        if matches!(
+            policy,
+            crate::cookies::CookiePolicyMode::StandardBlockTrackers
+                | crate::cookies::CookiePolicyMode::EssentialOnly
+        ) {
+            self.pending_cookie_purge = true;
+        }
+        let _ = self.profile.save();
+        self.status_message = format!("Çerez politikası güncellendi: {}", policy.label_tr());
+    }
+
+    pub fn toggle_auto_purge_tracker_cookies(&mut self) {
+        let next = !self.profile.data.settings.auto_purge_tracker_cookies;
+        self.profile.data.settings.auto_purge_tracker_cookies = next;
+        let _ = self.profile.save();
+        self.status_message = if next {
+            "Otomatik izleyici çerez temizliği açıldı.".to_string()
+        } else {
+            "Otomatik izleyici çerez temizliği kapatıldı.".to_string()
+        };
+    }
+
+    pub fn allow_cookie_domain(&mut self, domain: &str) {
+        let norm = domain.trim().trim_matches('.').to_ascii_lowercase();
+        if norm.is_empty() || norm.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            self.status_message = "Geçersiz cookie istisna alan adı.".to_string();
+            return;
+        }
+        if !self.profile.data.settings.cookie_allowlist.contains(&norm) {
+            self.profile.data.settings.cookie_allowlist.push(norm.clone());
+            self.profile.data.settings.cookie_allowlist.sort();
+            let _ = self.profile.save();
+            self.status_message = format!("{norm} çerez istisna listesine eklendi.");
+        } else {
+            self.status_message = format!("{norm} zaten istisna listesinde.");
+        }
+    }
+
+    pub fn unallow_cookie_domain(&mut self, domain: &str) {
+        let norm = domain.trim().trim_matches('.').to_ascii_lowercase();
+        let before = self.profile.data.settings.cookie_allowlist.len();
+        self.profile
+            .data
+            .settings
+            .cookie_allowlist
+            .retain(|d| d.trim().trim_matches('.').to_ascii_lowercase() != norm);
+        if self.profile.data.settings.cookie_allowlist.len() != before {
+            let _ = self.profile.save();
+            self.status_message = format!("{norm} çerez istisna listesinden kaldırıldı.");
+        } else {
+            self.status_message = format!("{norm} istisna listesinde bulunamadı.");
+        }
+    }
+
+    pub fn record_tracker_cookies_purged(&mut self, count: usize) {
+        self.tracker_cookies_purged = self.tracker_cookies_purged.saturating_add(count as u64);
+        if count > 0 {
+            self.status_message = format!("{count} izleyici çerez otomatik temizlendi.");
+        }
     }
 
     pub fn toggle_ubol_adblock(&mut self) -> bool {
@@ -1091,6 +1167,68 @@ impl Browser {
                 html: self.about_page_html("about:cookies"),
                 url: "about:cookies".to_string(),
             };
+        }
+
+        if let Some(policy_key) = url.strip_prefix("about:set-cookie-policy-") {
+            if let Some(policy) = crate::cookies::CookiePolicyMode::from_key(policy_key) {
+                self.set_cookie_policy(policy);
+            } else {
+                self.status_message = "Geçersiz çerez politikası.".to_string();
+            }
+            let target_page = if self.current_url == "about:settings" {
+                "about:settings"
+            } else {
+                "about:cookies"
+            };
+            return self.finish_internal_action(target_page);
+        }
+
+        if url == "about:toggle-cookie-autopurge" {
+            self.toggle_auto_purge_tracker_cookies();
+            let target_page = if self.current_url == "about:settings" {
+                "about:settings"
+            } else {
+                "about:cookies"
+            };
+            return self.finish_internal_action(target_page);
+        }
+
+        if url == "about:purge-tracker-cookies" {
+            let purged = crate::cookies::purge_tracker_cookies_in_memory(
+                &mut self.profile.data.cookies,
+                self.profile.data.settings.cookie_policy,
+                &self.profile.data.settings.cookie_allowlist,
+            );
+            if purged > 0 {
+                self.record_tracker_cookies_purged(purged);
+            } else {
+                self.status_message = "Temizlenecek izleyici çerezi bulunamadı.".to_string();
+            }
+            self.pending_cookie_purge = true;
+            let target_page = if self.current_url == "about:settings" {
+                "about:settings"
+            } else {
+                "about:cookies"
+            };
+            return self.finish_internal_action(target_page);
+        }
+
+        if let Some(domain_raw) = url.strip_prefix("about:cookie-allow-") {
+            if let Some(domain) = crate::cookies::percent_decode_domain(domain_raw) {
+                self.allow_cookie_domain(&domain);
+            } else {
+                self.status_message = "Geçersiz cookie istisna alan adı.".to_string();
+            }
+            return self.finish_internal_action("about:cookies");
+        }
+
+        if let Some(domain_raw) = url.strip_prefix("about:cookie-unallow-") {
+            if let Some(domain) = crate::cookies::percent_decode_domain(domain_raw) {
+                self.unallow_cookie_domain(&domain);
+            } else {
+                self.status_message = "Geçersiz cookie istisna alan adı.".to_string();
+            }
+            return self.finish_internal_action("about:cookies");
         }
 
         if url.starts_with("about:set-search-") {
@@ -3706,9 +3844,74 @@ document.addEventListener('click', function (e) {
 
     fn cookies_html(&self) -> String {
         let mut items = String::new();
+        let settings = &self.profile.data.settings;
+        let counts = crate::cookies::summarize_by_category(&self.profile.data.cookies);
+
+        let mut policy_pills = String::new();
+        for mode in crate::cookies::CookiePolicyMode::ALL {
+            let cls = if settings.cookie_policy == mode {
+                "pill-link pill-active"
+            } else {
+                "pill-link"
+            };
+            policy_pills.push_str(&format!(
+                r#"<a class="{cls}" href="about:set-cookie-policy-{key}">{label}</a>"#,
+                key = mode.key(),
+                label = Self::escape_html(mode.label_tr()),
+            ));
+        }
+
+        let autopurge_badge = if settings.auto_purge_tracker_cookies {
+            r#"<span class="badge-ok">Açık</span>"#
+        } else {
+            r#"<span class="badge-warn">Kapalı</span>"#
+        };
+        let autopurge_action = if settings.auto_purge_tracker_cookies {
+            "Otomatik temizliği kapat"
+        } else {
+            "Otomatik temizliği aç"
+        };
+
+        items.push_str(&format!(
+            r#"<li class="section-hdr">Çerez Yönetişimi ve İzleyici Koruması</li>
+            <li>
+                <strong>Zorunlu: {essential} · İşlevsel: {functional} · İzleyici: {tracker} · Otomatik temizlenen izleyici çerezi: {purged}</strong>
+                <small>{policy_desc}</small>
+                <div class="pill-row">{policy_pills}</div>
+                <div class="item-actions">
+                    <span>Otomatik temizlik: {autopurge_badge}</span>
+                    <a href="about:toggle-cookie-autopurge">{autopurge_action}</a>
+                    <a href="about:purge-tracker-cookies">İzleyici Çerezlerini Şimdi Temizle</a>
+                    <a href="about:clear-cookies">Tüm cookie&#39;leri temizle</a>
+                </div>
+            </li>"#,
+            essential = counts.essential,
+            functional = counts.functional,
+            tracker = counts.tracker,
+            purged = self.tracker_cookies_purged,
+            policy_desc = Self::escape_html(settings.cookie_policy.description_tr()),
+            policy_pills = policy_pills,
+            autopurge_badge = autopurge_badge,
+            autopurge_action = autopurge_action,
+        ));
+
+        if !settings.cookie_allowlist.is_empty() {
+            items.push_str(
+                r#"<li class="section-hdr">İstisna Listesi (Otomatik Temizlemeden Muaf)</li>"#,
+            );
+            for allowed in &settings.cookie_allowlist {
+                let escaped_allowed = Self::escape_html(allowed);
+                let encoded_allowed =
+                    Self::escape_html(&crate::cookies::percent_encode_domain(allowed));
+                items.push_str(&format!(
+                    r#"<li><strong>{escaped_allowed} <span class="badge-ok">İstisna</span></strong><div class="item-actions"><a href="about:cookie-unallow-{encoded_allowed}">İstisnayı kaldır</a></div></li>"#
+                ));
+            }
+        }
+
         let summary = crate::cookies::domain_summary(&self.profile.data.cookies);
         if !summary.is_empty() {
-            items.push_str("<li><strong>Alan Adı Özeti</strong><small>Her alan adı için cookie sayısı ve toplu silme bağlantısı</small></li>");
+            items.push_str(r#"<li class="section-hdr">Alan Adı Özeti</li>"#);
             for (domain, count) in summary {
                 let escaped_domain = Self::escape_html(&domain);
                 if domain == "(bilinmeyen)" {
@@ -3718,13 +3921,37 @@ document.addEventListener('click', function (e) {
                 } else {
                     let encoded_domain =
                         Self::escape_html(&crate::cookies::percent_encode_domain(&domain));
+                    let norm_domain = domain.trim().trim_matches('.').to_ascii_lowercase();
+                    let is_allowed = settings
+                        .cookie_allowlist
+                        .iter()
+                        .any(|d| d.trim().trim_matches('.').to_ascii_lowercase() == norm_domain);
+                    let allow_action = if is_allowed {
+                        format!(
+                            r#"<a href="about:cookie-unallow-{encoded_domain}">İstisnayı kaldır</a>"#
+                        )
+                    } else {
+                        format!(
+                            r#"<a href="about:cookie-allow-{encoded_domain}">İstisna ekle</a>"#
+                        )
+                    };
+                    let allow_badge = if is_allowed {
+                        r#" <span class="badge-ok">İstisna</span>"#
+                    } else {
+                        ""
+                    };
                     items.push_str(&format!(
-                        r#"<li><strong>{escaped_domain}</strong><small>{count} cookie</small><small><a href="about:delete-cookies-{encoded_domain}">Bu alanın cookie&#39;lerini sil</a></small></li>"#
+                        r#"<li><strong>{escaped_domain}{allow_badge}</strong><small>{count} cookie</small><div class="item-actions"><a href="about:delete-cookies-{encoded_domain}">Bu alanın cookie&#39;lerini sil</a>{allow_action}</div></li>"#
                     ));
                 }
             }
         }
+
+        if !self.profile.data.cookies.is_empty() {
+            items.push_str(r#"<li class="section-hdr">Kayıtlı Çerezler</li>"#);
+        }
         for cookie in self.profile.data.cookies.iter().rev().take(200) {
+            let category = crate::cookies::classify_cookie(&cookie.name, &cookie.domain, None);
             let expires = cookie
                 .expires_at
                 .map(|exp| {
@@ -3734,10 +3961,12 @@ document.addEventListener('click', function (e) {
                         format!("Süre: {}sn", exp.saturating_sub(now_secs()))
                     }
                 })
-                .unwrap_or("Kalıcı".to_string());
+                .unwrap_or_else(|| "Kalıcı".to_string());
             items.push_str(&format!(
-                r#"<li><strong>{name}</strong><small>{domain}{path} · {expires}</small></li>"#,
+                r#"<li><strong>{name} <span class="{badge_cls}">{badge_label}</span></strong><small>{domain}{path} · {expires}</small></li>"#,
                 name = Self::escape_html(&cookie.name),
+                badge_cls = category.badge_class(),
+                badge_label = category.label_tr(),
                 domain = Self::escape_html(&cookie.domain),
                 path = Self::escape_html(&cookie.path),
                 expires = expires
@@ -3746,12 +3975,9 @@ document.addEventListener('click', function (e) {
         if self.profile.data.cookies.is_empty() {
             items.push_str("<li>Henüz kayıtlı cookie yok. Web siteleri ziyaret edildiğinde cookie'ler yerel olarak saklanır.</li>");
         }
-        items.push_str(
-            r#"<li><a href="about:clear-cookies">Tüm cookie'leri temizle</a><small>Bu işlem yerel cookie deposunu boşaltır.</small></li>"#,
-        );
         self.list_page_html(
             "Cookie'ler",
-            "Yerel olarak saklanan cookie bilgileri",
+            "Zorunlu oturum ve güvenlik çerezlerini koruyan, izleyici çerezleri otomatik temizleyen yerel çerez yöneticisi",
             &items,
         )
     }
@@ -5844,5 +6070,120 @@ mod tests {
         assert!(html.contains("about:shield"));
         assert!(html.contains("about:security"));
         assert!(html.contains("about:welcome"));
+    }
+
+    #[test]
+    fn faz8a_cookie_governance_routes_and_allowlist_work() {
+        let guard = TempProfileGuard::new("cookie_gov_faz8a");
+        let mut browser = guard.browser();
+        browser.new_tab("about:cookies");
+
+        browser.sync_cookies_from_webview(vec![
+            CookieItem {
+                name: "SAPISID".to_string(),
+                value: String::new(),
+                domain: ".google.com".to_string(),
+                path: "/".to_string(),
+                created_at: 1,
+                expires_at: None,
+            },
+            CookieItem {
+                name: "_ga".to_string(),
+                value: String::new(),
+                domain: "example.com".to_string(),
+                path: "/".to_string(),
+                created_at: 1,
+                expires_at: None,
+            },
+            CookieItem {
+                name: "_fbp".to_string(),
+                value: String::new(),
+                domain: "trusted.example".to_string(),
+                path: "/".to_string(),
+                created_at: 1,
+                expires_at: None,
+            },
+            CookieItem {
+                name: "theme".to_string(),
+                value: String::new(),
+                domain: "example.com".to_string(),
+                path: "/".to_string(),
+                created_at: 1,
+                expires_at: None,
+            },
+        ]);
+
+        // HTML özet, rozet ve yönetim bağlantılarını içermeli
+        match browser.navigation_target_for_url("about:cookies") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("Zorunlu: 1"));
+                assert!(html.contains("İşlevsel: 1"));
+                assert!(html.contains("İzleyici: 2"));
+                assert!(html.contains("Otomatik temizlenen izleyici çerezi: 0"));
+                assert!(html.contains("about:set-cookie-policy-essential-only"));
+                assert!(html.contains("about:set-cookie-policy-standard"));
+                assert!(html.contains("about:set-cookie-policy-allow-all"));
+                assert!(html.contains("about:toggle-cookie-autopurge"));
+                assert!(html.contains("about:purge-tracker-cookies"));
+                assert!(html.contains("about:cookie-allow-trusted.example"));
+                assert!(html.contains("badge-ok"));
+                assert!(html.contains("badge-warn"));
+                assert!(html.contains("badge-err"));
+            }
+            NavigationTarget::Url(_) => panic!("about:cookies HTML dönmeli"),
+        }
+
+        // İstisna ekle -> _fbp korunmalı, _ga temizlenmeli
+        let _ = browser.plan_navigation("about:cookie-allow-trusted.example");
+        assert!(browser
+            .profile
+            .data
+            .settings
+            .cookie_allowlist
+            .contains(&"trusted.example".to_string()));
+        // Geçersiz escape reddedilir
+        let _ = browser.plan_navigation("about:cookie-allow-bad%ZZ.com");
+        assert_eq!(browser.profile.data.settings.cookie_allowlist.len(), 1);
+
+        // Tek tık izleyici temizleme
+        let _ = browser.plan_navigation("about:purge-tracker-cookies");
+        assert!(browser.pending_cookie_purge);
+        assert_eq!(browser.tracker_cookies_purged, 1);
+        let remaining: Vec<&str> = browser
+            .profile
+            .data
+            .cookies
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["SAPISID", "_fbp", "theme"]);
+
+        // İstisnayı kaldır
+        let _ = browser.plan_navigation("about:cookie-unallow-trusted.example");
+        assert!(browser.profile.data.settings.cookie_allowlist.is_empty());
+
+        // Politika değiştirme (about:cookies ve about:settings dönüş kontrolü)
+        browser.pending_cookie_purge = false;
+        match browser.plan_navigation("about:set-cookie-policy-essential-only") {
+            NavigationTarget::Html { url, .. } => assert_eq!(url, "about:cookies"),
+            NavigationTarget::Url(_) => panic!("HTML dönmeli"),
+        }
+        assert_eq!(
+            browser.profile.data.settings.cookie_policy,
+            crate::cookies::CookiePolicyMode::EssentialOnly
+        );
+        assert!(browser.pending_cookie_purge);
+
+        // about:settings üzerinden çağrılınca about:settings'e dönmeli
+        let _ = browser.plan_navigation("about:settings");
+        match browser.plan_navigation("about:set-cookie-policy-allow-all") {
+            NavigationTarget::Html { url, .. } => assert_eq!(url, "about:settings"),
+            NavigationTarget::Url(_) => panic!("HTML dönmeli"),
+        }
+        match browser.plan_navigation("about:toggle-cookie-autopurge") {
+            NavigationTarget::Html { url, .. } => assert_eq!(url, "about:settings"),
+            NavigationTarget::Url(_) => panic!("HTML dönmeli"),
+        }
+        assert!(!browser.profile.data.settings.auto_purge_tracker_cookies);
     }
 }

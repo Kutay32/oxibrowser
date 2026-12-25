@@ -1,5 +1,448 @@
 use crate::browser::CookieItem;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CookieCategory {
+    Essential,
+    Functional,
+    Tracker,
+}
+
+impl CookieCategory {
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            Self::Essential => "Zorunlu",
+            Self::Functional => "İşlevsel",
+            Self::Tracker => "İzleyici",
+        }
+    }
+
+    pub fn badge_class(&self) -> &'static str {
+        match self {
+            Self::Essential => "badge-ok",
+            Self::Functional => "badge-warn",
+            Self::Tracker => "badge-err",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CookiePolicyMode {
+    EssentialOnly,
+    #[default]
+    StandardBlockTrackers,
+    AllowAll,
+}
+
+impl CookiePolicyMode {
+    pub const ALL: [Self; 3] = [Self::EssentialOnly, Self::StandardBlockTrackers, Self::AllowAll];
+
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::EssentialOnly => "essential-only",
+            Self::StandardBlockTrackers => "standard",
+            Self::AllowAll => "allow-all",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "essential-only" => Some(Self::EssentialOnly),
+            "standard" => Some(Self::StandardBlockTrackers),
+            "allow-all" => Some(Self::AllowAll),
+            _ => None,
+        }
+    }
+
+    pub fn label_tr(&self) -> &'static str {
+        match self {
+            Self::EssentialOnly => "Yalnızca Zorunlu",
+            Self::StandardBlockTrackers => "Standart (İzleyici Engelle)",
+            Self::AllowAll => "Tümüne İzin Ver",
+        }
+    }
+
+    pub fn description_tr(&self) -> &'static str {
+        match self {
+            Self::EssentialOnly => {
+                "Yalnızca oturum, güvenlik, onay ve anti-bot için zorunlu çerezleri korur; işlevsel ve izleyici çerezlerini temizler."
+            }
+            Self::StandardBlockTrackers => {
+                "Zorunlu ve birinci taraf işlevsel çerezleri korur; bilinen izleyici ve reklam çerezlerini otomatik temizler."
+            }
+            Self::AllowAll => {
+                "Otomatik çerez temizliğini devre dışı bırakır; tüm çerezlere izin verilir."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CookieCategoryCounts {
+    pub essential: usize,
+    pub functional: usize,
+    pub tracker: usize,
+}
+
+const MULTI_PART_SUFFIXES: &[&str] = &[
+    "co.uk", "com.tr", "org.tr", "gov.tr", "edu.tr", "co.jp", "com.au",
+];
+
+const COMPANION_HOSTS: &[&str] = &[
+    "google.com",
+    "youtube.com",
+    "wikimedia.org",
+    "wikipedia.org",
+    "cloudflare.com",
+    "googleapis.com",
+    "gstatic.com",
+];
+
+const GOOGLE_YT_ESSENTIAL_NAMES: &[&str] = &[
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "SIDCC",
+    "OSID",
+    "LSID",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+    "__Secure-ENID",
+    "__Secure-BUCKET",
+    "LOGIN_INFO",
+    "CONSENT",
+    "SOCS",
+    "AEC",
+    "PREF",
+    "YSC",
+    "VISITOR_INFO1_LIVE",
+    "VISITOR_PRIVACY_METADATA",
+    "GPS",
+    "NID",
+    "DV",
+];
+
+const WIKIMEDIA_ESSENTIAL_NAMES: &[&str] = &[
+    "WMF-Last-Access",
+    "WMF-Last-Access-Global",
+    "WMF-DP",
+    "GeoIP",
+    "NetworkProbeLimit",
+];
+
+const WIKIMEDIA_ESSENTIAL_SUFFIXES: &[&str] = &[
+    "wikiSession",
+    "wikiUserID",
+    "wikiUserName",
+    "wikiToken",
+];
+
+const CLOUDFLARE_ESSENTIAL_NAMES: &[&str] = &[
+    "cf_clearance",
+    "__cf_bm",
+    "__cflb",
+    "cf_ob_info",
+    "cf_use_ob",
+];
+
+const GENERIC_ESSENTIAL_SUBSTRINGS: &[&str] = &[
+    "csrf",
+    "xsrf",
+    "session",
+    "sessid",
+    "phpsessid",
+    "jsessionid",
+    "connect.sid",
+    "auth",
+    "consent",
+    "cookieconsent",
+    "optanonconsent",
+];
+
+const TRACKER_EXACT_NAMES: &[&str] = &[
+    "_ga",
+    "_gid",
+    "IDE",
+    "DSID",
+    "RUL",
+    "test_cookie",
+    "MUID",
+    "fr",
+    "uuid2",
+    "anj",
+    "tuuid",
+    "1P_JAR",
+];
+
+const TRACKER_PREFIXES: &[&str] = &[
+    "_ga_",
+    "_gat",
+    "_gcl_",
+    "_gac_",
+    "_fbp",
+    "_fbc",
+    "_uetvid",
+    "_uetsid",
+    "_ttp",
+    "_tt_enable_cookie",
+    "_hj",
+    "__utm",
+    "ajs_",
+    "mp_",
+    "amplitude_",
+    "cto_",
+    "_clck",
+    "_clsk",
+    "_ym_",
+    "_pin_unauth",
+    "_rdt_uuid",
+    "_scid",
+    "_sctr",
+    "hubspotutk",
+    "__hssc",
+    "__hssrc",
+    "__hstc",
+    "_mkto_trk",
+    "FPLC",
+    "FPID",
+    "FPAU",
+    "_dc_gtm_",
+    "_vwo_",
+    "_vis_opt_",
+    "optimizelyEndUserId",
+    "ph_",
+    "li_fat_id",
+    "ln_or",
+    "intercom-id-",
+];
+
+/// Host adını normalize edip yaygın çok parçalı uzantıları da kapsayan eTLD+1 döndürür.
+pub fn registrable_domain(host: &str) -> String {
+    let normalized = host.trim().trim_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let labels: Vec<&str> = normalized.split('.').filter(|p| !p.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".");
+    }
+    // IPv4 adreslerini olduğu gibi koru
+    if labels.len() == 4
+        && labels
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return labels.join(".");
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if MULTI_PART_SUFFIXES.contains(&last_two.as_str()) {
+        if labels.len() >= 3 {
+            return format!("{}.{}", labels[labels.len() - 3], last_two);
+        }
+        return last_two;
+    }
+    last_two
+}
+
+fn is_google_or_youtube_domain(reg_domain: &str) -> bool {
+    matches!(
+        reg_domain,
+        "google.com"
+            | "youtube.com"
+            | "google.com.tr"
+            | "google.co.uk"
+            | "google.de"
+            | "google.fr"
+            | "google.co.jp"
+            | "google.com.au"
+    )
+}
+
+fn is_wikimedia_domain(reg_domain: &str) -> bool {
+    matches!(
+        reg_domain,
+        "wikipedia.org" | "wikimedia.org" | "wikidata.org" | "wiktionary.org" | "mediawiki.org"
+    )
+}
+
+fn is_companion_host(reg_domain: &str) -> bool {
+    COMPANION_HOSTS.contains(&reg_domain)
+}
+
+fn normalize_domain_entry(domain: &str) -> String {
+    domain.trim().trim_matches('.').to_ascii_lowercase()
+}
+
+fn domain_matches_allowlist(domain: &str, allowlist: &[String]) -> bool {
+    let norm_domain = normalize_domain_entry(domain);
+    if norm_domain.is_empty() || allowlist.is_empty() {
+        return false;
+    }
+    allowlist.iter().any(|entry| {
+        let norm_entry = normalize_domain_entry(entry);
+        if norm_entry.is_empty() {
+            return false;
+        }
+        norm_domain == norm_entry
+            || norm_domain
+                .strip_suffix(norm_entry.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+pub fn is_essential_cookie(name: &str, domain: &str) -> bool {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
+        return false;
+    }
+
+    // Cloudflare anti-bot ve yönlendirme çerezleri korunan herhangi bir sitede bulunabilir
+    if CLOUDFLARE_ESSENTIAL_NAMES.contains(&trimmed_name) {
+        return true;
+    }
+
+    let reg = registrable_domain(domain);
+
+    // Google / YouTube giriş, onay, anti-bot ve oynatma çerezleri
+    if is_google_or_youtube_domain(&reg)
+        && (GOOGLE_YT_ESSENTIAL_NAMES.contains(&trimmed_name) || trimmed_name.starts_with("ST-"))
+    {
+        return true;
+    }
+
+    // Wikipedia / Wikimedia oturum ve yerel erişim çerezleri
+    if is_wikimedia_domain(&reg)
+        && (WIKIMEDIA_ESSENTIAL_NAMES.contains(&trimmed_name)
+            || trimmed_name.starts_with("centralauth_")
+            || WIKIMEDIA_ESSENTIAL_SUFFIXES
+                .iter()
+                .any(|suffix| trimmed_name.ends_with(suffix)))
+    {
+        return true;
+    }
+
+    // Genel güvenlik / oturum / onay önek ve kalıpları
+    if trimmed_name.starts_with("__Host-") {
+        return true;
+    }
+
+    // Bilinen Hotjar (_hjSession...) ve Pinterest (_pin_unauth) izleyicileri
+    // genel `session` / `auth` eşleşmesine yanlışlıkla takılmamalıdır.
+    if trimmed_name.starts_with("_hj") {
+        return false;
+    }
+
+    let lower = trimmed_name.to_ascii_lowercase();
+    GENERIC_ESSENTIAL_SUBSTRINGS.iter().any(|pattern| {
+        if *pattern == "auth" && lower.contains("unauth") {
+            false
+        } else {
+            lower.contains(pattern)
+        }
+    })
+}
+
+pub fn is_tracker_cookie(name: &str, domain: &str) -> bool {
+    if is_essential_cookie(name, domain) {
+        return false;
+    }
+
+    let clean_domain = domain.trim().trim_start_matches('.');
+    if !clean_domain.is_empty() && crate::shield::PrivacyShield::new().is_blocked_host(clean_domain) {
+        return true;
+    }
+
+    let trimmed_name = name.trim();
+    if TRACKER_EXACT_NAMES.contains(&trimmed_name) {
+        return true;
+    }
+    TRACKER_PREFIXES
+        .iter()
+        .any(|prefix| trimmed_name.starts_with(prefix))
+}
+
+pub fn classify_cookie(
+    name: &str,
+    domain: &str,
+    _current_site_host: Option<&str>,
+) -> CookieCategory {
+    if is_essential_cookie(name, domain) {
+        CookieCategory::Essential
+    } else if is_tracker_cookie(name, domain) {
+        CookieCategory::Tracker
+    } else {
+        CookieCategory::Functional
+    }
+}
+
+pub fn should_purge_cookie(
+    name: &str,
+    domain: &str,
+    current_site_host: Option<&str>,
+    policy: CookiePolicyMode,
+    allowlist: &[String],
+) -> bool {
+    if policy == CookiePolicyMode::AllowAll {
+        return false;
+    }
+    if domain_matches_allowlist(domain, allowlist) {
+        return false;
+    }
+
+    match classify_cookie(name, domain, current_site_host) {
+        CookieCategory::Essential => false,
+        CookieCategory::Tracker => true,
+        CookieCategory::Functional => match policy {
+            CookiePolicyMode::EssentialOnly => true,
+            CookiePolicyMode::StandardBlockTrackers => {
+                let Some(site) = current_site_host else {
+                    return false;
+                };
+                if domain.trim().is_empty() || site.trim().is_empty() {
+                    return false;
+                }
+                let cookie_reg = registrable_domain(domain);
+                let site_reg = registrable_domain(site);
+                !cookie_reg.is_empty()
+                    && !site_reg.is_empty()
+                    && cookie_reg != site_reg
+                    && !is_companion_host(&cookie_reg)
+            }
+            CookiePolicyMode::AllowAll => false,
+        },
+    }
+}
+
+pub fn summarize_by_category(cookies: &[CookieItem]) -> CookieCategoryCounts {
+    let mut counts = CookieCategoryCounts::default();
+    for cookie in cookies {
+        match classify_cookie(&cookie.name, &cookie.domain, None) {
+            CookieCategory::Essential => counts.essential += 1,
+            CookieCategory::Functional => counts.functional += 1,
+            CookieCategory::Tracker => counts.tracker += 1,
+        }
+    }
+    counts
+}
+
+pub fn purge_tracker_cookies_in_memory(
+    cookies: &mut Vec<CookieItem>,
+    policy: CookiePolicyMode,
+    allowlist: &[String],
+) -> usize {
+    let before = cookies.len();
+    cookies.retain(|c| !should_purge_cookie(&c.name, &c.domain, None, policy, allowlist));
+    before - cookies.len()
+}
 
 pub fn sanitize_cookies(mut cookies: Vec<CookieItem>) -> Vec<CookieItem> {
     for cookie in &mut cookies {
@@ -273,5 +716,369 @@ mod tests {
             &[cookie("__Secure-3PSID", "", "google.com", Some(0))],
             now
         ));
+    }
+
+    #[test]
+    fn registrable_domain_handles_standard_and_multipart_suffixes() {
+        assert_eq!(registrable_domain(".sub.example.com."), "example.com");
+        assert_eq!(registrable_domain("WWW.EXAMPLE.COM"), "example.com");
+        assert_eq!(registrable_domain("mail.google.com"), "google.com");
+        assert_eq!(registrable_domain("shop.example.com.tr"), "example.com.tr");
+        assert_eq!(registrable_domain("example.org.tr"), "example.org.tr");
+        assert_eq!(registrable_domain("a.b.gov.tr"), "b.gov.tr");
+        assert_eq!(registrable_domain("news.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(registrable_domain("www.example.co.jp"), "example.co.jp");
+        assert_eq!(registrable_domain("portal.example.com.au"), "example.com.au");
+        assert_eq!(registrable_domain("localhost"), "localhost");
+        assert_eq!(registrable_domain("127.0.0.1"), "127.0.0.1");
+        assert_eq!(registrable_domain("  .  "), "");
+    }
+
+    #[test]
+    fn essential_cookies_preserved_for_google_youtube_wikipedia_cloudflare_and_generic() {
+        // Google & YouTube zorunlu çerezleri
+        for name in [
+            "SID",
+            "HSID",
+            "SSID",
+            "APISID",
+            "SAPISID",
+            "SIDCC",
+            "OSID",
+            "LSID",
+            "__Secure-1PSID",
+            "__Secure-3PSID",
+            "__Secure-1PAPISID",
+            "__Secure-3PAPISID",
+            "__Secure-1PSIDTS",
+            "__Secure-3PSIDTS",
+            "__Secure-1PSIDCC",
+            "__Secure-3PSIDCC",
+            "__Secure-ENID",
+            "__Secure-BUCKET",
+            "LOGIN_INFO",
+            "CONSENT",
+            "SOCS",
+            "AEC",
+            "PREF",
+            "YSC",
+            "VISITOR_INFO1_LIVE",
+            "VISITOR_PRIVACY_METADATA",
+            "GPS",
+            "NID",
+            "DV",
+            "ST-12345",
+        ] {
+            assert!(
+                is_essential_cookie(name, ".google.com"),
+                "Google essential failed: {name}"
+            );
+            assert!(
+                !is_tracker_cookie(name, ".google.com"),
+                "Google essential misclassified as tracker: {name}"
+            );
+            assert_eq!(
+                classify_cookie(name, ".youtube.com", Some("youtube.com")),
+                CookieCategory::Essential
+            );
+        }
+
+        // Wikipedia / Wikimedia
+        for name in [
+            "WMF-Last-Access",
+            "WMF-Last-Access-Global",
+            "WMF-DP",
+            "GeoIP",
+            "NetworkProbeLimit",
+            "centralauth_User",
+            "enwikiSession",
+            "trwikiUserID",
+            "trwikiUserName",
+            "enwikiToken",
+        ] {
+            assert!(
+                is_essential_cookie(name, ".wikipedia.org"),
+                "Wikipedia essential failed: {name}"
+            );
+            assert_eq!(
+                classify_cookie(name, ".wikimedia.org", Some("wikipedia.org")),
+                CookieCategory::Essential
+            );
+        }
+
+        // Cloudflare çerezleri herhangi bir alan adında korunur
+        for name in ["cf_clearance", "__cf_bm", "__cflb", "cf_ob_info", "cf_use_ob"] {
+            assert!(is_essential_cookie(name, "korunansite.example"));
+            assert!(!is_tracker_cookie(name, "korunansite.example"));
+        }
+
+        // Genel güvenlik / oturum / onay
+        for name in [
+            "__Host-id",
+            "csrftoken",
+            "XSRF-TOKEN",
+            "my_session",
+            "PHPSESSID",
+            "JSESSIONID",
+            "connect.sid",
+            "auth_token",
+            "cookieconsent_status",
+            "OptanonConsent",
+        ] {
+            assert!(
+                is_essential_cookie(name, "example.com"),
+                "Generic essential failed: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_cookies_detected_and_essential_always_wins() {
+        for name in [
+            "_ga",
+            "_ga_XYZ123",
+            "_gid",
+            "_gat_gtag_UA_1",
+            "_gcl_au",
+            "_gac_UA_1",
+            "_fbp",
+            "_fbc",
+            "_uetvid",
+            "_uetsid",
+            "_ttp",
+            "_tt_enable_cookie",
+            "_hjid",
+            "_hjSessionUser_999",
+            "__utma",
+            "ajs_anonymous_id",
+            "mp_123_mixpanel",
+            "amplitude_id",
+            "cto_bundle",
+            "_clck",
+            "_clsk",
+            "_ym_uid",
+            "_pin_unauth",
+            "_rdt_uuid",
+            "_scid",
+            "_sctr",
+            "hubspotutk",
+            "__hssc",
+            "__hssrc",
+            "__hstc",
+            "_mkto_trk",
+            "FPLC",
+            "FPID",
+            "FPAU",
+            "_dc_gtm_UA-1",
+            "_vwo_uuid_v2",
+            "_vis_opt_s",
+            "optimizelyEndUserId",
+            "ph_abc_posthog",
+            "li_fat_id",
+            "ln_or",
+            "intercom-id-xyz",
+            "IDE",
+            "DSID",
+            "RUL",
+            "test_cookie",
+            "MUID",
+            "fr",
+            "uuid2",
+            "anj",
+            "tuuid",
+            "1P_JAR",
+        ] {
+            assert!(
+                is_tracker_cookie(name, "example.com"),
+                "Tracker detection failed: {name}"
+            );
+            assert_eq!(
+                classify_cookie(name, "example.com", Some("example.com")),
+                CookieCategory::Tracker
+            );
+        }
+
+        // İzleyici alan adı altındaki zorunlu olmayan çerezler izleyici sayılır
+        assert!(is_tracker_cookie("custom_uid", ".doubleclick.net"));
+        assert!(is_tracker_cookie("NID", ".doubleclick.net"));
+        // Zorunlu çerez her zaman kazanır (engelli host olsa bile)
+        assert!(!is_tracker_cookie("cf_clearance", ".doubleclick.net"));
+        assert!(!is_tracker_cookie("csrftoken", ".google-analytics.com"));
+        // Google üzerindeki _ga izleyicidir; SAPISID zorunludur
+        assert!(is_tracker_cookie("_ga", ".google.com"));
+        assert!(!is_tracker_cookie("SAPISID", ".google.com"));
+        // Normal birinci taraf tercih çerezi işlevseldir
+        assert_eq!(
+            classify_cookie("theme", "example.com", Some("example.com")),
+            CookieCategory::Functional
+        );
+    }
+
+    #[test]
+    fn policy_modes_allowlist_and_third_party_rules_work() {
+        let allowlist = vec!["trusted.example".to_string()];
+
+        // AllowAll hiçbir çerezi silmez
+        assert!(!should_purge_cookie(
+            "_ga",
+            "example.com",
+            Some("example.com"),
+            CookiePolicyMode::AllowAll,
+            &[],
+        ));
+
+        // İstisna listesindeki alan adı ve alt alan adları korunur
+        assert!(!should_purge_cookie(
+            "_ga",
+            ".sub.trusted.example",
+            Some("example.com"),
+            CookiePolicyMode::StandardBlockTrackers,
+            &allowlist,
+        ));
+        assert!(!should_purge_cookie(
+            "theme",
+            "trusted.example",
+            Some("example.com"),
+            CookiePolicyMode::EssentialOnly,
+            &allowlist,
+        ));
+        // Benzer sonek yanlışlıkla istisnaya girmemeli
+        assert!(should_purge_cookie(
+            "_ga",
+            "nottrusted.example",
+            Some("example.com"),
+            CookiePolicyMode::StandardBlockTrackers,
+            &allowlist,
+        ));
+
+        // StandardBlockTrackers
+        assert!(!should_purge_cookie(
+            "SAPISID",
+            ".google.com",
+            Some("youtube.com"),
+            CookiePolicyMode::StandardBlockTrackers,
+            &[],
+        ));
+        assert!(should_purge_cookie(
+            "_fbp",
+            "example.com",
+            Some("example.com"),
+            CookiePolicyMode::StandardBlockTrackers,
+            &[],
+        ));
+        // Birinci taraf işlevsel korunur
+        assert!(!should_purge_cookie(
+            "lang",
+            "sub.example.com",
+            Some("example.com"),
+            CookiePolicyMode::StandardBlockTrackers,
+            &[],
+        ));
+        // Eşlik eden (companion) host işlevsel çerezleri korunur
+        assert!(!should_purge_cookie(
+            "ui_lang",
+            "fonts.gstatic.com",
+            Some("example.com"),
+            CookiePolicyMode::StandardBlockTrackers,
+            &[],
+        ));
+        // Üçüncü taraf işlevsel (companion olmayan) temizlenir
+        assert!(should_purge_cookie(
+            "widget_pref",
+            "other-widget.net",
+            Some("example.com"),
+            CookiePolicyMode::StandardBlockTrackers,
+            &[],
+        ));
+        // site_host None iken genel depo süpürmesi diğer sitelerin işlevsel çerezlerini korur
+        assert!(!should_purge_cookie(
+            "widget_pref",
+            "other-widget.net",
+            None,
+            CookiePolicyMode::StandardBlockTrackers,
+            &[],
+        ));
+
+        // EssentialOnly işlevsel çerezi siler, zorunluyu korur
+        assert!(should_purge_cookie(
+            "theme",
+            "example.com",
+            Some("example.com"),
+            CookiePolicyMode::EssentialOnly,
+            &[],
+        ));
+        assert!(!should_purge_cookie(
+            "cf_clearance",
+            "example.com",
+            Some("example.com"),
+            CookiePolicyMode::EssentialOnly,
+            &[],
+        ));
+    }
+
+    #[test]
+    fn summarize_and_purge_in_memory_counts_accurately() {
+        let mut cookies = vec![
+            cookie("SAPISID", "", ".google.com", None),
+            cookie("cf_clearance", "", "site.com", None),
+            cookie("theme", "", "site.com", None),
+            cookie("_ga", "", "site.com", None),
+            cookie("IDE", "", ".doubleclick.net", None),
+            cookie("_fbp", "", "trusted.com", None),
+        ];
+
+        let counts = summarize_by_category(&cookies);
+        assert_eq!(
+            counts,
+            CookieCategoryCounts {
+                essential: 2,
+                functional: 1,
+                tracker: 3,
+            }
+        );
+
+        let allowlist = vec!["trusted.com".to_string()];
+        let removed = purge_tracker_cookies_in_memory(
+            &mut cookies,
+            CookiePolicyMode::StandardBlockTrackers,
+            &allowlist,
+        );
+        assert_eq!(removed, 2);
+        let remaining: Vec<&str> = cookies.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(remaining, vec!["SAPISID", "cf_clearance", "theme", "_fbp"]);
+
+        let removed_more = purge_tracker_cookies_in_memory(
+            &mut cookies,
+            CookiePolicyMode::EssentialOnly,
+            &allowlist,
+        );
+        assert_eq!(removed_more, 1);
+        let remaining2: Vec<&str> = cookies.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(remaining2, vec!["SAPISID", "cf_clearance", "_fbp"]);
+    }
+
+    #[test]
+    fn policy_mode_keys_and_labels_roundtrip() {
+        for mode in CookiePolicyMode::ALL {
+            assert_eq!(CookiePolicyMode::from_key(mode.key()), Some(mode));
+            assert!(!mode.label_tr().is_empty());
+            assert!(!mode.description_tr().is_empty());
+        }
+        assert_eq!(CookiePolicyMode::from_key("invalid"), None);
+        assert_eq!(
+            CookieCategory::Essential.badge_class(),
+            "badge-ok"
+        );
+        assert_eq!(
+            CookieCategory::Functional.badge_class(),
+            "badge-warn"
+        );
+        assert_eq!(
+            CookieCategory::Tracker.badge_class(),
+            "badge-err"
+        );
+        assert_eq!(CookieCategory::Essential.label_tr(), "Zorunlu");
+        assert_eq!(CookieCategory::Functional.label_tr(), "İşlevsel");
+        assert_eq!(CookieCategory::Tracker.label_tr(), "İzleyici");
     }
 }
