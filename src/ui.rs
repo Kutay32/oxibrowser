@@ -87,7 +87,7 @@ impl BrowserUI {
         let event_loop =
             EventLoop::new().map_err(|e| format!("Event loop oluşturulamadı: {}", e))?;
 
-        let (profile_dir, hw_profile, dns_provider, ubol_enabled) = self
+        let (profile_dir, hw_profile, dns_provider, ubol_enabled, cookie_policy) = self
             .browser
             .lock()
             .map(|b| {
@@ -96,6 +96,7 @@ impl BrowserUI {
                     b.profile.data.settings.hw_accel_profile,
                     b.profile.data.settings.dns_provider,
                     b.profile.data.settings.adblock_ubol_enabled,
+                    b.profile.data.settings.cookie_policy,
                 )
             })
             .unwrap_or_else(|_| {
@@ -104,12 +105,16 @@ impl BrowserUI {
                     crate::hw_accel::HwAccelProfile::Auto,
                     crate::dns::DnsProvider::Cloudflare,
                     true,
+                    crate::cookies::CookiePolicyMode::StandardBlockTrackers,
                 )
             });
 
         let webview_data_dir = profile_dir.join("webview2-data");
         let _ = crate::dns::apply_doh_to_webview_local_state(&webview_data_dir, dns_provider);
-        let _ = crate::tracker_guard::apply_privacy_prefs_to_webview(&webview_data_dir, true);
+        let _ = crate::tracker_guard::apply_privacy_prefs_to_webview(
+            &webview_data_dir,
+            cookie_policy != crate::cookies::CookiePolicyMode::AllowAll,
+        );
         let launch_hw_args = crate::hw_accel::build_browser_launch_args(hw_profile, dns_provider);
         let active_extensions_dir =
             crate::adblock::sync_active_extensions_dir(&profile_dir, ubol_enabled);
@@ -1767,14 +1772,19 @@ impl BrowserApp {
     }
 
     fn create_webview_for_tab(&mut self, window: &Arc<Window>, tab_id: u32) -> Result<WebView, String> {
-        let (target, incognito, adblock_enabled) = {
+        let (target, incognito, adblock_enabled, cookie_policy) = {
             let browser = self.lock_browser();
             let tab = browser.tab(tab_id);
             let incog = tab.map(|t| t.incognito).unwrap_or(false);
             let tgt = tab
                 .map(|t| browser.navigation_target_for_url(&t.url))
                 .unwrap_or_else(|| NavigationTarget::Url("https://example.com".to_string()));
-            (tgt, incog, browser.profile.data.settings.adblock_ubol_enabled)
+            (
+                tgt,
+                incog,
+                browser.profile.data.settings.adblock_ubol_enabled,
+                browser.profile.data.settings.cookie_policy,
+            )
         };
 
         let browser_for_nav = self.ui.clone();
@@ -1795,13 +1805,14 @@ impl BrowserApp {
         let start_searches_for_ipc = self.pending_start_searches.clone();
         let pick_dl_for_ipc = self.pending_pick_download_dir.clone();
 
+        let block_js_cookies = cookie_policy != crate::cookies::CookiePolicyMode::AllowAll;
         let init_script = if adblock_enabled {
             format!(
                 "{}\n{}\n{}\n{}",
                 password_capture_script(),
                 shortcut_forwarder_script(),
                 crate::adblock::cosmetic_adblock_script(),
-                crate::tracker_guard::tracker_guard_script(true)
+                crate::tracker_guard::tracker_guard_script(block_js_cookies)
             )
         } else {
             format!(
@@ -2097,23 +2108,33 @@ impl BrowserApp {
                 | "about:profile"
                 | "about:settings"
         ) {
+            let is_incognito = {
+                let browser = self.lock_browser();
+                browser
+                    .active_tab_id()
+                    .and_then(|id| browser.tab(id))
+                    .map(|t| t.incognito)
+                    .unwrap_or(false)
+            };
             if let Some(wv) = self.active_webview() {
                 if normalized_preview == "about:clear-cookies" {
                     let _ = wv.clear_all_browsing_data();
-                } else if let Ok(raw_cookies) = wv.cookies() {
-                    maybe_cookies = Some(
-                        raw_cookies
-                            .into_iter()
-                            .map(|c| CookieItem {
-                                name: c.name().to_string(),
-                                value: String::new(), // Cookie değeri bellekte/sayfada gereksiz açılmaz
-                                domain: c.domain().unwrap_or("").to_string(),
-                                path: c.path().unwrap_or("/").to_string(),
-                                created_at: 0,
-                                expires_at: None,
-                            })
-                            .collect(),
-                    );
+                } else if !is_incognito {
+                    if let Ok(raw_cookies) = wv.cookies() {
+                        maybe_cookies = Some(
+                            raw_cookies
+                                .into_iter()
+                                .map(|c| CookieItem {
+                                    name: c.name().to_string(),
+                                    value: String::new(), // Cookie değeri bellekte/sayfada gereksiz açılmaz
+                                    domain: c.domain().unwrap_or("").to_string(),
+                                    path: c.path().unwrap_or("/").to_string(),
+                                    created_at: 0,
+                                    expires_at: None,
+                                })
+                                .collect(),
+                        );
+                    }
                 }
             }
         }

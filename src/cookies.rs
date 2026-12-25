@@ -170,6 +170,7 @@ const GENERIC_ESSENTIAL_SUBSTRINGS: &[&str] = &[
 
 const TRACKER_EXACT_NAMES: &[&str] = &[
     "_ga",
+    "_gat",
     "_gid",
     "IDE",
     "DSID",
@@ -185,7 +186,7 @@ const TRACKER_EXACT_NAMES: &[&str] = &[
 
 const TRACKER_PREFIXES: &[&str] = &[
     "_ga_",
-    "_gat",
+    "_gat_",
     "_gcl_",
     "_gac_",
     "_fbp",
@@ -838,6 +839,7 @@ mod tests {
             "_ga",
             "_ga_XYZ123",
             "_gid",
+            "_gat",
             "_gat_gtag_UA_1",
             "_gcl_au",
             "_gac_UA_1",
@@ -910,6 +912,13 @@ mod tests {
         // Normal birinci taraf tercih çerezi işlevseldir
         assert_eq!(
             classify_cookie("theme", "example.com", Some("example.com")),
+            CookieCategory::Functional
+        );
+        // `_gat` tam eşleşme, `_gat_` önek olduğu için `_gateway_*` yanlış pozitif olmamalı
+        assert!(!is_tracker_cookie("_gateway_session", "example.com"));
+        assert!(!is_tracker_cookie("_gateway_mode", "example.com"));
+        assert_eq!(
+            classify_cookie("_gateway_mode", "example.com", Some("example.com")),
             CookieCategory::Functional
         );
     }
