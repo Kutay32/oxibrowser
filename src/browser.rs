@@ -535,6 +535,8 @@ struct PendingDownload {
 
 /// Browser ana durumu
 pub struct Browser {
+    private_permissions: HashMap<String, crate::site_security::SitePermissions>,
+    pub(crate) private_cookies: Vec<CookieItem>,
     pub tab_groups: crate::tab_groups::TabGroupRegistry,
     sync_preview: Option<SyncPreview>,
     pub tabs: Vec<Tab>,
@@ -602,6 +604,8 @@ impl Browser {
         Self {
             tabs: Vec::new(),
             tab_groups: Default::default(),
+            private_permissions: HashMap::new(),
+            private_cookies: Vec::new(),
             active_tab: 0,
             current_url: String::new(),
             page_title: String::new(),
@@ -960,6 +964,11 @@ impl Browser {
         }
         self.shield.clear_tab(id);
         let removed = self.tabs.remove(index);
+        if index < self.active_tab { self.active_tab -= 1; }
+        if removed.incognito && !self.tabs.iter().any(|tab| tab.incognito) {
+            self.private_permissions.clear();
+            self.private_cookies.clear();
+        }
         if !removed.incognito && removed.url != "about:blank" {
             self.closed_tabs.push(ClosedTab {
                 title: removed.title,
@@ -2016,22 +2025,26 @@ impl Browser {
             .unwrap_or(false)
     }
 
+    pub fn permission_for_request(&self, url: &str, kind: crate::site_security::PermissionKind, private: bool)
+        -> crate::site_security::PermissionDecision
+    {
+        let rules = if private { &self.private_permissions } else { &self.profile.data.settings.site_permissions };
+        Self::origin_for_url(url).and_then(|origin| crate::site_security::normalize_permission_origin(&origin))
+            .and_then(|origin| rules.get(&origin)).map(|p| p.get(kind)).unwrap_or_default()
+    }
+
     pub fn set_site_permission(
         &mut self,
         origin: &str,
         kind: crate::site_security::PermissionKind,
         decision: crate::site_security::PermissionDecision,
     ) {
-        let entry = self
-            .profile
-            .data
-            .settings
-            .site_permissions
-            .entry(origin.to_string())
-            .or_default();
+        let private = self.active_tab().is_some_and(|t| t.incognito);
+        let rules = if private { &mut self.private_permissions } else { &mut self.profile.data.settings.site_permissions };
+        let entry = rules.entry(origin.to_string()).or_default();
         entry.set(kind, decision);
         if entry.is_all_default() {
-            self.profile.data.settings.site_permissions.remove(origin);
+            rules.remove(origin);
         }
         self.status_message = format!(
             "{} için {} izni '{}' olarak güncellendi.",
@@ -2039,13 +2052,17 @@ impl Browser {
             kind.label_tr(),
             decision.label_tr()
         );
-        self.profile.save_background();
+        if !private { self.profile.save_background(); }
     }
 
     pub fn reset_site_permissions(&mut self, origin: &str) {
-        self.profile.data.settings.site_permissions.remove(origin);
+        if self.active_tab().is_some_and(|t| t.incognito) {
+            self.private_permissions.remove(origin);
+        } else {
+            self.profile.data.settings.site_permissions.remove(origin);
+            self.profile.save_background();
+        }
         self.status_message = format!("{origin} site izinleri varsayılana (Sor) sıfırlandı.");
-        self.profile.save_background();
     }
 
     pub fn available_download_path(&self, path: PathBuf) -> PathBuf {
@@ -2397,6 +2414,21 @@ impl Browser {
             self.status_message = "Dosya diskte bulunamadı veya klasörde gösterilemedi".to_string();
             false
         }
+    }
+
+    pub(crate) fn finish_cookie_page(&mut self, result: Result<(Vec<CookieItem>, String), String>) -> NavigationTarget {
+        self.status_message = match result {
+            Ok((cookies, message)) => {
+                if self.active_tab().is_some_and(|t| t.incognito) {
+                    self.private_cookies = crate::cookies::sanitize_cookies(cookies);
+                } else {
+                    self.sync_cookies_from_webview(cookies);
+                }
+                message
+            }
+            Err(message) => message,
+        };
+        self.finish_internal_action("about:cookies")
     }
 
     fn finish_internal_action(&mut self, page_url: &str) -> NavigationTarget {
@@ -4476,9 +4508,12 @@ document.addEventListener('click', function (e) {
     }
 
     fn cookies_html(&self) -> String {
-        let mut items = String::new();
+        let cookies = if self.active_tab().is_some_and(|t| t.incognito) {
+            &self.private_cookies
+        } else { &self.profile.data.cookies };
+        let mut items = format!("<li role=\"status\">{}</li>", Self::escape_html(&self.status_message));
         let settings = &self.profile.data.settings;
-        let counts = crate::cookies::summarize_by_category(&self.profile.data.cookies);
+        let counts = crate::cookies::summarize_by_category(cookies);
 
         let mut policy_pills = String::new();
         for mode in crate::cookies::CookiePolicyMode::ALL {
@@ -4542,7 +4577,7 @@ document.addEventListener('click', function (e) {
             }
         }
 
-        let summary = crate::cookies::domain_summary(&self.profile.data.cookies);
+        let summary = crate::cookies::domain_summary(cookies);
         if !summary.is_empty() {
             items.push_str(r#"<li class="section-hdr">Alan Adı Özeti</li>"#);
             for (domain, count) in summary {
@@ -4580,10 +4615,10 @@ document.addEventListener('click', function (e) {
             }
         }
 
-        if !self.profile.data.cookies.is_empty() {
+        if !cookies.is_empty() {
             items.push_str(r#"<li class="section-hdr">Kayıtlı Çerezler</li>"#);
         }
-        for cookie in self.profile.data.cookies.iter().rev().take(200) {
+        for cookie in cookies.iter().rev().take(200) {
             let category = crate::cookies::classify_cookie(&cookie.name, &cookie.domain, None);
             let expires = cookie
                 .expires_at
@@ -4605,7 +4640,7 @@ document.addEventListener('click', function (e) {
                 expires = expires
             ));
         }
-        if self.profile.data.cookies.is_empty() {
+        if cookies.is_empty() {
             items.push_str("<li>Henüz kayıtlı cookie yok. Web siteleri ziyaret edildiğinde cookie'ler yerel olarak saklanır.</li>");
         }
         self.list_page_html(
@@ -5332,13 +5367,9 @@ document.addEventListener('click', function (e) {
     }
 
     fn permissions_html(&self) -> String {
-        let mut entries: Vec<(&String, &crate::site_security::SitePermissions)> = self
-            .profile
-            .data
-            .settings
-            .site_permissions
-            .iter()
-            .collect();
+        let private = self.active_tab().is_some_and(|t| t.incognito);
+        let rules = if private { &self.private_permissions } else { &self.profile.data.settings.site_permissions };
+        let mut entries: Vec<_> = rules.iter().collect();
         entries.sort_by(|a, b| a.0.cmp(b.0));
 
         let mut items = String::new();
@@ -5349,6 +5380,12 @@ document.addEventListener('click', function (e) {
             Self::escape_html(&self.status_message)
         ));
 
+        items.push_str(if cfg!(windows) {
+            "<li>WebView2 bu dört izni siteye göre uygular. Diğer izinleri sistem yönetir. İşletim sistemi erişimi ayrıca kısıtlayabilir.</li>"
+        } else {
+            "<li>Bu platformda izinleri tarayıcı motoru ve işletim sistemi yönetir. Kaydedilen tercihler motora iletilmez.</li>"
+        });
+        if private { items.push_str("<li>Gizli tercihler son gizli sekme kapandığında silinir.</li>"); }
         for (origin, perms) in entries {
             let escaped_origin = Self::escape_html(origin);
             let encoded_origin: String =
@@ -5367,7 +5404,7 @@ document.addEventListener('click', function (e) {
                 r#"<li><strong>{escaped_origin}</strong><div class="pill-row">{row_html}</div><div class="item-actions"><a href="about:reset-perm?origin={encoded_origin}">Varsayılana (Sor) sıfırla</a></div></li>"#
             ));
         }
-        if self.profile.data.settings.site_permissions.is_empty() {
+        if rules.is_empty() {
             items.push_str("<li>Henüz özelleştirilmiş site izni yok. Aşağıdaki formdan örnek bir site için kural tanımlayabilirsiniz.</li>");
         }
 
@@ -6036,6 +6073,47 @@ mod tests {
         assert_ne!(b.tabs[0].group_id, b.tabs[1].group_id);
         assert_eq!(b.tab_groups.group_for_tab(b.tabs[1].id).unwrap().title, "Yeni");
         assert_eq!(b.tab_groups.groups().len(), 2);
+    }
+
+    #[test]
+    fn webview_permissions_are_scoped_resettable_and_private() {
+        use crate::site_security::{PermissionKind,PermissionDecision::*};
+        let guard = TempProfileGuard::new("permission_scope");
+        let mut b = guard.browser();
+        b.new_tab("about:permissions");
+        for origin in ["http://127.0.0.1:8080", "http://localhost:8081"] {
+            for kind in PermissionKind::ALL {
+                for decision in [Allow, Block, Ask] {
+                    b.set_site_permission(origin, kind, decision);
+                    assert_eq!(b.permission_for_request(&format!("{origin}/check"), kind, false), decision);
+                    assert_eq!(b.permission_for_request(origin, kind, true), Ask);
+                    assert_eq!(b.permission_for_request("http://localhost:9999", kind, false), Ask);
+                }
+            }
+            b.set_site_permission(origin, PermissionKind::Camera, Block);
+            b.reset_site_permissions(origin);
+            assert_eq!(b.permission_for_request(origin, PermissionKind::Camera, false), Ask);
+        }
+        let private = b.new_incognito_tab("about:permissions");
+        let origin = "https://private.example";
+        b.set_site_permission(origin, PermissionKind::Camera, Allow);
+        assert_eq!(b.permission_for_request(origin, PermissionKind::Camera, true), Allow);
+        assert_eq!(b.permission_for_request(origin, PermissionKind::Camera, false), Ask);
+        assert!(!b.profile.data.settings.site_permissions.contains_key(origin));
+        b.close_tab_by_id(private);
+        assert_eq!(b.permission_for_request(origin, PermissionKind::Camera, true), Ask);
+    }
+
+    #[test]
+    fn closing_an_earlier_background_tab_keeps_the_same_active_id() {
+        let guard = TempProfileGuard::new("close_background");
+        let mut b = guard.browser();
+        let before = b.new_tab("about:welcome");
+        let selected = b.new_tab("about:history");
+        b.new_tab("about:downloads");
+        b.switch_to_tab_id(selected);
+        assert!(b.close_tab_by_id(before));
+        assert_eq!(b.active_tab_id(), Some(selected));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # OxiBrowser geliştirme planı · Faz 12–14
 
-**26 Aralık 2026** · Önerilen yol haritası · `v0.2.0` / `master` / `d0c269a` (Faz 11E)
+**26 Aralık 2026** · Uygulama kaydı · `v0.2.0` / `master` / `d0c269a` (Faz 11E)
 
 Amaç, kullanıcının tarayıcıyı yeniden açtığında kaldığı yerden devam edebilmesi, gizli işlemlerin normal profilden ayrı kalması ve temel görevlerin yalnızca klavyeyle tamamlanabilmesi.
 
@@ -9,6 +9,8 @@ Amaç, kullanıcının tarayıcıyı yeniden açtığında kaldığı yerden dev
 | **12 · Profil ve gizlilik** | Gizli işlemler normal profile karışmaz. Yedekten seçilen sekmeler geri gelir. | İki sekmeyi içe aktar, uygulamayı kapatıp aç. İki sekme de doğru sırada, gizli kayıt sayısı sıfır. |
 | **13 · Çok sekmeli çalışma** | Dikey listede görünen sekme işlem görür. Gruplar ve yan yana çalışma tutarlı kalır. | 30 sekmede kaydır, grupla, panel değiştir ve arka planı uyut. Yanlış sekme kapanmaz, görünür panel uyumaz. |
 | **14 · Denetimler ve sürüm** | Site tercihleri uygulanır, ekran okuyucu komutları çalışır, sürüm ölçümleri tekrarlanabilir. | İki test sitesinde izin ve silme sonuçlarını, klavye akışını ve aynı makinedeki performans farkını göster. |
+
+**26 Aralık uygulama sonucu** · Faz 12, 13 ve 14 sırayla uygulandı. Ana test koşularında 346, 352 ve 359 test geçti. Her fazda ayrı çalıştırılan üç test de geçti. Windows canlı denemelerinde motorun 24 izin kararı kaydedildi. Gerçek cihaz erişimi, NVDA ve uzak CI sonuçları açık. Sürüm onayı verilmedi.
 
 **Önerilen sıra**
 
@@ -24,7 +26,7 @@ Plan öncesinde OxiBrowser kasasındaki **83 Markdown notu ve 1 Canvas** okundu.
 | İki geçici profil, gerçek `about:sync-import` yönlendirmesi | Kaynakta iki sekme vardı. Hedef başarı bildirdi. Bellekte, kayıtta ve yeniden açılışta yalnız `about:sync` kaldı. | 12C’de içe aktarma işlemini yeniden açılışa kadar sına. |
 | Dikey liste hesabı, 30 sekme, 102 px liste yüksekliği, 68 px kaydırma | İlk görünür satırın indeksi 2. Çizimin kullandığı eşleme sekme 1’i, kapatma hesabı sekme 3’ü seçti. | 13A’da aynı satır verisini çizim, tıklama ve erişilebilirlik için kullan. |
 
-Son iki deneme proje kütüphanesiyle, pencere açmadan yapıldı. Diğer bulgular kod incelemesine dayanıyor. Aşağıdaki kutular önerilen işleri gösterir.
+Son iki deneme proje kütüphanesiyle, pencere açmadan yapıldı. Diğer bulgular kod incelemesine dayanıyor. İşaretli kutular uygulanan işleri gösterir. Açık kutularda canlı doğrulama bekleyen adımlar var.
 
 **Mimari yaklaşım**
 
@@ -36,9 +38,9 @@ Sekme ve profil kararlarını `src/browser.rs` ile ilgili Rust modüllerinde tut
 
 `src/ui.rs` içindeki `with_new_window_req_handler` yalnız URL’yi kuyruğa alıyor. `drain_pending_new_tabs` normal sekme açıyor. İndirme başlangıcı ve bitişi doğrudan profil kayıtlarına gidiyor.
 
-- [ ] `src/browser.rs` ve `tests/pentest_security.rs` içinde normal ve gizli sekmeden aynı anda alt sekme açan, kaynak kapanınca da sonucu kontrol eden testler ekle.
-- [ ] `queue_new_tab` ile hedef URL’yi, kaynak sekme kimliğini ve açıldığı andaki gizlilik durumunu birlikte taşı. `new_tab_with_options` çağrısında bu durumu kullan.
-- [ ] İndirme başlangıcı ve bitişini aynı işleme bağla. Gizli indirme bilgisini yalnız bellekte tut. Aynı URL’den gelen normal indirme kendi durumunu korusun.
+- [x] `src/browser.rs` ve `tests/pentest_security.rs` içinde normal ve gizli sekmeden aynı anda alt sekme açan, kaynak kapanınca da sonucu kontrol eden testler ekle.
+- [x] `queue_new_tab` ile hedef URL’yi, kaynak sekme kimliğini ve açıldığı andaki gizlilik durumunu birlikte taşı. `new_tab_with_options` çağrısında bu durumu kullan.
+- [x] İndirme başlangıcı ve bitişini aynı işleme bağla. Gizli indirme bilgisini yalnız bellekte tut. Aynı URL’den gelen normal indirme kendi durumunu korusun.
 
 **Kabul ölçütü**
 
@@ -48,9 +50,9 @@ Kullanıcının kaydettiği dosya yerinde kalır. Gizli işleme özgü URL ve yo
 
 `ProfileStore::save` doğrudan yazıyor, `save_background` ayrı bir kuyruk kullanıyor. Pencere kapanırken `flush` hatası günlüğe yazılıyor. Faz 4C raporundaki okunamayan kasa kayıtlarının sessizce atlanması da `VaultLocker::list_entries` içinde sürüyor.
 
-- [ ] `src/hw_accel.rs` ve `src/browser.rs` testlerinde geciktirilmiş bir yazma, araya giren ayar değişikliği, yazma hatası ve yeniden deneme sırasını kur.
-- [ ] Profil kayıtlarını mevcut `AsyncProfileWriter` üzerinden sıraya al. Kullanıcı kaydettiğinde veya pencereyi kapattığında son yazma işleminin sonucunu bekle. `src/ui.rs` üzerinden “Kaydedilemedi” uyarısını ve “Yeniden dene” düğmesini göster.
-- [ ] `src/vault_locker.rs` içinde okunamayan kayıtları say. `src/browser.rs` içindeki `vault_html` uyarıda yalnızca bu sayıyı göstersin. Okunamayan kaydı değiştirme veya silme.
+- [x] `src/hw_accel.rs` ve `src/browser.rs` testlerinde geciktirilmiş bir yazma, araya giren ayar değişikliği, yazma hatası ve yeniden deneme sırasını kur.
+- [x] Profil kayıtlarını mevcut `AsyncProfileWriter` üzerinden sıraya al. Kullanıcı kaydettiğinde veya pencereyi kapattığında son yazma işleminin sonucunu bekle. `src/ui.rs` üzerinden “Kaydedilemedi” uyarısını ve “Yeniden dene” düğmesini göster.
+- [x] `src/vault_locker.rs` içinde okunamayan kayıtları say. `src/browser.rs` içindeki `vault_html` uyarıda yalnızca bu sayıyı göstersin. Okunamayan kaydı değiştirme veya silme.
 
 **Kabul ölçütü**
 
@@ -60,9 +62,9 @@ Kullanıcının kaydettiği dosya yerinde kalır. Gizli işleme özgü URL ve yo
 
 `src/browser.rs` içinde `merge_profile_data` içe aktarılan sekmeleri profil verisine yazıyor. Ardından `plan_navigation` içindeki `persist_session` açık sekmeleri kaydedince içe aktarılan liste kayboluyor. `sync_html` ekranı parolaların taşınacağını söylüyor. Dışa aktarma kodu parolaları yedekten çıkarıyor.
 
-- [ ] `src/browser.rs` testlerinde iki ayrı `TempProfileGuard` kullan. Kaynakta `https://study.example/one` ve `https://study.example/two` açık, ikincisi etkin olsun. Hedefte `about:sync` ve bir normal sekme aç. İçe aktarma yolunu kullanıcı arayüzünün çağırdığı `plan_navigation` üzerinden çalıştır.
-- [ ] Önizlemede eklenecek ve atlanacak kayıt sayılarını göster. “Sekmeleri de aç” seçilirse mevcut sekmeleri koru, seçilen normal sekmeleri yeni kimliklerle canlı listeye ekle. Aynı yedeği tekrar seçtiğinde zaten eklenen sekmeleri çoğaltma. Parolaların taşınmadığını açıkça yaz.
-- [ ] `export_sync_snapshot` için mevcut `src/crypto.rs` içindeki `write_file_atomic` yardımcısını kullan. Sürüm ve bütünlük kontrolü geçmeden hedefi değiştirme. Canlı liste ve etkin sekme eşleştikten sonra kaydet ve `src/ui.rs` içindeki `sync_webviews` ile yenile.
+- [x] `src/browser.rs` testlerinde iki ayrı `TempProfileGuard` kullan. Kaynakta `https://study.example/one` ve `https://study.example/two` açık, ikincisi etkin olsun. Hedefte `about:sync` ve bir normal sekme aç. İçe aktarma yolunu kullanıcı arayüzünün çağırdığı `plan_navigation` üzerinden çalıştır.
+- [x] Önizlemede eklenecek ve atlanacak kayıt sayılarını göster. “Sekmeleri de aç” seçilirse mevcut sekmeleri koru, seçilen normal sekmeleri yeni kimliklerle canlı listeye ekle. Aynı yedeği tekrar seçtiğinde zaten eklenen sekmeleri çoğaltma. Parolaların taşınmadığını açıkça yaz.
+- [x] `export_sync_snapshot` için mevcut `src/crypto.rs` içindeki `write_file_atomic` yardımcısını kullan. Sürüm ve bütünlük kontrolü geçmeden hedefi değiştirme. Canlı liste ve etkin sekme eşleştikten sonra kaydet ve `src/ui.rs` içindeki `sync_webviews` ile yenile.
 
 **Kabul ölçütü**
 
@@ -78,9 +80,9 @@ Kullanıcının kaydettiği dosya yerinde kalır. Gizli işleme özgü URL ve yo
 
 `src/tab_groups.rs` içindeki `compute_vertical_tab_slots` ekran dışında kalan satırları eliyor ve asıl indeksleri koruyor. `src/ui.rs` içindeki `draw_vertical_sidebar` ise kalan satırları görünür listenin başından eşliyor.
 
-- [ ] `src/tab_groups.rs` testlerine yukarıdaki 68 px örneğini ekle. Ayrıca daraltılmış bir grubun ardından listenin sonuna kaydırmayı ve pencereyi büyütmeyi dene.
-- [ ] Her satır için `slot.index → visible[slot.index] → tab.id` eşlemesini tek yerde üret. Çizim, üzerine gelme, seçme, ses, orta tık ve kapatma aynı satırı kullansın. Kaydırmayı içerik yüksekliği ile görünüm yüksekliği arasındaki farkla sınırla.
-- [ ] `src/ui.rs` içindeki `sync_a11y_tree` için yatay ve dikey yerleşimden gerçek sekme kimliği ve konumu aktar. Daraltılan grubun yeniden açılabilen bir başlığı olsun.
+- [x] `src/tab_groups.rs` testlerine yukarıdaki 68 px örneğini ekle. Ayrıca daraltılmış bir grubun ardından listenin sonuna kaydırmayı ve pencereyi büyütmeyi dene.
+- [x] Her satır için `slot.index → visible[slot.index] → tab.id` eşlemesini tek yerde üret. Çizim, üzerine gelme, seçme, ses, orta tık ve kapatma aynı satırı kullansın. Kaydırmayı içerik yüksekliği ile görünüm yüksekliği arasındaki farkla sınırla.
+- [x] `src/ui.rs` içindeki `sync_a11y_tree` için yatay ve dikey yerleşimden gerçek sekme kimliği ve konumu aktar. Daraltılan grubun yeniden açılabilen bir başlığı olsun.
 
 **Kabul ölçütü**
 
@@ -90,9 +92,9 @@ Kullanıcının kaydettiği dosya yerinde kalır. Gizli işleme özgü URL ve yo
 
 `group_active_tab` atanmamış sekme için yeni grup oluşturuyor. `Tab.group_id` kaydedilebiliyor ancak `TabGroupRegistry` boş başlıyor. Tek başına grup numarası adı, rengi veya daraltma durumunu geri getirmiyor.
 
-- [ ] `src/browser.rs` ve `src/tab_groups.rs` içinde üç normal sekme, bir gizli sekme, yalnız eski alanları içeren profil ve karşılığı olmayan grup kimliğiyle geri yükleme testleri yaz.
-- [ ] `src/command_palette.rs` ve `src/ui.rs` üzerinden gruba ekleme, gruptan çıkarma, adlandırma ve renk seçme işlemlerini sun. Üyelik için sekmenin `group_id` alanını kullan. Grup başlığı ve özelliklerini `ProfileData` içinde geriye uyumlu, varsayılanı boş bir listede sakla.
-- [ ] Yalnızca en az bir normal sekme içeren grupları kaydet. Gizli üyeleri dışarıda bırak. Açılışta üyelikleri yeniden kur, eksik gruba işaret eden sekmeyi bağımsız aç. 12C’deki içe aktarmada çakışan grup kimliklerini de eşle. Eski yedekleri kendi sürümlerinin veri biçimiyle doğrula.
+- [x] `src/browser.rs` ve `src/tab_groups.rs` içinde üç normal sekme, bir gizli sekme, yalnız eski alanları içeren profil ve karşılığı olmayan grup kimliğiyle geri yükleme testleri yaz.
+- [x] `src/command_palette.rs` ve `src/ui.rs` üzerinden gruba ekleme, gruptan çıkarma, adlandırma ve renk seçme işlemlerini sun. Üyelik için sekmenin `group_id` alanını kullan. Grup başlığı ve özelliklerini `ProfileData` içinde geriye uyumlu, varsayılanı boş bir listede sakla.
+- [x] Yalnızca en az bir normal sekme içeren grupları kaydet. Gizli üyeleri dışarıda bırak. Açılışta üyelikleri yeniden kur, eksik gruba işaret eden sekmeyi bağımsız aç. 12C’deki içe aktarmada çakışan grup kimliklerini de eşle. Eski yedekleri kendi sürümlerinin veri biçimiyle doğrula.
 
 **Kabul ölçütü**
 
@@ -102,9 +104,9 @@ Kullanıcının kaydettiği dosya yerinde kalır. Gizli işleme özgü URL ve yo
 
 `pending_webview_focus` yalnızca bir doğru/yanlış değeri taşıyor. `sync_webviews` iki paneli gösterirken `sleep_tabs` tek etkin sekme üzerinden karar veriyor.
 
-- [ ] `src/tab_groups.rs` içinde iki görünür sekme ile odaktaki paneli birlikte temsil et. `src/ui.rs` içindeki `drain_pending_webview_focus` çağrısına kaynak sekme kimliğini taşı. Kapanmış veya görünmeyen sekmeden gelen gecikmiş odağı yok say.
-- [ ] Üçüncü sekme seçildiğinde odaktaki paneli değiştir. `src/hw_accel.rs` içindeki otomatik ve elle uyutma kararlarında iki görünür paneli de koru. Sabitlenmiş veya yüklenen sekmeler için mevcut kuralları sürdür.
-- [ ] A ve B’yi yan yana aç, B’ye tıkla, C’yi seç, arka planı uyut, `F11` ve `Esc` kullan, C’yi kapat. Aynı akışı HTML5 tam ekran ve dar pencereyle tekrarla.
+- [x] `src/tab_groups.rs` içinde iki görünür sekme ile odaktaki paneli birlikte temsil et. `src/ui.rs` içindeki `drain_pending_webview_focus` çağrısına kaynak sekme kimliğini taşı. Kapanmış veya görünmeyen sekmeden gelen gecikmiş odağı yok say.
+- [x] Üçüncü sekme seçildiğinde odaktaki paneli değiştir. `src/hw_accel.rs` içindeki otomatik ve elle uyutma kararlarında iki görünür paneli de koru. Sabitlenmiş veya yüklenen sekmeler için mevcut kuralları sürdür.
+- [x] A ve B’yi yan yana aç, B’ye tıkla, C’yi seç, arka planı uyut, `F11` ve `Esc` kullan, C’yi kapat. Aynı akışı HTML5 tam ekran ve dar pencereyle tekrarla.
 
 **Kabul ölçütü**
 
@@ -120,8 +122,8 @@ Bu üç akışı açık ve koyu temada tekrarla. Faz 10’daki sabit sekme sın�
 
 `delete_cookies_for_domain` profil listesini değiştiriyor. Çerez ekranı her açılışta listeyi WebView’dan yeniden alıyor. `about:permissions` kararları kaydediyor. Mevcut `tests/site_compat_regression.rs` testi ayar kaydını ve sayfayı denetliyor. Gerçek izin isteğindeki davranış henüz doğrulanmadı.
 
-- [ ] `src/cookies.rs`, `src/browser.rs` ve `src/ui.rs` içinde alan adına göre silmeyi hedef WebView’ın çerez deposuna uygula. İzleyici temizliğindeki `delete_cookie` yaklaşımını kullan. Sonucu yeniden oku ve yalnız başarıyla silinenleri say. Kısmi hatayı açıkça göster.
-- [ ] `src/site_security.rs` kararlarını Windows’ta WebView2’nin izin isteğiyle eşleştir. Desteklenmeyen motor veya izin türünde yönetimin sisteme ait olduğunu göster. Gizli oturumda verilen geçici kararı normal profile yazma.
+- [x] `src/cookies.rs`, `src/browser.rs` ve `src/ui.rs` içinde alan adına göre silmeyi hedef WebView’ın çerez deposuna uygula. İzleyici temizliğindeki `delete_cookie` yaklaşımını kullan. Sonucu yeniden oku ve yalnız başarıyla silinenleri say. Kısmi hatayı açıkça göster.
+- [x] `src/site_security.rs` kararlarını Windows’ta WebView2’nin izin isteğiyle eşleştir. Desteklenmeyen motor veya izin türünde yönetimin sisteme ait olduğunu göster. Gizli oturumda verilen geçici kararı normal profile yazma.
 - [ ] İki kontrollü test sitesinde kamera, mikrofon, bildirim ve konum için “Sor”, “İzin ver” ve “Engelle” kararlarını dene. Sonra sıfırla. Motor kararını ve işletim sistemi kaynaklı engeli ayrı kaydet.
 
 **Kabul ölçütü**
@@ -132,9 +134,9 @@ A sitesinin çerezleri silindikten sonra ekranı ve uygulamayı yeniden aç. A�
 
 `src/a11y.rs` erişilebilirlik ağacını oluşturuyor. `src/ui.rs` içindeki `OxiA11yActionHandler::do_action` boş. Faz 2A raporunda bahsedilen uzun adreslerde `draw_toolbar` imleci hâlâ sağ kenarda sınırlıyor.
 
-- [ ] `src/a11y.rs` testlerinde düğmeler için `Click`, sekmeler için `Focus` ve adres çubuğu için `SetValue` desteğini denetle. İstekleri pencere olay döngüsüne ilet. 13A’daki geçerli kimlikleri ve mevcut komut işleyicilerini kullan.
-- [ ] `src/chrome_menu.rs`, `src/command_palette.rs` ve `src/ui.rs` içinde ok tuşları, Enter ve Esc için görünür odağı koru. Esc menüyü kapatınca odak menüyü açan denetime dönsün.
-- [ ] `src/url_input.rs` ve `draw_toolbar` içinde odaklı uzun adresi imleçle birlikte yatay kaydır. Metin, seçim ve imleç aynı başlangıç noktasını kullansın. Türkçe karakterleri, AltGr ve Home/End’i dene.
+- [x] `src/a11y.rs` testlerinde düğmeler için `Click`, sekmeler için `Focus` ve adres çubuğu için `SetValue` desteğini denetle. İstekleri pencere olay döngüsüne ilet. 13A’daki geçerli kimlikleri ve mevcut komut işleyicilerini kullan.
+- [x] `src/chrome_menu.rs`, `src/command_palette.rs` ve `src/ui.rs` içinde ok tuşları, Enter ve Esc için görünür odağı koru. Esc menüyü kapatınca odak menüyü açan denetime dönsün.
+- [x] `src/url_input.rs` ve `draw_toolbar` içinde odaklı uzun adresi imleçle birlikte yatay kaydır. Metin, seçim ve imleç aynı başlangıç noktasını kullansın. Türkçe karakterleri, AltGr ve Home/End’i dene.
 
 **Kabul ölçütü**
 
@@ -142,8 +144,8 @@ Windows’ta NVDA ile fare kullanmadan yeni sekme aç, uzun adresi düzenle, pal
 
 ### 14C · Sürüm kararını tekrarlanabilir ölçümlere bağla
 
-- [ ] `scripts/smoke_sites.ps1` içinde yalnız başlığa bakarak başarı verme. Beklenen siteyi ve sayfaya özgü içerik işaretini doğrula. Zaman aşımını, yanlış sayfayı ve doğrulanamayan içeriği raporla. Bir deneme başarısızsa betik sıfırdan farklı kodla çıksın.
-- [ ] `scripts/bench_startup_memory.ps1` içinde pencerenin açıldığını ve gerçek sekme sayısını doğrula. Aynı makine, WebView2 sürümü ve temiz profil koşullarında başlangıç ve aday derlemeleri için beşer tur ölç. 1, 3, 5 ve 10 sekmede kabuk ile WebView2 belleğini ayrı kaydet.
+- [x] `scripts/smoke_sites.ps1` içinde yalnız başlığa bakarak başarı verme. Beklenen siteyi ve sayfaya özgü içerik işaretini doğrula. Zaman aşımını, yanlış sayfayı ve doğrulanamayan içeriği raporla. Bir deneme başarısızsa betik sıfırdan farklı kodla çıksın.
+- [x] `scripts/bench_startup_memory.ps1` içinde pencerenin açıldığını ve gerçek sekme sayısını doğrula. Aynı makine, WebView2 sürümü ve temiz profil koşullarında başlangıç ve aday derlemeleri için beşer tur ölç. 1, 3, 5 ve 10 sekmede kabuk ile WebView2 belleğini ayrı kaydet.
 - [ ] `.github/workflows/ci.yml` içinde mevcut üç işletim sisteminde kilit dosyasıyla testleri ve hedef kontrolünü çalıştır. Rust 1.89 için ayrı derleme kontrolü ekle. `Cargo.toml` ile `README.md` arasındaki 1.89 / 1.75 ve README içindeki 59 / 54 güvenlik testi farklarını doğrulanmış sonuçlara göre düzelt. `CHANGELOG.md` dosyasına teslim edilen işlevleri, faz raporlarına geçen, başarısız ve atlanan denemeleri yaz.
 
 **Kabul ölçütü**

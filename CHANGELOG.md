@@ -2,6 +2,15 @@
 
 Bu projedeki tüm önemli değişiklikler bu dosyada belgelenir. Biçim [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) yaklaşımını ve [Semantic Versioning](https://semver.org/lang/tr/) sürümleme düzenini izler.
 
+## [Yayımlanmadı] - Faz 12–14
+
+- **Profil ve gizlilik.** Alt pencereler ve indirmeler kaynak sekmenin gizlilik durumunu koruyor. Kayıt hatasında kapanış duruyor ve yeniden deneme sunuluyor. Parola kasası okunamayan girişleri sayıyor.
+- **Yedekleme.** Yerel JSON yedeği önizlenebiliyor. İçe aktarma sırasında açık sekmeler korunuyor, normal sekmeler ve gruplar eklenebiliyor. Parolalar yedeğe dahil edilmiyor.
+- **Sekmeler.** Dikey görünümde çizim, tıklama ve erişilebilirlik ağacı aynı satırları kullanıyor. Gruplar kalıcı. Komut paletinden ad, renk ve üyelik düzenlenebiliyor. Bölünmüş görünüm odaktaki paneli izliyor ve iki paneli de uyutma dışında tutuyor.
+- **Erişilebilirlik.** AccessKit üzerinden düğme, sekme ve adres çubuğu işlemleri eklendi. F10 menüyü açıyor. Uzun adresler imleci izliyor.
+- **Site tercihleri.** WebView2 kamera, mikrofon, bildirim ve konum kurallarını uyguluyor. Alan adıyla silme işleminden sonra çerez deposu yeniden okunuyor.
+- **Doğrulama.** Windows betikleri gerçek sekme sayısını, belge adresini ve içeriği denetliyor. CI kilitli bağımlılıkları kullanıyor ve Rust 1.89 ile derleme kontrolü içeriyor.
+
 ## [0.2.0] - 2026-12-25
 
 ### Eklendi (Faz 11)

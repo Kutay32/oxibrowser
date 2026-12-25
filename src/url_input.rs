@@ -201,8 +201,33 @@ impl UrlInputState {
     }
 }
 
+/// Return the first visible character index and a slice ending at a UTF-8
+/// boundary. Text, selection and caret all use this same origin.
+pub fn address_view(text: &str, cursor: usize, width: f32, measure: impl Fn(&str) -> f32) -> (usize, &str) {
+    let mut offsets: Vec<_> = text.char_indices().map(|(i, _)| i).collect();
+    offsets.push(text.len());
+    let cursor = cursor.min(offsets.len() - 1);
+    let start = offsets[..cursor].partition_point(|&i| measure(&text[i..offsets[cursor]]) > width);
+    let end = cursor + offsets[cursor+1..].partition_point(|&i| measure(&text[offsets[start]..i]) <= width);
+    (start, &text[offsets[start]..offsets[end]])
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_unicode_address_tracks_home_end_and_selection() {
+        let text = "https://örnek.com/ışık?q=İstanbul@1";
+        let len = text.chars().count();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let view = |cursor| super::address_view(text, cursor, 8.0 * scale, |s| s.chars().count() as f32 * scale);
+            assert_eq!(view(0), (0, "https://"));
+            let (start, visible) = view(len);
+            assert_eq!(visible, "tanbul@1");
+            assert_eq!(start + visible.chars().count(), len);
+            let (mid, visible) = view(18);
+            assert!(mid <= 18 && mid + visible.chars().count() >= 18);
+        }
+    }
     use super::*;
 
     #[test]

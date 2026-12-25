@@ -56,6 +56,48 @@ pub enum PermissionDecision {
     Block,
 }
 
+#[cfg(windows)]
+pub fn install_permission_handler(
+    view: &wry::WebView,
+    browser: std::sync::Weak<std::sync::Mutex<crate::browser::Browser>>,
+    private: bool,
+) -> windows::core::Result<()> {
+    use webview2_com::{Microsoft::Web::WebView2::Win32::*, PermissionRequestedEventHandler};
+    use windows::core::{Interface, PWSTR};
+    use wry::WebViewExtWindows;
+    let mut token = 0;
+    // WebView2 owns the callback and invokes it on the UI thread. Release the
+    // browser lock before calling COM again to permit reentrant messages.
+    unsafe {
+        view.webview().add_PermissionRequested(&PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()); };
+            let mut raw = COREWEBVIEW2_PERMISSION_KIND::default();
+            args.PermissionKind(&mut raw)?;
+            let kind = match raw {
+                COREWEBVIEW2_PERMISSION_KIND_CAMERA => PermissionKind::Camera,
+                COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => PermissionKind::Microphone,
+                COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => PermissionKind::Notifications,
+                COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => PermissionKind::Geolocation,
+                _ => return Ok(()),
+            };
+            let mut uri = PWSTR::null();
+            args.Uri(&mut uri)?;
+            let url = webview2_com::take_pwstr(uri);
+            let decision = browser.upgrade().and_then(|b| b.try_lock().ok()
+                .map(|b| b.permission_for_request(&url, kind, private))).unwrap_or(PermissionDecision::Block);
+            if let Ok(options) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                options.SetSavesInProfile(false)?;
+            }
+            let state = match decision {
+                PermissionDecision::Allow => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                PermissionDecision::Block => COREWEBVIEW2_PERMISSION_STATE_DENY,
+                PermissionDecision::Ask => COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+            };
+            args.SetState(state)
+        })), &mut token)
+    }
+}
+
 impl PermissionDecision {
     pub fn key(&self) -> &'static str {
         match self {

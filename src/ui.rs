@@ -94,7 +94,8 @@ impl BrowserUI {
 
     pub fn run(&mut self) -> Result<(), String> {
         let event_loop =
-            EventLoop::new().map_err(|e| format!("Event loop oluşturulamadı: {}", e))?;
+            EventLoop::<accesskit::ActionRequest>::with_user_event().build()
+                .map_err(|e| format!("Event loop oluşturulamadı: {}", e))?;
 
         let (profile_dir, hw_profile, dns_provider, ubol_enabled, cookie_policy, initial_exts) = self
             .browser
@@ -265,7 +266,11 @@ impl BrowserUI {
             fullscreen: FullscreenState::default(),
             tab_drag: None,
             a11y_adapter: None,
+            a11y_proxy: event_loop.create_proxy(),
+            menu_focused: false,
             a11y_snapshot: Arc::new(Mutex::new(crate::a11y::ChromeA11ySnapshot {
+                scale: 1.0,
+                menu_focused: false,
                 window_title: "OxiBrowser".to_string(),
                 url_value: String::new(),
                 url_focused: false,
@@ -395,6 +400,8 @@ struct BrowserApp {
     fullscreen: FullscreenState,
     tab_drag: Option<TabDragState>,
     a11y_adapter: Option<accesskit_winit::Adapter>,
+    a11y_proxy: winit::event_loop::EventLoopProxy<accesskit::ActionRequest>,
+    menu_focused: bool,
     a11y_snapshot: Arc<Mutex<crate::a11y::ChromeA11ySnapshot>>,
 }
 
@@ -409,10 +416,12 @@ impl accesskit::ActivationHandler for OxiA11yActivationHandler {
     }
 }
 
-struct OxiA11yActionHandler;
+struct OxiA11yActionHandler(winit::event_loop::EventLoopProxy<accesskit::ActionRequest>);
 
 impl accesskit::ActionHandler for OxiA11yActionHandler {
-    fn do_action(&mut self, _request: accesskit::ActionRequest) {}
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        let _ = self.0.send_event(request);
+    }
 }
 
 struct OxiA11yDeactivationHandler;
@@ -638,7 +647,52 @@ impl ChromeLayerLayout {
     }
 }
 
-impl ApplicationHandler for BrowserApp {
+impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
+    fn user_event(&mut self, _: &ActiveEventLoop, request: accesskit::ActionRequest) {
+        use crate::a11y::*;
+        use accesskit::{Action, ActionData};
+        if request.target_tree != accesskit::TreeId::ROOT || self.fullscreen.is_active() { return; }
+        let id = request.target_node.0;
+        self.menu_focused = false;
+        match (id, request.action) {
+            (BTN_BACK_ID, Action::Click) => self.go_back_active(),
+            (BTN_FORWARD_ID, Action::Click) => self.go_forward_active(),
+            (BTN_RELOAD_ID, Action::Click) => self.reload_active(),
+            (BTN_HOME_ID, Action::Click) => {
+                let home = self.lock_browser().profile.data.settings.home_url.clone();
+                self.navigate_active(&home);
+            }
+            (BTN_NEW_TAB_ID, Action::Click) => {
+                let url = self.lock_browser().new_tab_target_url();
+                self.create_tab(&url);
+            }
+            (BTN_MENU_ID, Action::Click) => self.toggle_menu(),
+            (URL_BAR_ID, Action::Focus) => self.focus_url_bar_and_select_all(),
+            (URL_BAR_ID, Action::SetValue) => {
+                let Some(ActionData::Value(value)) = request.data else { return; };
+                if value.len() > 65536 || value.chars().any(char::is_control) { return; }
+                self.focus_url_bar_and_select_all();
+                self.url_input.set_text(value.into_string(), false);
+                let mut b = self.lock_browser();
+                b.url_bar_text = self.url_input.text.clone();
+                b.url_bar_select_all = false;
+            }
+            (_, Action::Click | Action::Focus) if id >= TAB_ID_BASE => {
+                let found = self.a11y_snapshot.lock().ok().and_then(|snap| snap.tabs.iter().find(|t| {
+                    let base = if t.is_group { GROUP_ID_BASE } else { TAB_ID_BASE };
+                    base + u64::from(t.id) == id
+                }).map(|t| (t.id, t.is_group)));
+                match found {
+                    Some((gid, true)) if request.action == Action::Click => self.toggle_group(gid),
+                    Some((tid, false)) => self.switch_to_tab_by_id(tid),
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        self.request_redraw();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -668,7 +722,7 @@ impl ApplicationHandler for BrowserApp {
             OxiA11yActivationHandler {
                 last_snapshot: Arc::clone(&self.a11y_snapshot),
             },
-            OxiA11yActionHandler,
+            OxiA11yActionHandler(self.a11y_proxy.clone()),
             OxiA11yDeactivationHandler,
         );
         self.a11y_adapter = Some(a11y_adapter);
@@ -1637,6 +1691,18 @@ impl ApplicationHandler for BrowserApp {
                     let primary = mods.is_shortcut_primary();
                     let is_alt = mods.alt;
                     let is_shift = mods.shift;
+                    if event.physical_key == PhysicalKey::Code(KeyCode::F10)
+                        || (self.menu_focused && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Enter | KeyCode::Space))) {
+                        self.toggle_menu();
+                        return;
+                    }
+                    if self.menu_focused && event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                        self.menu_focused = false;
+                        self.focus_active_webview();
+                        self.request_redraw();
+                        return;
+                    }
+                    self.menu_focused = false;
                     let printable =
                         extract_printable_text(event.text.as_deref(), &event.logical_key);
 
@@ -2204,12 +2270,14 @@ impl BrowserApp {
             }
         }
         let snapshot = crate::a11y::ChromeA11ySnapshot {
+            scale: self.scale_factor,
+            menu_focused: self.menu_focused,
             window_title: if self.last_window_title.is_empty() {
                 "OxiBrowser".to_string()
             } else {
                 self.last_window_title.clone()
             },
-            url_value: chrome.url_bar_text.clone(),
+            url_value: if chrome.url_bar_focused { chrome.url_bar_text.clone() } else { chrome.url.clone() },
             url_focused: chrome.url_bar_focused,
             url_bounds: (url_x, toolbar_y + 7.0, url_right - url_x, 32.0),
             tabs,
@@ -3141,6 +3209,7 @@ impl BrowserApp {
     }
 
     fn toggle_menu(&mut self) {
+        self.menu_focused = false;
         if self.menu_open {
             self.close_menu_popup(true);
             return;
@@ -3247,7 +3316,7 @@ impl BrowserApp {
         self.menu_surface = surface;
         self.menu_pixmap = pixmap;
         self.menu_open = true;
-        self.hovered_menu_action = None;
+        self.hovered_menu_action = chrome_menu::keyboard_action(None, true);
         self.menu_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
         self.sync_nchittest_geometry();
         crate::win_focus::focus_parent_window(&popup);
@@ -3304,13 +3373,24 @@ impl BrowserApp {
                     self.execute_menu_action(event_loop, action);
                 }
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed
-                    && event.physical_key == PhysicalKey::Code(KeyCode::Escape) =>
-            {
-                log::debug!("Menu popup closed via Escape");
-                self.close_menu_popup(true);
-                self.focus_active_webview();
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Escape) => {
+                        self.close_menu_popup(true);
+                        self.menu_focused = true;
+                        if let Some(w) = &self.window { crate::win_focus::focus_parent_window(w); }
+                        self.request_redraw();
+                    }
+                    PhysicalKey::Code(KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight) => {
+                        let forward = matches!(event.physical_key, PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::ArrowRight));
+                        self.hovered_menu_action = chrome_menu::keyboard_action(self.hovered_menu_action, forward);
+                        self.menu_needs_redraw = true;
+                    }
+                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                        if let Some(action) = self.hovered_menu_action { self.execute_menu_action(event_loop, action); }
+                    }
+                    _ => {}
+                }
             }
             WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
                 log::debug!("Menu popup closed via focus loss / close");
@@ -4187,9 +4267,13 @@ impl BrowserApp {
             }
         }
 
-        builder
+        let view = builder
             .build_as_child(window.as_ref())
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        #[cfg(windows)]
+        crate::site_security::install_permission_handler(&view, Arc::downgrade(&self.ui), incognito)
+            .map_err(|err| format!("WebView2 izin işleyicisi kurulamadı: {err}"))?;
+        Ok(view)
     }
 
     fn update_webview_bounds(&mut self) {
@@ -4203,8 +4287,59 @@ impl BrowserApp {
         }
     }
 
+    fn handle_cookie_page(&mut self, id: u32, input: &str) -> bool {
+        let input = input.trim();
+        let domain = input.strip_prefix("about:delete-cookies-");
+        let clear = input == "about:clear-cookies";
+        if domain.is_none() && !clear && input != "about:cookies" { return false; }
+        let Some(view) = self.webviews.get(&id) else { return true; };
+        let result = (|| {
+            let domain = domain.map(|s| crate::cookies::percent_decode_domain(s)
+                .filter(|d| !d.trim().is_empty()).ok_or("Geçersiz cookie alan adı")).transpose()?;
+            let read = || view.cookies().map_err(|_| "Çerez deposu okunamadı. Silme işlemi doğrulanamadı.");
+            let before = read()?;
+            let describe = |c: &wry::cookie::Cookie<'_>| CookieItem {
+                name: c.name().into(), domain: c.domain().unwrap_or_default().into(),
+                path: c.path().unwrap_or("/").into(), value: String::new(), created_at: 0, expires_at: None,
+            };
+            let mut attempted = Vec::new();
+            let mut count = 0;
+            for cookie in &before {
+                if clear || domain.as_ref().is_some_and(|d| crate::cookies::same_cookie_domain(cookie.domain().unwrap_or_default(), d)) {
+                    count += 1;
+                    if view.delete_cookie(cookie).is_ok() { attempted.push(describe(cookie)); }
+                }
+            }
+            let after = if clear || domain.is_some() { read()? } else { before };
+            let remaining: Vec<_> = after.iter().map(describe).collect();
+            let removed = crate::cookies::verified_removals(&attempted, &remaining);
+            let message = if count > removed {
+                format!("{removed} çerez silindi. {} çerez silinemedi veya doğrulanamadı.", count - removed)
+            } else if clear || domain.is_some() {
+                format!("{removed} çerez silindi.")
+            } else { format!("{} çerez WebView deposundan okundu.", remaining.len()) };
+            Ok::<_, String>((remaining, message))
+        })();
+        let target = {
+            let mut b = self.lock_browser();
+            let previous = b.active_tab_id();
+            if !b.switch_to_tab_id(id) { return true; }
+            let target = b.finish_cookie_page(result);
+            if let Some(prev) = previous.filter(|&p| p != id) {
+                b.switch_to_tab_id(prev);
+                b.persist_session();
+            }
+            target
+        };
+        apply_navigation_target(view, target);
+        self.request_redraw();
+        true
+    }
+
     fn navigate_active(&mut self, input: &str) {
         self.close_omnibox();
+        let active = self.lock_browser().active_tab_id();
+        if active.is_some_and(|id| self.handle_cookie_page(id, input)) { return; }
         let mut maybe_cookies = None;
         let mut wv_purged = 0usize;
         let normalized_preview = input.trim();
@@ -4215,9 +4350,7 @@ impl BrowserApp {
             }
         } else if matches!(
             normalized_preview,
-            "about:cookies"
-                | "about:clear-cookies"
-                | "about:account"
+            "about:account"
                 | "about:profile"
                 | "about:settings"
         ) {
@@ -4230,9 +4363,7 @@ impl BrowserApp {
                     .unwrap_or(false)
             };
             if let Some(wv) = self.active_webview() {
-                if normalized_preview == "about:clear-cookies" {
-                    let _ = wv.clear_all_browsing_data();
-                } else if !is_incognito {
+                if !is_incognito {
                     if let Ok(raw_cookies) = wv.cookies() {
                         maybe_cookies = Some(
                             raw_cookies
@@ -4298,6 +4429,7 @@ impl BrowserApp {
             self.navigate_active(input);
             return;
         }
+        if self.handle_cookie_page(tab_id, input) { return; }
         let target = {
             let mut browser = self.lock_browser();
             let prev_active = browser.active_tab_id();
@@ -4677,6 +4809,8 @@ impl BrowserApp {
     }
 
     fn focus_url_bar_and_select_all(&mut self) {
+        self.menu_focused = false;
+        if let Ok(mut pending) = self.pending_webview_focus.lock() { *pending = None; }
         let url_text = {
             let mut b = self.lock_browser();
             b.focus_url_bar(true);
@@ -4744,6 +4878,7 @@ impl BrowserApp {
                     self.top_chrome_height(), self.current_sidebar_width()).is_none()
                 || self.lock_browser().tab(id).is_none() { return; }
         }
+        self.menu_focused = false;
         self.focus_target = FocusTarget::WebPage;
         self.url_input.anchor = None;
         self.lock_browser().blur_url_bar();
@@ -4981,6 +5116,7 @@ impl BrowserApp {
                 "forward" => self.go_forward_active(),
                 "lock-vault" => self.lock_vault_now(),
                 "fullscreen" => self.toggle_fullscreen(),
+                "menu" => self.toggle_menu(),
                 "exit-fullscreen" => {
                     self.exit_fullscreen();
                 }
@@ -5593,7 +5729,7 @@ impl BrowserApp {
                 self.hovered_close_tab,
                 self.hovered_new_tab,
                 self.hovered_mute_tab,
-                self.hovered_toolbar_btn,
+                if self.menu_focused { Some(ChromeHit::Menu) } else { self.hovered_toolbar_btn },
                 &self.hovered_link_url,
                 self.loading_phase,
                 self.close_hover_alpha,
@@ -6147,6 +6283,7 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
         "forward" => Some("forward"),
         "lock-vault" => Some("lock-vault"),
         "fullscreen" => Some("fullscreen"),
+        "menu" => Some("menu"),
         "exit-fullscreen" => Some("exit-fullscreen"),
         "move-tab-left" => Some("move-tab-left"),
         "move-tab-right" => Some("move-tab-right"),
@@ -6328,6 +6465,8 @@ fn shortcut_forwarder_script() -> &'static str {
       action = 'bookmark';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'h') {
       action = 'history';
+    } else if (e.key === 'F10') {
+      action = 'menu';
     } else if (e.key === 'F11') {
       action = 'fullscreen';
     } else if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -7357,13 +7496,19 @@ fn draw_toolbar(
     let text_y = y + 16.0 * scale;
     let max_text_w = (address_w - 110.0 * scale).max(0.0);
     let font_px = 13.0 * scale;
-    let url_text = fit_text_exact(url_display, 13.0, max_text_w / scale);
+    let (offset, url_text) = if chrome.url_bar_focused {
+        let (offset, view) = crate::url_input::address_view(url_display, chrome.url_cursor_char,
+            (max_text_w - 2.0 * scale).max(0.0), |s| crate::render::measure_ui_text_width(s, font_px));
+        (offset, view.to_string())
+    } else { (0, fit_text_exact(url_display, 13.0, max_text_w / scale)) };
 
     // Selection highlight behind text when focused
     if chrome.url_bar_focused {
         if let Some((sel_start, sel_end)) = chrome.url_selection {
-            let before_sel: String = url_display.chars().take(sel_start).collect();
-            let selected_str: String = url_display
+            let sel_start = sel_start.saturating_sub(offset);
+            let sel_end = sel_end.saturating_sub(offset);
+            let before_sel: String = url_text.chars().take(sel_start).collect();
+            let selected_str: String = url_text
                 .chars()
                 .skip(sel_start)
                 .take(sel_end.saturating_sub(sel_start))
@@ -7401,7 +7546,7 @@ fn draw_toolbar(
 
     // Cursor indicator when focused (accurate cosmic-text width)
     if chrome.url_bar_focused {
-        let before_cursor: String = url_display.chars().take(chrome.url_cursor_char).collect();
+        let before_cursor: String = url_text.chars().take(chrome.url_cursor_char.saturating_sub(offset)).collect();
         let caret_offset =
             crate::render::measure_ui_text_width(&before_cursor, font_px).min(max_text_w);
         crate::render::fill_solid_rect(
