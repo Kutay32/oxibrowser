@@ -20,6 +20,7 @@ const INTERNAL_PAGES: &[(&str, &str)] = &[
     ("Şifreler", "about:passwords"),
     ("Cookie'ler", "about:cookies"),
     ("Ayarlar", "about:settings"),
+    ("Chrome/Edge'den İçe Aktar", "about:import"),
     ("Profil", "about:profile"),
 ];
 

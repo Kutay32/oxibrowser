@@ -345,6 +345,7 @@ fn title_for_url(url: &str) -> String {
         "about:devtools" => "DevTools".to_string(),
         "about:profile" => "Profil".to_string(),
         "about:search-engines" => "Arama Motorları".to_string(),
+        "about:import" => "İçe Aktar".to_string(),
         "about:import-bookmarks" => "İçe Aktar".to_string(),
         "about:security" => "Güvenlik ve TLS".to_string(),
         "about:shield" => "OxiShield — Gizlilik Kalkanı".to_string(),
@@ -394,6 +395,7 @@ pub struct Browser {
     pub autofill: crate::autofill::AutofillConsentManager,
     pub vault_locker: crate::vault_locker::VaultLocker,
     pub vault_ui_feedback: Option<(bool, String)>,
+    pub import_ui_feedback: Option<(bool, String)>,
     pub vault_search_query: String,
     pub vault_generated_password: String,
     pub shield: crate::shield::PrivacyShield,
@@ -435,6 +437,7 @@ impl Browser {
             autofill: crate::autofill::AutofillConsentManager::new(),
             vault_locker,
             vault_ui_feedback: None,
+            import_ui_feedback: None,
             vault_search_query: String::new(),
             vault_generated_password: String::new(),
             shield: crate::shield::PrivacyShield::new(),
@@ -926,6 +929,31 @@ impl Browser {
             return NavigationTarget::Html {
                 html: self.about_page_html("about:profile"),
                 url: "about:profile".to_string(),
+            };
+        }
+
+        if url.starts_with("about:import-history-")
+            || url.starts_with("about:import-bookmarks-")
+            || url.starts_with("about:import-all-")
+        {
+            let profiles = crate::chrome_import::detect_chromium_profiles();
+            let feedback = self.handle_import_action_with_profiles(&url, &profiles);
+            self.import_ui_feedback = Some(feedback.clone());
+            self.status_message = feedback.1;
+            self.current_url = "about:import".to_string();
+            self.url_bar_text = self.current_url.clone();
+            self.url_bar_focused = false;
+            self.url_bar_select_all = false;
+            self.find_bar_active = false;
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = false;
+                tab.url = "about:import".to_string();
+                tab.title = title_for_url("about:import");
+            }
+            self.persist_session();
+            return NavigationTarget::Html {
+                html: self.about_page_html("about:import"),
+                url: "about:import".to_string(),
             };
         }
 
@@ -1770,19 +1798,32 @@ impl Browser {
     }
 
     pub fn import_bookmarks_from_chrome_json(&mut self, json: &str) -> Result<usize, String> {
+        self.import_bookmarks_from_chrome_json_with_stats(json)
+            .map(|(added, _)| added)
+    }
+
+    pub fn import_bookmarks_from_chrome_json_with_stats(
+        &mut self,
+        json: &str,
+    ) -> Result<(usize, usize), String> {
         let value: serde_json::Value =
             serde_json::from_str(json).map_err(|e| format!("Chrome Bookmarks JSON bozuk: {e}"))?;
         let mut collected = Vec::new();
+        let mut skipped_unsafe = 0usize;
         if let Some(roots) = value.get("roots").and_then(|r| r.as_object()) {
             for root in roots.values() {
-                Self::collect_chrome_bookmark_nodes(root, &mut collected);
+                Self::collect_chrome_bookmark_nodes(root, &mut collected, &mut skipped_unsafe);
             }
         }
-        let added = self.add_imported_bookmarks(collected);
-        Ok(added)
+        let (added, skipped_dup) = self.add_imported_bookmarks_with_stats(collected);
+        Ok((added, skipped_unsafe + skipped_dup))
     }
 
-    fn collect_chrome_bookmark_nodes(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+    fn collect_chrome_bookmark_nodes(
+        node: &serde_json::Value,
+        out: &mut Vec<(String, String)>,
+        skipped_unsafe: &mut usize,
+    ) {
         if node.get("type").and_then(|t| t.as_str()) == Some("url") {
             if let Some(url) = node.get("url").and_then(|u| u.as_str()) {
                 let title = node
@@ -1792,12 +1833,14 @@ impl Browser {
                     .to_string();
                 if url.starts_with("http://") || url.starts_with("https://") {
                     out.push((title, url.to_string()));
+                } else {
+                    *skipped_unsafe += 1;
                 }
             }
         }
         if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
             for child in children {
-                Self::collect_chrome_bookmark_nodes(child, out);
+                Self::collect_chrome_bookmark_nodes(child, out, skipped_unsafe);
             }
         }
     }
@@ -1824,7 +1867,12 @@ impl Browser {
     }
 
     fn add_imported_bookmarks(&mut self, items: Vec<(String, String)>) -> usize {
+        self.add_imported_bookmarks_with_stats(items).0
+    }
+
+    fn add_imported_bookmarks_with_stats(&mut self, items: Vec<(String, String)>) -> (usize, usize) {
         let mut added = 0;
+        let mut skipped = 0;
         let ts = now_secs();
         for (title, url) in items {
             if !self.profile.data.bookmarks.iter().any(|b| b.url == url) {
@@ -1834,12 +1882,112 @@ impl Browser {
                     created_at: ts,
                 });
                 added += 1;
+            } else {
+                skipped += 1;
             }
         }
         if added > 0 {
             let _ = self.profile.save();
         }
-        added
+        (added, skipped)
+    }
+
+    pub fn import_chrome_bookmarks_from_profile(
+        &mut self,
+        profile_dir: &std::path::Path,
+    ) -> Result<(usize, usize), String> {
+        let path = profile_dir.join("Bookmarks");
+        if !path.is_file() {
+            return Err(format!("Yer imleri dosyası bulunamadı: {}", path.display()));
+        }
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Bookmarks dosyası okunamadı: {e}"))?;
+        self.import_bookmarks_from_chrome_json_with_stats(&content)
+    }
+
+    pub fn import_chrome_history_from_profile(
+        &mut self,
+        profile_dir: &std::path::Path,
+    ) -> Result<(usize, usize), String> {
+        let history_path = profile_dir.join("History");
+        let (added, skipped) = crate::chrome_import::import_chrome_history_from_path(
+            &history_path,
+            &mut self.profile.data.history,
+        )?;
+        if added > 0 {
+            let _ = self.profile.save();
+        }
+        Ok((added, skipped))
+    }
+
+    pub fn handle_import_action_with_profiles(
+        &mut self,
+        url: &str,
+        profiles: &[crate::chrome_import::BrowserProfile],
+    ) -> (bool, String) {
+        use crate::chrome_import::{parse_import_action_url, ImportActionKind, ImportStats};
+
+        let Some((kind, idx)) = parse_import_action_url(url) else {
+            return (false, "Geçersiz içe aktarma komutu.".to_string());
+        };
+        let Some(profile) = profiles.get(idx) else {
+            return (false, "Geçersiz veya kapsam dışı profil indeksi.".to_string());
+        };
+
+        let mut stats = ImportStats {
+            browser: profile.browser.to_string(),
+            profile_name: profile.display_name.clone(),
+            ..Default::default()
+        };
+
+        match kind {
+            ImportActionKind::History => match self.import_chrome_history_from_profile(&profile.path) {
+                Ok((added, skipped)) => {
+                    stats.history_added = added;
+                    stats.history_skipped = skipped;
+                    (true, stats.summary_message(kind))
+                }
+                Err(err) => (false, err),
+            },
+            ImportActionKind::Bookmarks => {
+                match self.import_chrome_bookmarks_from_profile(&profile.path) {
+                    Ok((added, skipped)) => {
+                        stats.bookmarks_added = added;
+                        stats.bookmarks_skipped = skipped;
+                        (true, stats.summary_message(kind))
+                    }
+                    Err(err) => (false, err),
+                }
+            }
+            ImportActionKind::All => {
+                let hist_res = self.import_chrome_history_from_profile(&profile.path);
+                let bm_res = self.import_chrome_bookmarks_from_profile(&profile.path);
+                match (hist_res, bm_res) {
+                    (Ok((ha, hs)), Ok((ba, bs))) => {
+                        stats.history_added = ha;
+                        stats.history_skipped = hs;
+                        stats.bookmarks_added = ba;
+                        stats.bookmarks_skipped = bs;
+                        (true, stats.summary_message(kind))
+                    }
+                    (Ok((ha, hs)), Err(e)) => (
+                        true,
+                        format!(
+                            "{} — {}: {} geçmiş aktarıldı ({} atlandı); yer imleri atlandı ({e}).",
+                            profile.browser, profile.display_name, ha, hs
+                        ),
+                    ),
+                    (Err(e), Ok((ba, bs))) => (
+                        true,
+                        format!(
+                            "{} — {}: {} yer imi aktarıldı ({} atlandı); geçmiş atlandı ({e}).",
+                            profile.browser, profile.display_name, ba, bs
+                        ),
+                    ),
+                    (Err(e_h), Err(e_b)) => (false, format!("{e_h} | {e_b}")),
+                }
+            }
+        }
     }
 
     pub fn set_find_query(&mut self, query: String) {
@@ -2007,6 +2155,7 @@ impl Browser {
             "about:welcome" => self.welcome_html(),
             "about:profile" => self.profile_html(),
             "about:search-engines" => self.search_engines_html(),
+            "about:import" => self.import_html(),
             "about:import-bookmarks" => self.import_bookmarks_html(),
             "about:security" => self.security_html(),
             "about:shield" => self.shield_html(),
@@ -2822,6 +2971,15 @@ document.addEventListener('click', function (e) {
             "Varsayılan arama motorunu seçin",
             &items,
         )
+    }
+
+    fn import_html(&self) -> String {
+        let profiles = crate::chrome_import::detect_chromium_profiles();
+        let feedback = self
+            .import_ui_feedback
+            .as_ref()
+            .map(|(ok, msg)| (*ok, msg.as_str()));
+        crate::chrome_import::import_page_html(&profiles, feedback, Self::internal_nav_script())
     }
 
     fn import_bookmarks_html(&self) -> String {

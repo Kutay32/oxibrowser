@@ -3,6 +3,7 @@
 pub mod autofill;
 pub mod autofill_banner;
 pub mod browser;
+pub mod chrome_import;
 pub mod chrome_menu;
 pub mod cookies;
 pub mod crypto;
