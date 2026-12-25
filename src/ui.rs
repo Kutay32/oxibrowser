@@ -109,6 +109,7 @@ impl BrowserUI {
 
         let webview_data_dir = profile_dir.join("webview2-data");
         let _ = crate::dns::apply_doh_to_webview_local_state(&webview_data_dir, dns_provider);
+        let _ = crate::tracker_guard::apply_privacy_prefs_to_webview(&webview_data_dir, true);
         let launch_hw_args = crate::hw_accel::build_browser_launch_args(hw_profile, dns_provider);
         let active_extensions_dir =
             crate::adblock::sync_active_extensions_dir(&profile_dir, ubol_enabled);
@@ -278,6 +279,8 @@ struct BrowserIpcMessage {
     text: Option<String>,
     active: Option<usize>,
     total: Option<usize>,
+    blocked_requests: Option<u64>,
+    blocked_cookies: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1794,10 +1797,11 @@ impl BrowserApp {
 
         let init_script = if adblock_enabled {
             format!(
-                "{}\n{}\n{}",
+                "{}\n{}\n{}\n{}",
                 password_capture_script(),
                 shortcut_forwarder_script(),
-                crate::adblock::cosmetic_adblock_script()
+                crate::adblock::cosmetic_adblock_script(),
+                crate::tracker_guard::tracker_guard_script(true)
             )
         } else {
             format!(
@@ -1939,6 +1943,20 @@ impl BrowserApp {
                         if authorized {
                             if let Ok(mut flag) = pick_dl_for_ipc.lock() {
                                 *flag = true;
+                            }
+                        }
+                    }
+                    "tracker-blocked" => {
+                        if let Ok(mut browser) = browser_for_ipc.lock() {
+                            let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                            if crate::tracker_guard::is_authorized_tracker_ipc(&source_url, tab_url) {
+                                let reqs = crate::tracker_guard::clamp_tracker_tick(
+                                    message.blocked_requests.unwrap_or(0),
+                                );
+                                let cookies = crate::tracker_guard::clamp_tracker_tick(
+                                    message.blocked_cookies.unwrap_or(0),
+                                );
+                                browser.shield.record_tracker_tick(tab_id, reqs, cookies);
                             }
                         }
                     }

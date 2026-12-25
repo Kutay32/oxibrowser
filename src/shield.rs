@@ -93,6 +93,21 @@ fn builtin_blocklist() -> &'static HashSet<&'static str> {
             "triplelift.com",
             "yieldmo.com",
             "zemanta.com",
+            // Faz 8B additional curated tracker / telemetry / pixel domains
+            "sentry.io",
+            "browser-intake-datadoghq.com",
+            "bam.nr-data.net",
+            "px.ads.linkedin.com",
+            "snap.licdn.com",
+            "sc-static.net",
+            "tr.facebook.com",
+            "pixel.facebook.com",
+            "pagead2.googlesyndication.com",
+            "stats.g.doubleclick.net",
+            "log.pinterest.com",
+            "trk.pinterest.com",
+            "events.reddit.com",
+            "alb.reddit.com",
         ]
         .into_iter()
         .collect()
@@ -113,6 +128,8 @@ pub struct PrivacyShield {
     pub enabled: bool,
     pub https_only: bool,
     pub total_blocked: u64,
+    pub subresource_blocked: u64,
+    pub js_tracker_cookies_blocked: u64,
     pub per_tab_blocked: HashMap<u32, u32>,
     pub custom_blocked: HashSet<String>,
     pub allowlist: HashSet<String>,
@@ -130,6 +147,8 @@ impl PrivacyShield {
             enabled: true,
             https_only: false,
             total_blocked: 0,
+            subresource_blocked: 0,
+            js_tracker_cookies_blocked: 0,
             per_tab_blocked: HashMap::new(),
             custom_blocked: HashSet::new(),
             allowlist: HashSet::new(),
@@ -208,6 +227,19 @@ impl PrivacyShield {
     fn record_block(&mut self, tab_id: u32) {
         self.total_blocked = self.total_blocked.saturating_add(1);
         *self.per_tab_blocked.entry(tab_id).or_insert(0) += 1;
+    }
+
+    pub fn record_tracker_tick(&mut self, tab_id: u32, reqs: u64, cookies: u64) {
+        self.subresource_blocked = self.subresource_blocked.saturating_add(reqs);
+        self.js_tracker_cookies_blocked = self.js_tracker_cookies_blocked.saturating_add(cookies);
+        let delta = reqs.saturating_add(cookies);
+        if delta == 0 {
+            return;
+        }
+        self.total_blocked = self.total_blocked.saturating_add(delta);
+        let entry = self.per_tab_blocked.entry(tab_id).or_insert(0);
+        let delta_u32 = u32::try_from(delta).unwrap_or(u32::MAX);
+        *entry = entry.saturating_add(delta_u32);
     }
 
     /// Navigasyon kararını değerlendirir.
@@ -418,5 +450,57 @@ mod tests {
             shield.evaluate_navigation(5, "https://good.com@ads.doubleclick.net:443/x"),
             NavigationDecision::Block { host, .. } if host == "ads.doubleclick.net"
         ));
+    }
+
+    #[test]
+    fn faz8b_extra_tracker_domains_are_blocked() {
+        let shield = PrivacyShield::new();
+        for domain in [
+            "sentry.io",
+            "o123.ingest.sentry.io",
+            "browser-intake-datadoghq.com",
+            "bam.nr-data.net",
+            "px.ads.linkedin.com",
+            "snap.licdn.com",
+            "sc-static.net",
+            "tr.facebook.com",
+            "pixel.facebook.com",
+            "pagead2.googlesyndication.com",
+            "stats.g.doubleclick.net",
+            "log.pinterest.com",
+            "trk.pinterest.com",
+            "events.reddit.com",
+            "alb.reddit.com",
+        ] {
+            assert!(
+                shield.is_blocked_host(domain),
+                "expected {domain} to be blocked"
+            );
+        }
+        assert!(!shield.is_blocked_host("notsentry.io"));
+        assert!(!shield.is_blocked_host("reddit.com"));
+        assert!(!shield.is_blocked_host("linkedin.com"));
+    }
+
+    #[test]
+    fn record_tracker_tick_updates_all_counters_with_saturation() {
+        let mut shield = PrivacyShield::new();
+        shield.record_tracker_tick(7, 3, 2);
+        assert_eq!(shield.subresource_blocked, 3);
+        assert_eq!(shield.js_tracker_cookies_blocked, 2);
+        assert_eq!(shield.total_blocked, 5);
+        assert_eq!(shield.blocked_for_tab(7), 5);
+
+        // Zero tick is a no-op and creates no per-tab entry.
+        shield.record_tracker_tick(9, 0, 0);
+        assert_eq!(shield.total_blocked, 5);
+        assert!(!shield.per_tab_blocked.contains_key(&9));
+
+        // Saturation protects against overflow.
+        shield.record_tracker_tick(7, u64::MAX, 4);
+        assert_eq!(shield.subresource_blocked, u64::MAX);
+        assert_eq!(shield.js_tracker_cookies_blocked, 6);
+        assert_eq!(shield.total_blocked, u64::MAX);
+        assert_eq!(shield.blocked_for_tab(7), u32::MAX);
     }
 }

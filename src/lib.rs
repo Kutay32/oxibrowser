@@ -25,6 +25,7 @@ pub mod platform;
 pub mod render;
 pub mod shield;
 pub mod style;
+pub mod tracker_guard;
 pub mod types;
 pub mod ui;
 pub mod url_bar;
