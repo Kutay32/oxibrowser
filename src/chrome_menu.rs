@@ -26,7 +26,11 @@ const ZOOM_CARD_Y: f32 = TOOLS_LABEL_Y + 18.0;
 const ZOOM_CARD_H: f32 = 38.0;
 const SNAP_ROW_Y: f32 = ZOOM_CARD_Y + ZOOM_CARD_H + 6.0;
 const SNAP_ROW_H: f32 = 30.0;
-const GROUP2_Y: f32 = SNAP_ROW_Y + SNAP_ROW_H + 6.0;
+const VIEW_ROW_Y: f32 = SNAP_ROW_Y + SNAP_ROW_H + 6.0;
+const VIEW_ROW_H: f32 = 30.0;
+const PALETTE_ROW_Y: f32 = VIEW_ROW_Y + VIEW_ROW_H + 6.0;
+const PALETTE_ROW_H: f32 = 30.0;
+const GROUP2_Y: f32 = PALETTE_ROW_Y + PALETTE_ROW_H + 6.0;
 const GROUP2_H: f32 = 5.0 * ROW_H;
 const FOOTER_DIVIDER_Y: f32 = GROUP2_Y + GROUP2_H + 8.0;
 const FOOTER_Y: f32 = FOOTER_DIVIDER_Y + 4.0;
@@ -57,6 +61,10 @@ pub enum MenuAction {
     Fullscreen,
     SnapLeft,
     SnapRight,
+    ToggleTheme,
+    ToggleVerticalTabs,
+    ToggleSplitView,
+    CommandPalette,
     Find,
     Security,
     Shield,
@@ -74,6 +82,10 @@ pub struct MenuPopupState {
     pub user_signed_in: bool,
     pub zoom_percent: u16,
     pub bookmarks_bar_open: bool,
+    pub theme_mode: crate::theme::ThemeMode,
+    pub vertical_tabs: bool,
+    pub split_view_active: bool,
+    pub active_download_count: usize,
     pub hovered: Option<MenuAction>,
 }
 
@@ -206,6 +218,38 @@ pub fn popup_hit_rects() -> Vec<MenuHitRect> {
         h: SNAP_ROW_H,
     });
 
+    // Görünüm hızlı satırı (Tema + Dikey sekmeler)
+    rects.push(MenuHitRect {
+        action: MenuAction::ToggleTheme,
+        x: PAD_X,
+        y: VIEW_ROW_Y,
+        w: snap_w,
+        h: VIEW_ROW_H,
+    });
+    rects.push(MenuHitRect {
+        action: MenuAction::ToggleVerticalTabs,
+        x: PAD_X + snap_w + snap_gap,
+        y: VIEW_ROW_Y,
+        w: snap_w,
+        h: VIEW_ROW_H,
+    });
+
+    // Bölünmüş görünüm + Komut paleti satırı
+    rects.push(MenuHitRect {
+        action: MenuAction::ToggleSplitView,
+        x: PAD_X,
+        y: PALETTE_ROW_Y,
+        w: snap_w,
+        h: PALETTE_ROW_H,
+    });
+    rects.push(MenuHitRect {
+        action: MenuAction::CommandPalette,
+        x: PAD_X + snap_w + snap_gap,
+        y: PALETTE_ROW_Y,
+        w: snap_w,
+        h: PALETTE_ROW_H,
+    });
+
     // Grup 2 (Bul, Güvenlik, Kalkan, Performans, Çerezler)
     for (i, &(action, _, _, _, _)) in GROUP2_ROWS.iter().enumerate() {
         rects.push(MenuHitRect {
@@ -251,7 +295,17 @@ fn color_from_rgb_u32(rgb: u32) -> Color {
     )
 }
 
-fn draw_card(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32, scale: f32) {
+#[allow(clippy::too_many_arguments)]
+fn draw_card(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    scale: f32,
+    palette: &crate::theme::ThemePalette,
+) {
     fill_rounded_rect(
         pixmap,
         x * scale,
@@ -259,7 +313,7 @@ fn draw_card(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32, s
         w * scale,
         h * scale,
         radius * scale,
-        Color::new(255, 255, 255, 255),
+        palette.popup_card_bg,
     );
     stroke_rounded_rect(
         pixmap,
@@ -269,10 +323,11 @@ fn draw_card(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32, s
         h * scale,
         radius * scale,
         1.0 * scale,
-        Color::new(224, 227, 231, 255),
+        palette.popup_border,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_row_icon_and_text(
     pixmap: &mut Pixmap,
     y: f32,
@@ -283,10 +338,11 @@ fn draw_row_icon_and_text(
     is_hover: bool,
     toggle_pill: Option<bool>,
     scale: f32,
+    palette: &crate::theme::ThemePalette,
 ) {
-    let icon_color = Color::new(68, 71, 70, 255);
-    let text_color = Color::new(31, 31, 31, 255);
-    let muted_color = Color::new(95, 99, 104, 255);
+    let icon_color = palette.icon_default;
+    let text_color = palette.text_primary;
+    let muted_color = palette.text_muted;
 
     if is_hover {
         fill_rounded_rect(
@@ -296,7 +352,7 @@ fn draw_row_icon_and_text(
             (CARD_W - 8.0) * scale,
             (ROW_H - 6.0) * scale,
             8.0 * scale,
-            Color::new(236, 240, 246, 255),
+            palette.popup_hover_bg,
         );
     }
 
@@ -334,17 +390,9 @@ fn draw_row_icon_and_text(
         let pill_x = PAD_X + CARD_W - 12.0 - pill_w;
         let pill_y = y + (ROW_H - pill_h) * 0.5;
         let (bg, fg, txt) = if enabled {
-            (
-                Color::new(211, 227, 253, 255),
-                Color::new(26, 115, 232, 255),
-                "Açık",
-            )
+            (palette.accent_soft, palette.accent, "Açık")
         } else {
-            (
-                Color::new(238, 240, 244, 255),
-                Color::new(95, 99, 104, 255),
-                "Kapalı",
-            )
+            (palette.popup_hover_bg, muted_color, "Kapalı")
         };
         fill_rounded_rect(
             pixmap,
@@ -395,12 +443,13 @@ pub fn draw_popup_menu(
     height: u32,
     state: &MenuPopupState,
     scale: f32,
+    palette: &crate::theme::ThemePalette,
 ) {
-    let bg_surface = Color::new(243, 245, 248, 255);
-    let border_outer = Color::new(212, 216, 222, 255);
-    let section_color = Color::new(68, 71, 70, 255);
-    let text_color = Color::new(31, 31, 31, 255);
-    let muted_color = Color::new(95, 99, 104, 255);
+    let bg_surface = palette.popup_bg;
+    let border_outer = palette.popup_border;
+    let section_color = palette.text_secondary;
+    let text_color = palette.text_primary;
+    let muted_color = palette.text_muted;
 
     fill_solid_rect(pixmap, 0.0, 0.0, width as f32, height as f32, bg_surface);
 
@@ -417,9 +466,9 @@ pub fn draw_popup_menu(
             TILE_H * scale,
             11.0 * scale,
             if is_hover {
-                Color::new(228, 236, 248, 255)
+                palette.accent_soft
             } else {
-                Color::new(255, 255, 255, 255)
+                palette.popup_card_bg
             },
         );
         stroke_rounded_rect(
@@ -431,9 +480,9 @@ pub fn draw_popup_menu(
             11.0 * scale,
             1.0 * scale,
             if is_hover {
-                Color::new(168, 199, 250, 255)
+                palette.accent
             } else {
-                Color::new(224, 227, 231, 255)
+                palette.popup_border
             },
         );
         icons::draw_icon(
@@ -467,7 +516,7 @@ pub fn draw_popup_menu(
         section_color,
         TextAlign::Left,
     );
-    draw_card(pixmap, PAD_X, PROFILE_CARD_Y, CARD_W, PROFILE_CARD_H, 12.0, scale);
+    draw_card(pixmap, PAD_X, PROFILE_CARD_Y, CARD_W, PROFILE_CARD_H, 12.0, scale, palette);
     if state.hovered == Some(MenuAction::Profile) {
         fill_rounded_rect(
             pixmap,
@@ -476,7 +525,7 @@ pub fn draw_popup_menu(
             (CARD_W - 8.0) * scale,
             (PROFILE_CARD_H - 8.0) * scale,
             9.0 * scale,
-            Color::new(236, 240, 246, 255),
+            palette.popup_hover_bg,
         );
     }
     let avatar_d = 26.0;
@@ -520,19 +569,9 @@ pub fn draw_popup_menu(
         TextAlign::Left,
     );
     let (pill_txt, pill_bg, pill_fg, pill_w) = if state.user_signed_in {
-        (
-            "Oturum açıldı",
-            Color::new(211, 227, 253, 255),
-            Color::new(26, 115, 232, 255),
-            82.0,
-        )
+        ("Oturum açıldı", palette.accent_soft, palette.accent, 82.0)
     } else {
-        (
-            "Misafir",
-            Color::new(238, 240, 244, 255),
-            muted_color,
-            54.0,
-        )
+        ("Misafir", palette.popup_hover_bg, muted_color, 54.0)
     };
     let pill_h = 20.0;
     let pill_x = PAD_X + CARD_W - 28.0 - pill_w;
@@ -567,23 +606,31 @@ pub fn draw_popup_menu(
 
     // 3. Grup 1 kartı
     let group1_h = GROUP1_H;
-    draw_card(pixmap, PAD_X, GROUP1_Y, CARD_W, group1_h, 12.0, scale);
+    draw_card(pixmap, PAD_X, GROUP1_Y, CARD_W, group1_h, 12.0, scale, palette);
     for (i, &(action, icon_name, label, shortcut, has_chevron)) in GROUP1_ROWS.iter().enumerate() {
         let toggle = if action == MenuAction::BookmarksBarToggle {
             Some(state.bookmarks_bar_open)
         } else {
             None
         };
+        let dynamic_shortcut;
+        let shown_shortcut = if action == MenuAction::Downloads && state.active_download_count > 0 {
+            dynamic_shortcut = format!("{} aktif", state.active_download_count);
+            dynamic_shortcut.as_str()
+        } else {
+            shortcut
+        };
         draw_row_icon_and_text(
             pixmap,
             GROUP1_Y + i as f32 * ROW_H,
             icon_name,
             label,
-            shortcut,
+            shown_shortcut,
             has_chevron,
             state.hovered == Some(action),
             toggle,
             scale,
+            palette,
         );
     }
 
@@ -598,7 +645,7 @@ pub fn draw_popup_menu(
         section_color,
         TextAlign::Left,
     );
-    draw_card(pixmap, PAD_X, ZOOM_CARD_Y, CARD_W, ZOOM_CARD_H, 12.0, scale);
+    draw_card(pixmap, PAD_X, ZOOM_CARD_Y, CARD_W, ZOOM_CARD_H, 12.0, scale, palette);
     icons::draw_icon(
         pixmap,
         "search",
@@ -638,9 +685,9 @@ pub fn draw_popup_menu(
             zoom_btn_h * scale,
             14.0 * scale,
             if hovered {
-                Color::new(218, 224, 234, 255)
+                palette.btn_hover_bg
             } else {
-                Color::new(241, 243, 244, 255)
+                palette.popup_hover_bg
             },
         );
         icons::draw_icon(
@@ -660,7 +707,7 @@ pub fn draw_popup_menu(
             pct_w * scale,
             zoom_btn_h * scale,
             8.0 * scale,
-            Color::new(236, 240, 246, 255),
+            palette.popup_hover_bg,
         );
     }
     crate::render::draw_ui_text(
@@ -674,68 +721,72 @@ pub fn draw_popup_menu(
         TextAlign::Center,
     );
 
-    // 4b. Pencereyi sola / sağa yasla satırı
+    // 4b. Pencereyi sola / sağa yasla, Tema/Dikey sekmeler ve Bölünmüş görünüm/Komut paleti
     let snap_gap = 6.0;
     let snap_w = (CARD_W - snap_gap) * 0.5;
-    for (i, (action, label)) in [
-        (MenuAction::SnapLeft, "Sola yasla"),
-        (MenuAction::SnapRight, "Sağa yasla"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let sx = PAD_X + i as f32 * (snap_w + snap_gap);
-        let hovered = state.hovered == Some(*action);
+    let theme_icon = if palette.is_dark { "dark_mode" } else { "light_mode" };
+    let theme_label = format!("Tema: {}", state.theme_mode.label_tr());
+    let quick_rows: &[(f32, f32, MenuAction, &str, &str, bool)] = &[
+        (PAD_X, SNAP_ROW_Y, MenuAction::SnapLeft, "dock_left", "Sola yasla", false),
+        (PAD_X + snap_w + snap_gap, SNAP_ROW_Y, MenuAction::SnapRight, "dock_right", "Sağa yasla", false),
+        (PAD_X, VIEW_ROW_Y, MenuAction::ToggleTheme, theme_icon, theme_label.as_str(), false),
+        (PAD_X + snap_w + snap_gap, VIEW_ROW_Y, MenuAction::ToggleVerticalTabs, "view_sidebar", "Dikey sekmeler", state.vertical_tabs),
+        (PAD_X, PALETTE_ROW_Y, MenuAction::ToggleSplitView, "splitscreen", "Bölünmüş görünüm", state.split_view_active),
+        (PAD_X + snap_w + snap_gap, PALETTE_ROW_Y, MenuAction::CommandPalette, "bolt", "Komut paleti", false),
+    ];
+    for &(sx, sy, action, icon_name, label, active) in quick_rows {
+        let hovered = state.hovered == Some(action);
         fill_rounded_rect(
             pixmap,
             sx * scale,
-            SNAP_ROW_Y * scale,
+            sy * scale,
             snap_w * scale,
             SNAP_ROW_H * scale,
             9.0 * scale,
-            if hovered {
-                Color::new(228, 236, 248, 255)
+            if hovered || active {
+                palette.accent_soft
             } else {
-                Color::new(255, 255, 255, 255)
+                palette.popup_card_bg
             },
         );
         stroke_rounded_rect(
             pixmap,
             sx * scale,
-            SNAP_ROW_Y * scale,
+            sy * scale,
             snap_w * scale,
             SNAP_ROW_H * scale,
             9.0 * scale,
             1.0 * scale,
-            if hovered {
-                Color::new(168, 199, 250, 255)
+            if hovered || active {
+                palette.accent
             } else {
-                Color::new(224, 227, 231, 255)
+                palette.popup_border
             },
         );
         icons::draw_icon(
             pixmap,
-            if i == 0 { "dock_left" } else { "dock_right" },
-            (sx + 16.0) * scale,
-            (SNAP_ROW_Y + 7.0) * scale,
-            16.0 * scale,
-            section_color,
+            icon_name,
+            (sx + 10.0) * scale,
+            (sy + 7.5) * scale,
+            15.0 * scale,
+            if active { palette.accent } else { section_color },
         );
+        let fitted = fit_text_exact(label, 11.0 * scale, (snap_w - 34.0) * scale);
         crate::render::draw_ui_text(
             pixmap,
-            label,
-            (sx + 36.0) * scale,
-            (SNAP_ROW_Y + 9.0) * scale,
-            (snap_w - 42.0) * scale,
-            11.5 * scale,
-            text_color,
+            &fitted,
+            (sx + 29.0) * scale,
+            (sy + 9.0) * scale,
+            (snap_w - 34.0) * scale,
+            11.0 * scale,
+            if active { palette.accent } else { text_color },
             TextAlign::Left,
         );
     }
 
     // 5. Grup 2 kartı
     let group2_h = GROUP2_H;
-    draw_card(pixmap, PAD_X, GROUP2_Y, CARD_W, group2_h, 12.0, scale);
+    draw_card(pixmap, PAD_X, GROUP2_Y, CARD_W, group2_h, 12.0, scale, palette);
     for (i, &(action, icon_name, label, shortcut, has_chevron)) in GROUP2_ROWS.iter().enumerate() {
         draw_row_icon_and_text(
             pixmap,
@@ -747,6 +798,7 @@ pub fn draw_popup_menu(
             state.hovered == Some(action),
             None,
             scale,
+            palette,
         );
     }
 
@@ -757,7 +809,7 @@ pub fn draw_popup_menu(
         FOOTER_DIVIDER_Y * scale,
         width as f32,
         1.0 * scale,
-        Color::new(220, 224, 229, 255),
+        palette.toolbar_border,
     );
     let footer_w = CARD_W / 3.0;
     for (i, &(action, icon_name, label)) in FOOTER_ITEMS.iter().enumerate() {
@@ -770,7 +822,7 @@ pub fn draw_popup_menu(
                 (footer_w - 4.0) * scale,
                 (FOOTER_H - 4.0) * scale,
                 8.0 * scale,
-                Color::new(228, 232, 238, 255),
+                palette.popup_hover_bg,
             );
         }
         let icon_x = fx + 10.0;
@@ -876,6 +928,7 @@ pub fn hit_test_bookmarks_bar(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_bookmarks_bar(
     pixmap: &mut Pixmap,
     width: u32,
@@ -884,6 +937,7 @@ pub fn draw_bookmarks_bar(
     hovered_url: Option<&str>,
     scale: f32,
     logical_width: f32,
+    palette: &crate::theme::ThemePalette,
 ) {
     fill_solid_rect(
         pixmap,
@@ -891,7 +945,7 @@ pub fn draw_bookmarks_bar(
         bar_y * scale,
         width as f32,
         BOOKMARKS_BAR_HEIGHT * scale,
-        Color::new(255, 255, 255, 255),
+        palette.toolbar_bg,
     );
     fill_solid_rect(
         pixmap,
@@ -899,7 +953,7 @@ pub fn draw_bookmarks_bar(
         (bar_y + BOOKMARKS_BAR_HEIGHT - 1.0) * scale,
         width as f32,
         1.0 * scale,
-        Color::new(218, 220, 224, 255),
+        palette.toolbar_border,
     );
 
     for (label, url, x, y, w, h) in bookmarks_bar_items(bar_y, logical_width, bookmarks) {
@@ -907,19 +961,19 @@ pub fn draw_bookmarks_bar(
         let is_vault = url == "about:vault";
         let bg = if is_vault {
             if is_hover {
-                Color::new(210, 227, 252, 255)
+                palette.btn_hover_bg
             } else {
-                Color::new(232, 240, 254, 255)
+                palette.accent_soft
             }
         } else if is_hover {
-            Color::new(232, 234, 237, 255)
+            palette.popup_hover_bg
         } else {
-            Color::new(255, 255, 255, 255)
+            palette.toolbar_bg
         };
         let fg = if is_vault {
-            Color::new(26, 115, 232, 255)
+            palette.accent
         } else {
-            Color::new(60, 64, 67, 255)
+            palette.text_secondary
         };
         fill_rounded_rect(pixmap, x * scale, y * scale, w * scale, h * scale, 11.0 * scale, bg);
         crate::render::draw_ui_text(
@@ -950,7 +1004,7 @@ mod tests {
     #[test]
     fn popup_hit_rects_do_not_overlap_and_fit_inside_bounds() {
         let rects = popup_hit_rects();
-        assert_eq!(rects.len(), 24);
+        assert_eq!(rects.len(), 28);
         for (i, a) in rects.iter().enumerate() {
             assert!(a.x >= 0.0 && a.y >= 0.0);
             assert!(a.x + a.w <= POPUP_MENU_WIDTH + 0.01);
@@ -984,21 +1038,38 @@ mod tests {
             user_signed_in: true,
             zoom_percent: 100,
             bookmarks_bar_open: true,
+            theme_mode: crate::theme::ThemeMode::Light,
+            vertical_tabs: false,
+            split_view_active: false,
+            active_download_count: 1,
             hovered: Some(MenuAction::History),
         };
+        let light = crate::theme::ThemePalette::light();
         draw_popup_menu(
             &mut pixmap,
             POPUP_MENU_WIDTH as u32,
             POPUP_MENU_HEIGHT as u32,
             &state,
             1.0,
+            &light,
         );
         let non_bg = pixmap
             .pixels()
             .iter()
-            .filter(|p| p.red() != 243 || p.green() != 245 || p.blue() != 248)
+            .filter(|p| p.red() != 248 || p.green() != 250 || p.blue() != 253)
             .count();
         assert!(non_bg > 5000);
+
+        let dark = crate::theme::ThemePalette::dark();
+        draw_popup_menu(
+            &mut pixmap,
+            POPUP_MENU_WIDTH as u32,
+            POPUP_MENU_HEIGHT as u32,
+            &state,
+            1.0,
+            &dark,
+        );
+        assert!(pixmap.pixel(10, 10).unwrap().red() < 80);
     }
 
     #[test]

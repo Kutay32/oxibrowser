@@ -253,6 +253,7 @@ pub fn build_find_script(query: &str, backwards: bool) -> String {
 }
 
 /// Find Bar şeridini verilen `pixmap` üzerine `tiny-skia` ile çizer.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_find_bar(
     pixmap: &mut Pixmap,
     width: u32,
@@ -262,6 +263,7 @@ pub fn draw_find_bar(
     hovered_hit: Option<FindBarHit>,
     scale: f32,
     logical_width: f32,
+    palette: &crate::theme::ThemePalette,
 ) {
     let r = FindBarRects::compute(logical_width, bar_y);
 
@@ -272,7 +274,7 @@ pub fn draw_find_bar(
         r.bar_y * scale,
         width as f32,
         r.bar_h * scale,
-        Color::new(248, 249, 250, 255),
+        palette.toolbar_bg,
     );
     // Üst ayırıcı çizgi
     crate::render::fill_solid_rect(
@@ -281,7 +283,7 @@ pub fn draw_find_bar(
         r.bar_y * scale,
         width as f32,
         1.0 * scale,
-        Color::new(218, 220, 224, 255),
+        palette.toolbar_border,
     );
     // Alt ayırıcı çizgi
     crate::render::fill_solid_rect(
@@ -290,7 +292,7 @@ pub fn draw_find_bar(
         (r.bar_y + r.bar_h - 1.0) * scale,
         width as f32,
         1.0 * scale,
-        Color::new(218, 220, 224, 255),
+        palette.toolbar_border,
     );
 
     // Input kutusu arka planı + kenarlık
@@ -299,9 +301,9 @@ pub fn draw_find_bar(
     let iw = r.input_w * scale;
     let ih = r.input_h * scale;
     let border_color = if focused {
-        Color::new(66, 133, 244, 255)
+        palette.url_bar_focus_border
     } else {
-        Color::new(208, 212, 218, 255)
+        palette.url_bar_border
     };
     fill_rounded_rect(pixmap, ix, iy, iw, ih, 6.0 * scale, border_color);
     let bw = (if focused { 1.5 } else { 1.0 }) * scale;
@@ -312,7 +314,11 @@ pub fn draw_find_bar(
         (iw - bw * 2.0).max(0.0),
         (ih - bw * 2.0).max(0.0),
         (6.0 * scale - bw).max(0.0),
-        Color::new(255, 255, 255, 255),
+        if palette.is_dark {
+            palette.url_bar_bg
+        } else {
+            Color::WHITE
+        },
     );
 
     // Arama metni / yer tutucu / seçim / imleç
@@ -330,7 +336,7 @@ pub fn draw_find_bar(
             text_y,
             max_text_w,
             font_px,
-            Color::new(128, 134, 139, 255),
+            palette.text_muted,
             TextAlign::Left,
         );
     } else {
@@ -352,7 +358,11 @@ pub fn draw_find_bar(
                         text_y - 1.0 * scale,
                         sw,
                         15.0 * scale,
-                        Color::new(174, 203, 250, 180),
+                        if palette.is_dark {
+                            palette.accent_soft
+                        } else {
+                            Color::new(174, 203, 250, 180)
+                        },
                     );
                 }
             }
@@ -364,7 +374,7 @@ pub fn draw_find_bar(
             text_y,
             max_text_w,
             font_px,
-            Color::new(32, 33, 36, 255),
+            palette.text_primary,
             TextAlign::Left,
         );
     }
@@ -379,7 +389,7 @@ pub fn draw_find_bar(
             text_y,
             1.5 * scale,
             14.0 * scale,
-            Color::new(32, 33, 36, 255),
+            palette.text_primary,
         );
     }
 
@@ -387,9 +397,9 @@ pub fn draw_find_bar(
     let status = state.status_label();
     if !status.is_empty() {
         let status_color = if state.total_matches == Some(0) {
-            Color::new(217, 48, 37, 255)
+            palette.danger
         } else {
-            Color::new(95, 99, 104, 255)
+            palette.text_muted
         };
         let label_x = (r.input_x + r.input_w + 8.0) * scale;
         let label_w = ((r.prev_x - 8.0) - (r.input_x + r.input_w + 8.0)).max(0.0) * scale;
@@ -417,6 +427,7 @@ pub fn draw_find_bar(
         "▲",
         hovered_hit == Some(FindBarHit::Prev),
         scale,
+        palette,
     );
     draw_bar_button(
         pixmap,
@@ -427,6 +438,7 @@ pub fn draw_find_bar(
         "▼",
         hovered_hit == Some(FindBarHit::Next),
         scale,
+        palette,
     );
     draw_bar_button(
         pixmap,
@@ -437,9 +449,11 @@ pub fn draw_find_bar(
         "×",
         hovered_hit == Some(FindBarHit::Close),
         scale,
+        palette,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_bar_button(
     pixmap: &mut Pixmap,
     x: f32,
@@ -449,11 +463,12 @@ fn draw_bar_button(
     label: &str,
     hovered: bool,
     scale: f32,
+    palette: &crate::theme::ThemePalette,
 ) {
     let bg = if hovered {
-        Color::new(224, 228, 234, 255)
+        palette.popup_hover_bg
     } else {
-        Color::new(248, 249, 250, 255)
+        palette.toolbar_bg
     };
     fill_rounded_rect(pixmap, x, y, w, h, 4.0 * scale, bg);
     crate::render::draw_ui_text(
@@ -463,7 +478,7 @@ fn draw_bar_button(
         y + 5.5 * scale,
         w,
         12.0 * scale,
-        Color::new(60, 64, 67, 255),
+        palette.text_secondary,
         TextAlign::Center,
     );
 }
