@@ -2,7 +2,7 @@
 name = "oxibrowser"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/Kutay32/oxibrowser"
 description = "Rust shell ve native WebView motoru ile Chrome-benzeri web tarayıcısı - OxiBrowser"
@@ -48,9 +48,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # JavaScript - devre dışı (boa_engine uyumluluk sorunu)
 # boa_engine = "0.18"
 
-# Text & Fonts
-ab_glyph = "0.2"
-fontdb = "0.16"
+# Text & Fonts (HarfRust shaping + Swash rasterization)
+cosmic-text = "0.19"
 
 # Logging
 log = "0.4"
