@@ -19,4 +19,5 @@ pub mod types;
 pub mod ui;
 pub mod url_bar;
 pub mod url_input;
+pub mod vault_locker;
 pub mod win_focus;

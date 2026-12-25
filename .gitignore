@@ -29,5 +29,6 @@ __pycache__/
 .env
 *.local
 vault.key
+vault.json
 profile.json
 profile-sync.json

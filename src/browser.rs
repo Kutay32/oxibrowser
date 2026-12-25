@@ -275,6 +275,7 @@ fn title_for_url(url: &str) -> String {
         "about:bookmarks" => "Yer İmleri".to_string(),
         "about:settings" => "Ayarlar".to_string(),
         "about:passwords" => "Şifreler".to_string(),
+        "about:vault" => "OxiVault — Şifre Kasası".to_string(),
         "about:cookies" => "Cookie'ler".to_string(),
         "about:sync" => "Sync".to_string(),
         "about:extensions" => "Uzantılar".to_string(),
@@ -326,6 +327,10 @@ pub struct Browser {
     pub last_find_query: String,
     pub find_bar_active: bool,
     pub autofill: crate::autofill::AutofillConsentManager,
+    pub vault_locker: crate::vault_locker::VaultLocker,
+    pub vault_ui_feedback: Option<(bool, String)>,
+    pub vault_search_query: String,
+    pub vault_generated_password: String,
 }
 
 impl Browser {
@@ -334,6 +339,7 @@ impl Browser {
     }
 
     pub fn with_profile(profile: ProfileStore) -> Self {
+        let vault_locker = crate::vault_locker::VaultLocker::load_for_profile(&profile.path);
         Self {
             tabs: Vec::new(),
             active_tab: 0,
@@ -357,6 +363,10 @@ impl Browser {
             last_find_query: String::new(),
             find_bar_active: false,
             autofill: crate::autofill::AutofillConsentManager::new(),
+            vault_locker,
+            vault_ui_feedback: None,
+            vault_search_query: String::new(),
+            vault_generated_password: String::new(),
         }
     }
 
@@ -1126,22 +1136,211 @@ impl Browser {
         let Some(origin) = Self::origin_for_url(url) else {
             return Vec::new();
         };
-        self.profile
-            .data
-            .passwords
-            .iter()
-            .filter(|item| item.origin == origin)
-            .filter_map(|item| {
-                let aad = VaultCipher::credential_aad(&item.origin, &item.username);
-                let (plain, _) = self.profile.vault.decrypt_or_legacy(&item.password, &aad).ok()?;
-                Some(PasswordCredential {
+        let mut out: Vec<PasswordCredential> = Vec::new();
+        let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+        // Kasa yalnızca açıkken eşleşen Login kayıtlarını döndürür (öncelikli kaynak).
+        if self.vault_locker.is_unlocked() {
+            for entry in self.vault_locker.credentials_for_origin(&origin) {
+                let key = (entry.origin.clone(), entry.username.clone());
+                if seen.insert(key) {
+                    out.push(PasswordCredential {
+                        origin: entry.origin.clone(),
+                        username: entry.username.clone(),
+                        password: entry.password.clone(),
+                        updated_at: entry.updated_at,
+                    });
+                }
+            }
+        }
+
+        // Eski profil şifreleriyle (origin, username) tekilleştirerek birleştir.
+        for item in &self.profile.data.passwords {
+            if item.origin != origin {
+                continue;
+            }
+            let key = (item.origin.clone(), item.username.clone());
+            if seen.contains(&key) {
+                continue;
+            }
+            let aad = VaultCipher::credential_aad(&item.origin, &item.username);
+            if let Ok((plain, _)) = self.profile.vault.decrypt_or_legacy(&item.password, &aad) {
+                seen.insert(key);
+                out.push(PasswordCredential {
                     origin: item.origin.clone(),
                     username: item.username.clone(),
                     password: plain,
                     updated_at: item.updated_at,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        out
+    }
+
+    pub fn vault_locked_for_url(&self, url: &str) -> bool {
+        self.vault_locker.state() == crate::vault_locker::VaultLockState::Locked
+            && Self::origin_for_url(url)
+                .map(|origin| self.vault_locker.has_entries_for_origin(&origin))
+                .unwrap_or(false)
+    }
+
+    pub fn handle_vault_action(
+        &mut self,
+        payload: &crate::vault_locker::VaultActionPayload,
+    ) -> Result<String, String> {
+        use crate::vault_locker::{PasswordGenOptions, VaultCategory, VaultLocker};
+
+        let result: Result<String, String> = match payload.action.as_str() {
+            "init" => {
+                let pw = payload.master_password.as_deref().unwrap_or("");
+                let confirm = payload.confirm.as_deref().unwrap_or("");
+                self.vault_locker
+                    .initialize(pw, confirm)
+                    .map(|_| "OxiVault kasası oluşturuldu ve açıldı.".to_string())
+            }
+            "unlock" => {
+                let pw = payload.master_password.as_deref().unwrap_or("");
+                self.vault_locker
+                    .unlock(pw)
+                    .map(|_| "OxiVault kilidi açıldı.".to_string())
+            }
+            "lock" => {
+                self.vault_locker.lock();
+                self.vault_generated_password.clear();
+                self.vault_search_query.clear();
+                Ok("OxiVault kilitlendi.".to_string())
+            }
+            "add" => {
+                let title = payload.title.as_deref().unwrap_or("");
+                let category = payload
+                    .category
+                    .as_deref()
+                    .map(VaultCategory::from_str_lossy)
+                    .unwrap_or(VaultCategory::Login);
+                let origin = payload.origin.as_deref().unwrap_or("");
+                let username = payload.username.as_deref().unwrap_or("");
+                let password = payload.password.as_deref().unwrap_or("");
+                let notes = payload.notes.as_deref().unwrap_or("");
+                let tags = payload
+                    .tags
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let favorite = payload.favorite.unwrap_or(false);
+                self.vault_locker
+                    .add_entry(title, category, origin, username, password, notes, tags, favorite)
+                    .map(|_| {
+                        self.vault_generated_password.clear();
+                        "Yeni kayıt OxiVault kasasına şifrelenerek eklendi.".to_string()
+                    })
+            }
+            "delete" => {
+                let id = payload.id.as_deref().unwrap_or("");
+                match self.vault_locker.delete_entry(id) {
+                    Ok(true) => Ok("Kayıt kasadan silindi.".to_string()),
+                    Ok(false) => Err("Silinecek kayıt bulunamadı.".to_string()),
+                    Err(e) => Err(e),
+                }
+            }
+            "toggle-fav" => {
+                let id = payload.id.as_deref().unwrap_or("");
+                match self.vault_locker.toggle_favorite(id) {
+                    Ok(true) => Ok("Favori durumu güncellendi.".to_string()),
+                    Ok(false) => Err("Kayıt bulunamadı.".to_string()),
+                    Err(e) => Err(e),
+                }
+            }
+            "search" => {
+                self.vault_search_query = payload.query.as_deref().unwrap_or("").trim().to_string();
+                self.vault_locker.touch_activity();
+                if self.vault_search_query.is_empty() {
+                    Ok("Tüm kayıtlar gösteriliyor.".to_string())
+                } else {
+                    Ok(format!("\"{}\" için arama sonuçları.", self.vault_search_query))
+                }
+            }
+            "generate" => {
+                let opts = PasswordGenOptions {
+                    length: payload.length.unwrap_or(20),
+                    uppercase: payload.uppercase.unwrap_or(true),
+                    lowercase: payload.lowercase.unwrap_or(true),
+                    digits: payload.digits.unwrap_or(true),
+                    symbols: payload.symbols.unwrap_or(true),
+                };
+                match VaultLocker::generate_password(&opts) {
+                    Ok(pw) => {
+                        let strength = VaultLocker::evaluate_password_strength(&pw);
+                        self.vault_generated_password = pw;
+                        self.vault_locker.touch_activity();
+                        Ok(format!(
+                            "Güçlü parola üretildi ({} · {:.0} bit entropi).",
+                            strength.label, strength.entropy_bits
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "migrate-legacy" => {
+                if !self.vault_locker.is_unlocked() {
+                    Err("Aktarım için önce OxiVault kilidini açın.".to_string())
+                } else {
+                    let legacy_items = self.profile.data.passwords.clone();
+                    let mut migrated = 0usize;
+                    for item in legacy_items {
+                        let aad = VaultCipher::credential_aad(&item.origin, &item.username);
+                        let Ok((plain, _)) = self.profile.vault.decrypt_or_legacy(&item.password, &aad) else {
+                            continue;
+                        };
+                        let title = if item.origin.trim().is_empty() {
+                            "Eski Giriş".to_string()
+                        } else {
+                            item.origin.clone()
+                        };
+                        if self
+                            .vault_locker
+                            .add_entry(
+                                &title,
+                                VaultCategory::Login,
+                                &item.origin,
+                                &item.username,
+                                &plain,
+                                "Eski parola kasasından aktarıldı",
+                                vec!["aktarildi".to_string()],
+                                false,
+                            )
+                            .is_ok()
+                        {
+                            migrated += 1;
+                        }
+                    }
+                    Ok(format!("{migrated} eski şifre OxiVault kasasına aktarıldı."))
+                }
+            }
+            "change-master" => {
+                let current_pw = payload.current_password.as_deref().unwrap_or("");
+                let new_pw = payload.master_password.as_deref().unwrap_or("");
+                let confirm = payload.confirm.as_deref().unwrap_or("");
+                self.vault_locker
+                    .change_master_password(current_pw, new_pw, confirm)
+                    .map(|_| "Ana parola güncellendi ve kasa anahtarı yeniden sarıldı.".to_string())
+            }
+            other => Err(format!("Bilinmeyen OxiVault işlemi: {other}")),
+        };
+
+        match &result {
+            Ok(msg) => {
+                self.vault_ui_feedback = Some((true, msg.clone()));
+                self.status_message = msg.clone();
+            }
+            Err(err) => {
+                self.vault_ui_feedback = Some((false, err.clone()));
+                self.status_message = err.clone();
+            }
+        }
+        result
     }
 
     pub fn delete_password_at(&mut self, index: usize) -> bool {
@@ -1494,6 +1693,7 @@ impl Browser {
             "about:bookmarks" => self.bookmarks_html(),
             "about:settings" => self.settings_html(),
             "about:passwords" => self.passwords_html(),
+            "about:vault" => self.vault_html(),
             "about:cookies" => self.cookies_html(),
             "about:sync" => self.sync_html(),
             "about:extensions" => self.extensions_html(),
@@ -1991,7 +2191,7 @@ document.addEventListener('click', function (e) {
         <div class="feature"><h3>Gezinme</h3><p>URL çubuğu, geri/ileri, yenileme, çoklu sekme, zoom, geçmiş ve oturum geri yükleme aktiftir.</p></div>
         <div class="feature"><h3>Güvenlik ve Şifreleme</h3><p>TLS 1.2/1.3 (rustls + ring / WebView2), AES-256-GCM parola kasası (Windows DPAPI), SHA-256 bütünlük doğrulaması. <a href="about:security">Güvenlik ve TLS raporu</a></p></div>
         <div class="feature"><h3>Gizli Mod</h3><p><span class="shortcut">Cmd/Ctrl + Shift + N</span> ile WebView InPrivate/gizli sekme açın. Gizli sekmelerde geçmiş, parola ve oturum diske yazılmaz.</p></div>
-        <div class="feature"><h3>Araçlar</h3><p><a href="about:bookmarks">Yer imleri</a> · <a href="about:downloads">İndirilenler</a> · <a href="about:passwords">Şifreler</a> · <a href="about:cookies">Cookie'ler</a> · <a href="about:sync">Sync</a> · <a href="about:extensions">Uzantılar</a> · <a href="about:devtools">DevTools</a></p></div>
+        <div class="feature"><h3>Araçlar</h3><p><a href="about:vault">OxiVault</a> · <a href="about:bookmarks">Yer imleri</a> · <a href="about:downloads">İndirilenler</a> · <a href="about:passwords">Şifreler</a> · <a href="about:cookies">Cookie'ler</a> · <a href="about:sync">Sync</a> · <a href="about:extensions">Uzantılar</a> · <a href="about:devtools">DevTools</a></p></div>
         <p><a href="about:profile">Profil</a> · <a href="about:settings">Ayarlar</a> · <a href="about:version">Sürüm bilgisi</a> · <a href="https://example.com">İnternet testi (example.com)</a></p>
     </div>
     {script}
@@ -2078,6 +2278,7 @@ document.addEventListener('click', function (e) {
             <li><a href="about:security">Güvenlik, TLS ve Şifreleme</a><small>TLS 1.2/1.3, AES-256-GCM, SHA-256 ve DPAPI öz-testi</small></li>
             <li><a href="about:bookmarks">Yer imleri</a><small>{bookmark_count} kayıtlı yer imi</small></li>
             <li><a href="about:import-bookmarks">Chrome'dan yer imi içe aktar</a><small>Yerel Chrome Bookmarks JSON dosyasını oku</small></li>
+            <li><a href="about:vault">OxiVault — Ana Parolalı Şifre Kasası</a><small>PBKDF2-HMAC-SHA256 + AES-256-GCM kilitlenebilir yerel kasa ({vault_count} kayıt)</small></li>
             <li><a href="about:passwords">Şifre yöneticisi</a><small>{password_count} AES-256-GCM şifreli giriş</small></li>
             <li><a href="about:cookies">Cookie yönetimi</a><small>{cookie_count} WebView cookie kaydı</small></li>
             <li><a href="about:sync">Sync snapshot</a><small>{sync_path} (SHA-256 doğrulamalı)</small></li>
@@ -2095,6 +2296,7 @@ document.addEventListener('click', function (e) {
                 "Kapalı"
             },
             bookmark_count = self.profile.data.bookmarks.len(),
+            vault_count = self.vault_locker.entry_count(),
             password_count = self.profile.data.passwords.len(),
             cookie_count = self.profile.data.cookies.len(),
             sync_path = Self::escape_html(&sync_path.display().to_string()),
@@ -2105,6 +2307,10 @@ document.addEventListener('click', function (e) {
 
     fn passwords_html(&self) -> String {
         let mut items = String::new();
+        items.push_str(&format!(
+            r#"<li style="background:#f0fdfa;border-left:4px solid #0f766e;"><a href="about:vault">🔐 OxiVault Ana Parolalı Şifre Kasasını Aç</a><small>1Password mantığında kilitlenebilir yerel kasa ({vault_count} kayıt · PBKDF2-HMAC-SHA256 + AES-256-GCM).</small></li>"#,
+            vault_count = self.vault_locker.entry_count()
+        ));
         items.push_str(
             r#"<li><strong>Onaylı Otomatik Doldurma</strong><small>Ctrl+Shift+A ile onaylı doldurma — otomatik sessiz doldurma kapalıdır.</small></li>"#,
         );
@@ -2325,6 +2531,364 @@ document.addEventListener('click', function (e) {
         )
     }
 
+    fn vault_html(&self) -> String {
+        use crate::vault_locker::VaultLockState;
+
+        let feedback_html = match &self.vault_ui_feedback {
+            Some((true, msg)) => format!(
+                r#"<div class="banner banner-ok">{}</div>"#,
+                Self::escape_html(msg)
+            ),
+            Some((false, msg)) => format!(
+                r#"<div class="banner banner-err">{}</div>"#,
+                Self::escape_html(msg)
+            ),
+            None => String::new(),
+        };
+
+        let body = match self.vault_locker.state() {
+            VaultLockState::Uninitialized => format!(
+                r#"
+                <div class="lock-card">
+                    <div class="lock-icon">🛡️</div>
+                    <h1>OxiVault</h1>
+                    <p>1Password mantığında yerel, ana parolalı ve <strong>AES-256-GCM</strong> şifreli kasa. Ana parolanız diske asla yazılmaz.</p>
+                    <span class="status-badge status-init">Henüz Kurulmadı</span>
+                    {feedback_html}
+                    <div class="field" style="margin-top:16px;">
+                        <label for="vault-init-pw">Ana Parola (en az 8 karakter)</label>
+                        <input id="vault-init-pw" type="password" autocomplete="new-password" placeholder="Güçlü bir ana parola girin" autofocus>
+                    </div>
+                    <div class="field">
+                        <label for="vault-init-confirm">Ana Parola (Tekrar)</label>
+                        <input id="vault-init-confirm" type="password" autocomplete="new-password" placeholder="Ana parolayı tekrar girin">
+                    </div>
+                    <button id="vault-init-btn" class="btn-primary" style="width:100%;margin-top:6px;">OxiVault Kasasını Oluştur</button>
+                    <p style="margin-top:14px;font-size:12.5px;"><a href="about:passwords">Eski şifre yöneticisine dön</a> · <a href="about:welcome">Ana sayfa</a></p>
+                </div>
+                "#
+            ),
+            VaultLockState::Locked => format!(
+                r#"
+                <div class="lock-card">
+                    <div class="lock-icon">🔒</div>
+                    <h1>OxiVault Kilitli</h1>
+                    <p>Kayıtları görüntülemek ve otomatik doldurmak için ana parolanızı girin.</p>
+                    <div style="margin:10px 0 14px 0;">
+                        <span class="status-badge status-locked">Kilitli</span>
+                        <span class="lock-meta">{count} kayıt</span>
+                    </div>
+                    {feedback_html}
+                    <div class="field">
+                        <label for="vault-unlock-pw">Ana Parola</label>
+                        <input id="vault-unlock-pw" type="password" autocomplete="current-password" placeholder="Ana parola" autofocus>
+                    </div>
+                    <button id="vault-unlock-btn" class="btn-primary" style="width:100%;margin-top:6px;">Kilidi Aç</button>
+                    <p style="margin-top:14px;font-size:12.5px;"><a href="about:welcome">Ana sayfa</a> · <a href="about:security">Güvenlik raporu</a></p>
+                </div>
+                "#,
+                count = self.vault_locker.entry_count()
+            ),
+            VaultLockState::Unlocked => {
+                let entries = self
+                    .vault_locker
+                    .list_entries(&self.vault_search_query)
+                    .unwrap_or_default();
+                let migrate_btn = if !self.profile.data.passwords.is_empty() {
+                    format!(
+                        r#"<button id="vault-migrate-btn" class="btn-secondary">Eski Şifreleri Aktar ({})</button>"#,
+                        self.profile.data.passwords.len()
+                    )
+                } else {
+                    String::new()
+                };
+
+                let gen_val = Self::escape_html(&self.vault_generated_password);
+                let gen_preview = if self.vault_generated_password.is_empty() {
+                    "Üretmek için 🎲 Şifre Üret butonuna tıklayın".to_string()
+                } else {
+                    gen_val.clone()
+                };
+
+                let mut cards_html = String::new();
+                for entry in &entries {
+                    let fav_class = if entry.favorite { " is-fav" } else { "" };
+                    let fav_icon = if entry.favorite { "★" } else { "☆" };
+                    let id_esc = Self::escape_html(&entry.id);
+                    let title_esc = Self::escape_html(&entry.title);
+                    let cat_label = Self::escape_html(entry.category.label());
+                    let origin_esc = Self::escape_html(&entry.origin);
+                    let user_esc = Self::escape_html(&entry.username);
+                    let pw_esc = Self::escape_html(&entry.password);
+                    let masked = "•".repeat(entry.password.chars().count().clamp(8, 24));
+                    let notes_html = if entry.notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            r#"<div class="notes-box">{}</div>"#,
+                            Self::escape_html(&entry.notes)
+                        )
+                    };
+                    let mut tags_html = String::new();
+                    for tag in &entry.tags {
+                        tags_html.push_str(&format!(
+                            r#"<span class="tag-chip">#{}</span>"#,
+                            Self::escape_html(tag)
+                        ));
+                    }
+                    let secret_row = if entry.password.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            r#"<div class="secret-row">
+                                <span class="secret-val" data-secret="{pw_esc}" data-masked="{masked}" data-visible="0">{masked}</span>
+                                <button type="button" class="btn-secondary btn-sm js-toggle-secret">Göster</button>
+                                <button type="button" class="btn-secondary btn-sm js-copy-text" data-copy="{pw_esc}">📋 Kopyala</button>
+                            </div>"#
+                        )
+                    };
+
+                    cards_html.push_str(&format!(
+                        r#"
+                        <article class="entry-card{fav_class}">
+                            <div class="entry-top">
+                                <div>
+                                    <div class="entry-title">{title_esc}<span class="cat-chip">{cat_label}</span></div>
+                                    <div class="entry-meta">{origin_esc}{sep}{user_esc}</div>
+                                    <div>{tags_html}</div>
+                                </div>
+                                <div class="vault-actions">
+                                    <button type="button" class="btn-secondary btn-sm js-toggle-fav" data-id="{id_esc}" title="Favori">{fav_icon}</button>
+                                    <button type="button" class="btn-danger btn-sm js-delete-entry" data-id="{id_esc}">🗑️ Sil</button>
+                                </div>
+                            </div>
+                            {secret_row}
+                            {notes_html}
+                        </article>
+                        "#,
+                        sep = if !entry.origin.is_empty() && !entry.username.is_empty() {
+                            " · "
+                        } else {
+                            ""
+                        },
+                    ));
+                }
+
+                if cards_html.is_empty() {
+                    cards_html.push_str(
+                        r#"<div class="vault-empty">Henüz eşleşen kasa kaydı yok. Yukarıdaki formdan yeni kayıt ekleyebilirsiniz.</div>"#,
+                    );
+                }
+
+                format!(
+                    r#"
+                    <div class="vault-header">
+                        <div class="vault-title-row">
+                            <h1>OxiVault</h1>
+                            <span class="status-badge status-unlocked">Açık</span>
+                            <span class="lock-meta" style="margin:0;">{total} kayıt</span>
+                        </div>
+                        <div class="vault-actions">
+                            {migrate_btn}
+                            <button id="vault-lock-btn" class="btn-danger">🔒 Kilitle (Ctrl+Shift+L)</button>
+                        </div>
+                    </div>
+                    {feedback_html}
+                    <section class="panel">
+                        <h2>Yeni Kayıt Ekle</h2>
+                        <div class="form-grid">
+                            <div class="field">
+                                <label for="vault-title">Başlık *</label>
+                                <input id="vault-title" type="text" placeholder="Örn: GitHub">
+                            </div>
+                            <div class="field">
+                                <label for="vault-category">Kategori</label>
+                                <select id="vault-category">
+                                    <option value="login">Giriş</option>
+                                    <option value="securenote">Güvenli Not</option>
+                                    <option value="card">Kart</option>
+                                    <option value="identity">Kimlik</option>
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label for="vault-origin">URL / Origin</label>
+                                <input id="vault-origin" type="text" placeholder="https://example.com">
+                            </div>
+                            <div class="field">
+                                <label for="vault-username">Kullanıcı Adı / E-posta</label>
+                                <input id="vault-username" type="text" placeholder="kullanici@example.com">
+                            </div>
+                            <div class="field">
+                                <label for="vault-password">Parola</label>
+                                <input id="vault-password" type="password" value="{gen_val}" placeholder="Şifre">
+                            </div>
+                            <div class="field">
+                                <label for="vault-tags">Etiketler (virgülle)</label>
+                                <input id="vault-tags" type="text" placeholder="is, finans, dev">
+                            </div>
+                            <div class="field field-full">
+                                <label for="vault-notes">Notlar</label>
+                                <textarea id="vault-notes" placeholder="Şifreli özel notlar..."></textarea>
+                            </div>
+                        </div>
+                        <div class="gen-bar">
+                            <span class="gen-preview">{gen_preview}</span>
+                            <button id="vault-gen-btn" type="button" class="btn-secondary btn-sm">🎲 Şifre Üret</button>
+                            <button id="vault-add-btn" type="button" class="btn-primary">Kaydı Ekle</button>
+                        </div>
+                        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                            <input id="vault-fav" type="checkbox" style="width:auto;"> Favori olarak işaretle
+                        </label>
+                    </section>
+                    <div class="search-bar">
+                        <input id="vault-search-input" type="text" value="{search_val}" placeholder="Başlık, origin, kullanıcı veya etiket ara...">
+                        <button id="vault-search-btn" type="button" class="btn-secondary">Ara</button>
+                    </div>
+                    <section class="entry-list">{cards_html}</section>
+                    <p style="margin-top:20px;font-size:12.5px;"><a href="about:passwords">Eski şifreler</a> · <a href="about:security">Güvenlik raporu</a> · <a href="about:welcome">Ana sayfa</a></p>
+                    "#,
+                    total = self.vault_locker.entry_count(),
+                    search_val = Self::escape_html(&self.vault_search_query),
+                )
+            }
+        };
+
+        format!(
+            r#"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>OxiVault — Şifre Kasası</title>
+    <style>{css}</style>
+</head>
+<body>
+    <main>{body}</main>
+    {nav_script}
+    {vault_script}
+</body>
+</html>"#,
+            css = crate::page_styles::vault_css(),
+            nav_script = Self::internal_nav_script(),
+            vault_script = Self::vault_script(),
+        )
+    }
+
+    fn vault_script() -> &'static str {
+        r#"<script>
+(function () {
+  function sendVault(payload) {
+    try {
+      window.ipc.postMessage(JSON.stringify({ kind: 'vault-action', payload: payload }));
+    } catch (_) {}
+  }
+  function sendCopy(text) {
+    try {
+      window.ipc.postMessage(JSON.stringify({ kind: 'copy-text', text: text }));
+    } catch (_) {}
+  }
+  function byId(id) { return document.getElementById(id); }
+
+  var initBtn = byId('vault-init-btn');
+  if (initBtn) {
+    initBtn.addEventListener('click', function () {
+      sendVault({
+        action: 'init',
+        master_password: (byId('vault-init-pw') || {}).value || '',
+        confirm: (byId('vault-init-confirm') || {}).value || ''
+      });
+    });
+  }
+
+  var unlockBtn = byId('vault-unlock-btn');
+  var unlockPw = byId('vault-unlock-pw');
+  if (unlockBtn) {
+    var doUnlock = function () {
+      sendVault({
+        action: 'unlock',
+        master_password: unlockPw ? unlockPw.value : ''
+      });
+    };
+    unlockBtn.addEventListener('click', doUnlock);
+    if (unlockPw) {
+      unlockPw.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') doUnlock();
+      });
+    }
+  }
+
+  var lockBtn = byId('vault-lock-btn');
+  if (lockBtn) {
+    lockBtn.addEventListener('click', function () { sendVault({ action: 'lock' }); });
+  }
+
+  var migrateBtn = byId('vault-migrate-btn');
+  if (migrateBtn) {
+    migrateBtn.addEventListener('click', function () { sendVault({ action: 'migrate-legacy' }); });
+  }
+
+  var genBtn = byId('vault-gen-btn');
+  if (genBtn) {
+    genBtn.addEventListener('click', function () {
+      sendVault({ action: 'generate', length: 20, uppercase: true, lowercase: true, digits: true, symbols: true });
+    });
+  }
+
+  var addBtn = byId('vault-add-btn');
+  if (addBtn) {
+    addBtn.addEventListener('click', function () {
+      sendVault({
+        action: 'add',
+        title: (byId('vault-title') || {}).value || '',
+        category: (byId('vault-category') || {}).value || 'login',
+        origin: (byId('vault-origin') || {}).value || '',
+        username: (byId('vault-username') || {}).value || '',
+        password: (byId('vault-password') || {}).value || '',
+        notes: (byId('vault-notes') || {}).value || '',
+        tags: (byId('vault-tags') || {}).value || '',
+        favorite: Boolean((byId('vault-fav') || {}).checked)
+      });
+    });
+  }
+
+  var searchBtn = byId('vault-search-btn');
+  var searchInput = byId('vault-search-input');
+  if (searchBtn) {
+    var doSearch = function () {
+      sendVault({ action: 'search', query: searchInput ? searchInput.value : '' });
+    };
+    searchBtn.addEventListener('click', doSearch);
+    if (searchInput) {
+      searchInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') doSearch();
+      });
+    }
+  }
+
+  document.addEventListener('click', function (e) {
+    var btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn.classList.contains('js-toggle-secret')) {
+      var row = btn.closest('.secret-row');
+      var span = row ? row.querySelector('.secret-val') : null;
+      if (!span) return;
+      var showing = span.getAttribute('data-visible') === '1';
+      span.textContent = showing ? span.getAttribute('data-masked') : span.getAttribute('data-secret');
+      span.setAttribute('data-visible', showing ? '0' : '1');
+      btn.textContent = showing ? 'Göster' : 'Gizle';
+    } else if (btn.classList.contains('js-copy-text')) {
+      sendCopy(btn.getAttribute('data-copy') || '');
+      btn.textContent = '✓ Kopyalandı';
+      setTimeout(function () { btn.textContent = '📋 Kopyala'; }, 1200);
+    } else if (btn.classList.contains('js-toggle-fav')) {
+      sendVault({ action: 'toggle-fav', id: btn.getAttribute('data-id') || '' });
+    } else if (btn.classList.contains('js-delete-entry')) {
+      sendVault({ action: 'delete', id: btn.getAttribute('data-id') || '' });
+    }
+  });
+})();
+</script>"#
+    }
+
     fn security_html(&self) -> String {
         let caps = crypto::security_capabilities();
         let sha_badge = if caps.sha256_self_test_ok {
@@ -2350,6 +2914,7 @@ document.addEventListener('click', function (e) {
             <li><strong>Gizli Mod izolasyonu</strong><small>wry .with_incognito(true) (Windows WebView2 InPrivate), geçmiş/parola/oturum diske yazılmaz.</small></li>
             <li><strong>Sync bütünlüğü</strong><small>SHA-256 zarf doğrulamalı JSON snapshot; parolalar taşınabilir snapshot'a düz metin olarak eklenmez.</small></li>
             <li><strong>Lisans</strong><small>{license} (LICENSE + THIRD_PARTY_NOTICES.md)</small></li>
+            <li><a href="about:vault">OxiVault — Ana Parolalı Şifre Kasası</a><small>PBKDF2-HMAC-SHA256 (120.000 iterasyon) + AES-256-GCM anahtar sarma ve otomatik kilitleme.</small></li>
             <li><a href="https://example.com">Canlı HTTPS testi aç (example.com)</a><small>Yeşil kilit ikonu ve WebView2 TLS el sıkışmasını doğrulayın.</small></li>
             <li><a href="about:welcome">Başlangıç sayfasına dön</a></li>
             "#,
@@ -2932,6 +3497,202 @@ mod tests {
             NavigationTarget::Url(_) => panic!("delete-cookies must return HTML"),
         }
         assert!(browser.profile.data.cookies.is_empty());
+    }
+
+    #[test]
+    fn about_vault_renders_all_three_states() {
+        let g = TempProfileGuard::new("vault_three_states");
+        let mut browser = g.browser();
+        browser.vault_locker = crate::vault_locker::VaultLocker::load_from_path_with_kdf(
+            g.path.with_file_name(crate::vault_locker::VAULT_FILENAME),
+            1_000,
+        );
+
+        match browser.navigation_target_for_url("about:vault") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("OxiVault Kasasını Oluştur"));
+                assert!(html.contains("Henüz Kurulmadı"));
+            }
+            NavigationTarget::Url(_) => panic!("about:vault must return HTML"),
+        }
+
+        browser
+            .handle_vault_action(&crate::vault_locker::VaultActionPayload {
+                action: "init".to_string(),
+                master_password: Some("StrongMaster!99".to_string()),
+                confirm: Some("StrongMaster!99".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        match browser.navigation_target_for_url("about:vault") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("Yeni Kayıt Ekle"));
+                assert!(html.contains("Kilitle (Ctrl+Shift+L)"));
+            }
+            NavigationTarget::Url(_) => panic!("about:vault must return HTML"),
+        }
+
+        browser
+            .handle_vault_action(&crate::vault_locker::VaultActionPayload {
+                action: "lock".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        match browser.navigation_target_for_url("about:vault") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("OxiVault Kilitli"));
+                assert!(html.contains("Kilidi Aç"));
+            }
+            NavigationTarget::Url(_) => panic!("about:vault must return HTML"),
+        }
+    }
+
+    #[test]
+    fn handle_vault_action_full_lifecycle_and_legacy_migration() {
+        let g = TempProfileGuard::new("vault_lifecycle");
+        let mut browser = g.browser();
+        browser.vault_locker = crate::vault_locker::VaultLocker::load_from_path_with_kdf(
+            g.path.with_file_name(crate::vault_locker::VAULT_FILENAME),
+            1_000,
+        );
+        browser.new_tab("about:vault");
+        assert!(browser.save_password_for_url("https://legacy.example/login", "olduser", "OldPass!123"));
+
+        browser
+            .handle_vault_action(&crate::vault_locker::VaultActionPayload {
+                action: "init".to_string(),
+                master_password: Some("VaultPass!2026".to_string()),
+                confirm: Some("VaultPass!2026".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        browser
+            .handle_vault_action(&crate::vault_locker::VaultActionPayload {
+                action: "migrate-legacy".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(browser.vault_locker.entry_count(), 1);
+
+        let gen_msg = browser
+            .handle_vault_action(&crate::vault_locker::VaultActionPayload {
+                action: "generate".to_string(),
+                length: Some(24),
+                uppercase: Some(true),
+                lowercase: Some(true),
+                digits: Some(true),
+                symbols: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(gen_msg.contains("bit entropi"));
+        assert_eq!(browser.vault_generated_password.len(), 24);
+
+        browser
+            .handle_vault_action(&crate::vault_locker::VaultActionPayload {
+                action: "add".to_string(),
+                title: Some("GitHub".to_string()),
+                category: Some("login".to_string()),
+                origin: Some("https://github.com/login".to_string()),
+                username: Some("kutay".to_string()),
+                password: Some("GhSecret!2026".to_string()),
+                notes: Some("kurtarma".to_string()),
+                tags: Some("dev, kod".to_string()),
+                favorite: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(browser.vault_locker.entry_count(), 2);
+
+        browser
+            .handle_vault_action(&crate::vault_locker::VaultActionPayload {
+                action: "lock".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!browser.vault_locker.is_unlocked());
+
+        browser
+            .handle_vault_action(&crate::vault_locker::VaultActionPayload {
+                action: "unlock".to_string(),
+                master_password: Some("VaultPass!2026".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(browser.vault_locker.is_unlocked());
+    }
+
+    #[test]
+    fn locked_vault_hides_credentials_and_sets_locked_flag() {
+        let g = TempProfileGuard::new("vault_locked_creds");
+        let mut browser = g.browser();
+        browser.vault_locker = crate::vault_locker::VaultLocker::load_from_path_with_kdf(
+            g.path.with_file_name(crate::vault_locker::VAULT_FILENAME),
+            1_000,
+        );
+        browser
+            .vault_locker
+            .initialize("SecretMaster!1", "SecretMaster!1")
+            .unwrap();
+        browser
+            .vault_locker
+            .add_entry(
+                "VaultSite",
+                crate::vault_locker::VaultCategory::Login,
+                "https://vault.example/login",
+                "alice",
+                "VaultOnlyPass!9",
+                "",
+                vec![],
+                false,
+            )
+            .unwrap();
+
+        assert!(!browser.vault_locked_for_url("https://vault.example/login"));
+        assert_eq!(browser.credentials_for_url("https://vault.example/login").len(), 1);
+
+        browser.vault_locker.lock();
+        assert!(browser.vault_locked_for_url("https://vault.example/login"));
+        assert!(browser.credentials_for_url("https://vault.example/login").is_empty());
+    }
+
+    #[test]
+    fn about_vault_escapes_xss_in_entry_fields() {
+        let g = TempProfileGuard::new("vault_xss");
+        let mut browser = g.browser();
+        browser.vault_locker = crate::vault_locker::VaultLocker::load_from_path_with_kdf(
+            g.path.with_file_name(crate::vault_locker::VAULT_FILENAME),
+            1_000,
+        );
+        browser
+            .vault_locker
+            .initialize("XssTestPass!1", "XssTestPass!1")
+            .unwrap();
+        browser
+            .vault_locker
+            .add_entry(
+                "<script>alert(1)</script>",
+                crate::vault_locker::VaultCategory::Login,
+                "https://xss.example",
+                "<img src=x onerror=alert(2)>",
+                "pw\"'><script>alert(3)</script>",
+                "<b>not</b><script>alert(4)</script>",
+                vec!["<tag>".to_string()],
+                false,
+            )
+            .unwrap();
+
+        match browser.navigation_target_for_url("about:vault") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(!html.contains("<script>alert(1)</script>"));
+                assert!(!html.contains("<img src=x onerror=alert(2)>"));
+                assert!(!html.contains("<script>alert(3)</script>"));
+                assert!(!html.contains("<script>alert(4)</script>"));
+                assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+            }
+            NavigationTarget::Url(_) => panic!("about:vault must return HTML"),
+        }
     }
 
     fn test_tab(id: u32, url: &str) -> Tab {

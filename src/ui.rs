@@ -35,6 +35,7 @@ enum ChromeHit {
     Bookmark,
     NewTab,
     CloseTab(usize),
+    Vault,
     Profile,
     Menu,
 }
@@ -83,6 +84,7 @@ impl BrowserUI {
             scale_factor: 1.0,
             url_input: crate::url_input::UrlInputState::new(),
             pending_shortcuts: Arc::new(Mutex::new(Vec::new())),
+            pending_vault_actions: Arc::new(Mutex::new(Vec::new())),
         };
 
         event_loop
@@ -116,6 +118,7 @@ struct BrowserApp {
     scale_factor: f64,
     url_input: crate::url_input::UrlInputState,
     pending_shortcuts: Arc<Mutex<Vec<String>>>,
+    pending_vault_actions: Arc<Mutex<Vec<(u32, serde_json::Value)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,6 +128,8 @@ struct BrowserIpcMessage {
     username: Option<String>,
     password: Option<String>,
     action: Option<String>,
+    payload: Option<serde_json::Value>,
+    text: Option<String>,
 }
 
 #[derive(Clone)]
@@ -147,6 +152,7 @@ struct ChromeSnapshot {
     incognito: bool,
     user_display_name: String,
     user_avatar_color: u32,
+    vault_state: crate::vault_locker::VaultLockState,
 }
 
 #[derive(Clone)]
@@ -353,6 +359,9 @@ impl ApplicationHandler for BrowserApp {
                             if let Some(id) = target_id {
                                 self.close_tab(id);
                             }
+                        }
+                        Some(ChromeHit::Vault) => {
+                            self.navigate_active("about:vault");
                         }
                         Some(ChromeHit::Profile) => {
                             self.navigate_active("about:profile");
@@ -662,6 +671,11 @@ impl ApplicationHandler for BrowserApp {
                             drop(browser);
                             self.request_redraw();
                         }
+                        PhysicalKey::Code(KeyCode::KeyL) if primary && is_shift => {
+                            // Cmd/Ctrl + Shift + L → OxiVault kasasını kilitle
+                            drop(browser);
+                            self.lock_vault_now();
+                        }
                         PhysicalKey::Code(KeyCode::KeyL) if primary => {
                             // Cmd+L / Ctrl+L → focus URL bar
                             drop(browser);
@@ -702,6 +716,16 @@ impl ApplicationHandler for BrowserApp {
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
         self.drain_pending_shortcuts();
+        self.drain_pending_vault_actions();
+        let auto_locked = {
+            let mut browser = self.lock_browser();
+            browser.vault_locker.check_auto_lock()
+        };
+        if auto_locked {
+            self.last_autofill_keys.clear();
+            self.refresh_active_if_vault_page();
+            self.request_redraw();
+        }
         self.apply_password_autofill();
         let browser_loading = self
             .ui
@@ -801,6 +825,7 @@ impl BrowserApp {
         let browser_for_download_finished = self.ui.clone();
         let browser_for_ipc = self.ui.clone();
         let shortcuts_for_ipc = self.pending_shortcuts.clone();
+        let vault_actions_for_ipc = self.pending_vault_actions.clone();
 
         let init_script = format!(
             "{}\n{}",
@@ -855,6 +880,22 @@ impl BrowserApp {
                                 if let Ok(mut queue) = shortcuts_for_ipc.lock() {
                                     queue.push(action.to_string());
                                 }
+                            }
+                        }
+                    }
+                    "vault-action" => {
+                        if is_internal_ipc_source(&source_url) {
+                            if let Some(payload) = message.payload {
+                                if let Ok(mut queue) = vault_actions_for_ipc.lock() {
+                                    queue.push((tab_id, payload));
+                                }
+                            }
+                        }
+                    }
+                    "copy-text" => {
+                        if is_internal_ipc_source(&source_url) {
+                            if let Some(text) = message.text {
+                                crate::win_focus::clipboard_set_text(&text);
                             }
                         }
                     }
@@ -1245,9 +1286,97 @@ impl BrowserApp {
                 "next-tab" => self.switch_to_next_tab(),
                 "back" => self.go_back_active(),
                 "forward" => self.go_forward_active(),
+                "lock-vault" => self.lock_vault_now(),
                 _ => {}
             }
         }
+    }
+
+    fn lock_vault_now(&mut self) {
+        {
+            let mut browser = self.lock_browser();
+            browser.vault_locker.lock();
+            browser.vault_generated_password.clear();
+            browser.vault_search_query.clear();
+            browser.vault_ui_feedback = Some((true, "OxiVault kilitlendi.".to_string()));
+            browser.status_message = "OxiVault kilitlendi.".to_string();
+        }
+        self.last_autofill_keys.clear();
+        self.refresh_active_if_vault_page();
+        self.request_redraw();
+    }
+
+    fn refresh_active_if_vault_page(&mut self) {
+        let maybe_refresh = {
+            let browser = self.lock_browser();
+            let active_is_vault = browser
+                .active_tab()
+                .map(|t| t.url == "about:vault")
+                .unwrap_or(false);
+            if active_is_vault {
+                let id = browser.active_tab_id();
+                let target = browser.navigation_target_for_url("about:vault");
+                Some((id, target))
+            } else {
+                None
+            }
+        };
+        if let Some((Some(tab_id), target)) = maybe_refresh {
+            if let Some(webview) = self.webviews.get(&tab_id) {
+                apply_navigation_target(webview, target);
+            }
+        }
+    }
+
+    fn drain_pending_vault_actions(&mut self) {
+        let actions: Vec<(u32, serde_json::Value)> = match self.pending_vault_actions.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        if actions.is_empty() {
+            return;
+        }
+        let mut should_clear_autofill = false;
+        let mut affected_tabs: Vec<u32> = Vec::new();
+        {
+            let mut browser = self.lock_browser();
+            for (tab_id, raw_payload) in actions {
+                if let Ok(payload) =
+                    serde_json::from_value::<crate::vault_locker::VaultActionPayload>(raw_payload)
+                {
+                    if payload.action == "lock" {
+                        should_clear_autofill = true;
+                    }
+                    let _ = browser.handle_vault_action(&payload);
+                    if !affected_tabs.contains(&tab_id) {
+                        affected_tabs.push(tab_id);
+                    }
+                }
+            }
+        }
+        if should_clear_autofill {
+            self.last_autofill_keys.clear();
+        }
+        for tab_id in affected_tabs {
+            let maybe_target = {
+                let browser = self.lock_browser();
+                let is_vault = browser
+                    .tab(tab_id)
+                    .map(|t| t.url == "about:vault")
+                    .unwrap_or(false);
+                if is_vault {
+                    Some(browser.navigation_target_for_url("about:vault"))
+                } else {
+                    None
+                }
+            };
+            if let Some(target) = maybe_target {
+                if let Some(webview) = self.webviews.get(&tab_id) {
+                    apply_navigation_target(webview, target);
+                }
+            }
+        }
+        self.request_redraw();
     }
 
     fn drain_pending_new_tabs(&mut self) {
@@ -1606,6 +1735,7 @@ impl ChromeSnapshot {
             incognito,
             user_display_name,
             user_avatar_color,
+            vault_state: browser.vault_locker.state(),
         }
     }
 }
@@ -1701,6 +1831,7 @@ fn parse_shortcut_action(action: &str) -> Option<&'static str> {
         "next-tab" => Some("next-tab"),
         "back" => Some("back"),
         "forward" => Some("forward"),
+        "lock-vault" => Some("lock-vault"),
         _ => None,
     }
 }
@@ -1716,6 +1847,8 @@ fn shortcut_forwarder_script() -> &'static str {
     var action = null;
     if (primary && e.shiftKey && k === 'n') {
       action = 'incognito-tab';
+    } else if (primary && e.shiftKey && k === 'l') {
+      action = 'lock-vault';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'l') {
       action = 'focus-url';
     } else if (primary && !e.shiftKey && !e.altKey && k === 't') {
@@ -2112,7 +2245,7 @@ fn draw_toolbar(
 
     // URL bar
     let address_x = 128.0 * scale;
-    let address_w = (logical_width - 128.0 - 104.0).max(140.0) * scale;
+    let address_w = (logical_width - 128.0 - 126.0).max(140.0) * scale;
 
     // URL bar background
     let url_bg = if chrome.url_bar_focused {
@@ -2239,6 +2372,34 @@ fn draw_toolbar(
         y + 15.0 * scale,
         20.0 * scale,
         star_color,
+    );
+
+    // Vault button (OxiVault key icon)
+    let vault_x = width - 114.0 * scale;
+    let vault_hover = hovered_toolbar_btn == Some(ChromeHit::Vault);
+    if vault_hover {
+        fill_rounded_rect(
+            pixmap,
+            vault_x,
+            y + 12.0 * scale,
+            28.0 * scale,
+            28.0 * scale,
+            14.0 * scale,
+            Color::new(232, 234, 237, 255),
+        );
+    }
+    let vault_color = match chrome.vault_state {
+        crate::vault_locker::VaultLockState::Unlocked => Color::new(52, 168, 83, 255),
+        crate::vault_locker::VaultLockState::Locked => Color::new(217, 119, 6, 255),
+        crate::vault_locker::VaultLockState::Uninitialized => Color::new(95, 99, 104, 255),
+    };
+    icons::draw_icon(
+        pixmap,
+        "key",
+        vault_x + 4.0 * scale,
+        y + 16.0 * scale,
+        20.0 * scale,
+        vault_color,
     );
 
     // Profile button
@@ -2578,9 +2739,9 @@ fn hit_test(
         return Some(ChromeHit::Refresh);
     }
 
-    // URL bar: x=128..width-104, y=toolbar_y+8..toolbar_y+44
+    // URL bar: x=128..width-126, y=toolbar_y+8..toolbar_y+44
     let url_x = 128.0;
-    let url_right = (logical_width - 104.0).max(url_x + 100.0);
+    let url_right = (logical_width - 126.0).max(url_x + 100.0);
     // Bookmark star at the right side of URL bar
     if mx >= url_right - 42.0
         && mx < url_right - 10.0
@@ -2591,6 +2752,15 @@ fn hit_test(
     }
     if mx >= url_x && mx < url_right && my >= toolbar_y + 8.0 && my < toolbar_y + 44.0 {
         return Some(ChromeHit::UrlBar);
+    }
+
+    // Vault: x=width-114..width-86
+    if mx >= logical_width - 114.0
+        && mx < logical_width - 86.0
+        && my >= toolbar_y + 12.0
+        && my < toolbar_y + 40.0
+    {
+        return Some(ChromeHit::Vault);
     }
 
     // Profile: x=width-78..width-50
@@ -2666,8 +2836,12 @@ mod tests {
         assert_eq!(hit_test(95.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::Refresh));
         assert_eq!(hit_test(300.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::UrlBar));
         assert_eq!(
-            hit_test(w - 130.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            hit_test(w - 152.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
             Some(ChromeHit::Bookmark)
+        );
+        assert_eq!(
+            hit_test(w - 100.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            Some(ChromeHit::Vault)
         );
         assert_eq!(
             hit_test(w - 64.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),

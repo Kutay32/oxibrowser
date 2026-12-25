@@ -60,6 +60,64 @@ a:hover { text-decoration: underline; }
 "#
 }
 
+/// Stylesheet for `about:vault` (1Password-inspired slate/teal OxiVault UI).
+pub fn vault_css() -> &'static str {
+    r#"
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; background: #f1f5f9; color: #0f172a; }
+main { max-width: 980px; margin: 0 auto; padding: 24px 20px 40px 20px; }
+h1 { margin: 0; color: #0f172a; font-size: 26px; letter-spacing: -0.02em; }
+h2 { margin: 0 0 12px 0; color: #1e293b; font-size: 17px; }
+p { margin: 6px 0; font-size: 14px; line-height: 1.45; color: #475569; }
+a { color: #0f766e; font-weight: 600; text-decoration: none; }
+a:hover { text-decoration: underline; }
+.vault-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+.vault-title-row { display: flex; align-items: center; gap: 10px; }
+.vault-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.status-badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+.status-unlocked { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+.status-locked { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+.status-init { background: #e2e8f0; color: #334155; border: 1px solid #cbd5e1; }
+.banner { padding: 10px 14px; border-radius: 8px; font-size: 13.5px; margin-bottom: 16px; border: 1px solid #cbd5e1; background: #ffffff; color: #1e293b; }
+.banner-ok { background: #f0fdf4; border-color: #86efac; color: #166534; }
+.banner-err { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
+.lock-card { max-width: 440px; margin: 40px auto; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 28px 26px; box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06); }
+.lock-icon { font-size: 36px; line-height: 1; margin-bottom: 10px; }
+.lock-meta { display: inline-block; margin-bottom: 16px; padding: 3px 10px; border-radius: 999px; background: #f1f5f9; color: #334155; font-size: 12.5px; font-weight: 600; }
+.panel { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 12px; }
+.field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.field-full { grid-column: 1 / -1; }
+label { font-size: 12.5px; font-weight: 600; color: #334155; }
+input, select, textarea { box-sizing: border-box; width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13.5px; color: #0f172a; background: #f8fafc; font-family: inherit; }
+input:focus, select:focus, textarea:focus { outline: none; border-color: #0f766e; background: #ffffff; box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.15); }
+textarea { min-height: 64px; resize: vertical; }
+button { cursor: pointer; border: 1px solid transparent; border-radius: 6px; padding: 8px 13px; font-size: 13px; font-weight: 600; font-family: inherit; }
+.btn-primary { background: #0f766e; color: #ffffff; }
+.btn-primary:hover { background: #115e59; }
+.btn-secondary { background: #ffffff; color: #0f172a; border-color: #cbd5e1; }
+.btn-secondary:hover { background: #f8fafc; }
+.btn-danger { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+.btn-danger:hover { background: #fee2e2; }
+.btn-sm { padding: 5px 9px; font-size: 12px; }
+.gen-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 12px 0; padding: 10px 12px; background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 8px; }
+.gen-preview { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: #115e59; word-break: break-all; flex: 1; }
+.search-bar { display: flex; gap: 8px; margin-bottom: 14px; }
+.search-bar input { max-width: 340px; background: #ffffff; }
+.entry-list { display: flex; flex-direction: column; gap: 10px; }
+.entry-card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 10px; padding: 14px 16px; }
+.entry-card.is-fav { border-left: 4px solid #eab308; }
+.entry-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.entry-title { font-size: 15.5px; font-weight: 700; color: #0f172a; }
+.entry-meta { font-size: 12.5px; color: #64748b; margin-top: 2px; word-break: break-all; }
+.cat-chip { display: inline-block; padding: 2px 7px; border-radius: 4px; background: #e2e8f0; color: #334155; font-size: 11px; font-weight: 700; margin-left: 6px; }
+.tag-chip { display: inline-block; padding: 2px 7px; border-radius: 999px; background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; font-size: 11px; margin-right: 4px; margin-top: 6px; }
+.secret-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; padding: 7px 10px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }
+.secret-val { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: #0f172a; flex: 1; word-break: break-all; }
+.notes-box { margin-top: 8px; font-size: 13px; color: #334155; background: #f8fafc; border-radius: 6px; padding: 7px 10px; white-space: pre-wrap; word-break: break-word; }
+.vault-empty { background: #ffffff; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 24px; text-align: center; color: #64748b; font-size: 14px; }
+"#
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +146,7 @@ mod tests {
             ("list_page_css", list_page_css()),
             ("version_css", version_css()),
             ("error_css", error_css()),
+            ("vault_css", vault_css()),
         ] {
             assert!(
                 has_balanced_braces(css),
@@ -103,6 +162,7 @@ mod tests {
             ("list_page_css", list_page_css()),
             ("version_css", version_css()),
             ("error_css", error_css()),
+            ("vault_css", vault_css()),
         ] {
             let sheet = crate::css::parse_css(css);
             assert!(
