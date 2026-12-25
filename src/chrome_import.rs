@@ -1,18 +1,17 @@
 //! Chrome / Edge yerel profil tespiti, salt-okunur SQLite geçmiş ve yer imi içe aktarma.
 
 use crate::browser::HistoryEntry;
+use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{types::Value, Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_CHROME_HISTORY_ROWS: usize = 5000;
 pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_URL_CHARS: usize = 2048;
 pub const CHROME_OPEN_ERROR: &str = "Chrome açıkken okunamadı; Chrome'u kapatıp tekrar deneyin";
 const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
-
-static TEMP_COPY_COUNTER: AtomicU64 = AtomicU64::new(1);
+const TEMP_DIR_MAX_RETRIES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserProfile {
@@ -67,15 +66,55 @@ struct TempCopyDir {
     dir: PathBuf,
 }
 
+fn random_hex_128() -> std::io::Result<String> {
+    let mut buf = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "RNG başarısız"))?;
+    let mut hex = String::with_capacity(32);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn cleanup_temp_copy_dir(dir: &Path) -> std::io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::remove_dir_all(dir)
+        }
+    }
+}
+
 impl TempCopyDir {
     fn new() -> std::io::Result<Self> {
-        let seq = TEMP_COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "oxibrowser-chrome-import-{}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        let base = std::env::temp_dir();
+        for _ in 0..TEMP_DIR_MAX_RETRIES {
+            let suffix = random_hex_128()?;
+            let dir = base.join(format!("oxibrowser-chrome-import-{suffix}"));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Benzersiz geçici içe aktarma dizini oluşturulamadı",
+        ))
     }
 
     fn path(&self) -> &Path {
@@ -85,7 +124,13 @@ impl TempCopyDir {
 
 impl Drop for TempCopyDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Err(err) = cleanup_temp_copy_dir(&self.dir) {
+            log::warn!(
+                "Geçici Chrome içe aktarma dizini temizlenemedi ({}): {}",
+                self.dir.display(),
+                err
+            );
+        }
     }
 }
 
@@ -319,7 +364,8 @@ fn read_history_rows_from_db(history_path: &Path) -> Result<Vec<(String, String,
     std::fs::copy(history_path, &temp_history).map_err(|_| CHROME_OPEN_ERROR.to_string())?;
 
     if wal_src.is_file() {
-        let _ = std::fs::copy(&wal_src, temp_dir.path().join("History-wal"));
+        std::fs::copy(&wal_src, temp_dir.path().join("History-wal"))
+            .map_err(|_| CHROME_OPEN_ERROR.to_string())?;
     }
 
     let conn = Connection::open(&temp_history).map_err(|_| CHROME_OPEN_ERROR.to_string())?;
@@ -496,6 +542,7 @@ pub fn import_page_html(
 mod tests {
     use super::*;
     use crate::browser::{Browser, ProfileStore};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -800,5 +847,28 @@ mod tests {
             "https://www.rust-lang.org/"
         );
         drop(conn);
+    }
+
+    #[test]
+    fn temp_copy_dir_is_unique_isolated_and_cleaned_on_drop() {
+        let d1 = TempCopyDir::new().expect("temp dir 1");
+        let d2 = TempCopyDir::new().expect("temp dir 2");
+        assert_ne!(d1.path(), d2.path());
+        assert!(d1.path().is_dir());
+        assert!(d2.path().is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d1.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let p1 = d1.path().to_path_buf();
+        let p2 = d2.path().to_path_buf();
+        drop(d1);
+        drop(d2);
+        assert!(!p1.exists());
+        assert!(!p2.exists());
     }
 }
