@@ -75,6 +75,28 @@ impl AutofillConsentManager {
         self.denied.retain(|(id, _)| *id != tab_id);
         self.hinted.retain(|(id, _)| *id != tab_id);
     }
+
+    pub fn should_prompt_banner(
+        &self,
+        tab_id: u32,
+        url: &str,
+        incognito: bool,
+        has_credentials: bool,
+        credential_count: usize,
+    ) -> Option<PendingAutofillPrompt> {
+        if incognito || !has_credentials || credential_count == 0 {
+            return None;
+        }
+        let origin = Self::https_origin(url)?;
+        if self.can_autofill(tab_id, url, incognito) || self.is_denied(tab_id, url) {
+            return None;
+        }
+        Some(PendingAutofillPrompt {
+            tab_id,
+            origin,
+            credential_count,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -165,5 +187,50 @@ mod tests {
         assert!(!mgr.mark_hinted(1, "https://example.com/dashboard"));
         assert!(mgr.mark_hinted(2, "https://example.com/login"));
         assert!(mgr.mark_hinted(1, "https://other.example/login"));
+    }
+
+    #[test]
+    fn should_prompt_banner_returns_prompt_for_unapproved_https_with_credentials() {
+        let mgr = AutofillConsentManager::new();
+        let prompt = mgr.should_prompt_banner(7, "https://example.com/login", false, true, 3);
+        assert_eq!(
+            prompt,
+            Some(PendingAutofillPrompt {
+                tab_id: 7,
+                origin: "https://example.com".to_string(),
+                credential_count: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn should_prompt_banner_rejects_http_incognito_approved_denied_and_empty() {
+        let mut mgr = AutofillConsentManager::new();
+        assert_eq!(
+            mgr.should_prompt_banner(1, "http://example.com/login", false, true, 1),
+            None
+        );
+        assert_eq!(
+            mgr.should_prompt_banner(1, "https://example.com/login", true, true, 1),
+            None
+        );
+        assert_eq!(
+            mgr.should_prompt_banner(1, "https://example.com/login", false, false, 0),
+            None
+        );
+        assert_eq!(
+            mgr.should_prompt_banner(1, "https://example.com/login", false, true, 0),
+            None
+        );
+        assert!(mgr.approve(1, "https://example.com/login"));
+        assert_eq!(
+            mgr.should_prompt_banner(1, "https://example.com/login", false, true, 1),
+            None
+        );
+        mgr.deny(2, "https://example.com/login");
+        assert_eq!(
+            mgr.should_prompt_banner(2, "https://example.com/login", false, true, 1),
+            None
+        );
     }
 }
