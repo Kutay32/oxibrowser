@@ -43,6 +43,67 @@ pub fn purge_expired(cookies: &mut Vec<CookieItem>, now_secs: u64) -> usize {
     before - cookies.len()
 }
 
+/// RFC 3986 unreserved (`A-Z a-z 0-9 - . _ ~`) dışındaki tüm baytları `%XX` (büyük hex) ile kodlar.
+pub fn percent_encode_domain(domain: &str) -> String {
+    let mut out = String::with_capacity(domain.len());
+    for byte in domain.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            let hi = (byte >> 4) & 0x0f;
+            let lo = byte & 0x0f;
+            out.push(hex_upper(hi));
+            out.push(hex_upper(lo));
+        }
+    }
+    out
+}
+
+fn hex_upper(nibble: u8) -> char {
+    match nibble {
+        0..=9 => (b'0' + nibble) as char,
+        10..=15 => (b'A' + (nibble - 10)) as char,
+        _ => '0',
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Geçerli `%XX` dizilerini çözer. Bozuk hex, geçersiz UTF-8, boş sonuç veya kontrol/boşluk
+/// karakteri içeriyorsa `None` döner.
+pub fn percent_decode_domain(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty() || decoded.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    Some(decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +188,42 @@ mod tests {
         assert_eq!(removed, 2);
         let names: Vec<&str> = cookies.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["session", "persistent", "valid_future"]);
+    }
+
+    #[test]
+    fn percent_encode_and_decode_domain_roundtrip_and_reject_invalid() {
+        assert_eq!(percent_encode_domain("example.com"), "example.com");
+        assert_eq!(
+            percent_decode_domain("example.com"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            percent_encode_domain("sub-1.example_2.com~"),
+            "sub-1.example_2.com~"
+        );
+        // Özel karakterler ve XSS girişimi encode edilir
+        let special = "evil%#?<script>alert(1)</script>.com";
+        let enc = percent_encode_domain(special);
+        assert!(!enc.contains('<'));
+        assert!(!enc.contains('>'));
+        assert!(!enc.contains('#'));
+        assert!(!enc.contains('?'));
+        assert!(enc.contains("%25"));
+        assert!(enc.contains("%3C"));
+        assert_eq!(percent_decode_domain(&enc), Some(special.to_string()));
+
+        // Boşluk içeren alan adı encode edilir, decode kontrolü reddeder
+        assert_eq!(percent_encode_domain("a b.com"), "a%20b.com");
+        assert_eq!(percent_decode_domain("a%20b.com"), None);
+        // Kontrol karakteri reddi
+        assert_eq!(percent_decode_domain("a%0Ab.com"), None);
+        // Bozuk hex ve eksik % kaçışı reddi
+        assert_eq!(percent_decode_domain("example.%ZZ"), None);
+        assert_eq!(percent_decode_domain("example.%2"), None);
+        assert_eq!(percent_decode_domain("example.%"), None);
+        // Geçersiz UTF-8 reddi
+        assert_eq!(percent_decode_domain("%FF%FE"), None);
+        // Boş girdi reddi
+        assert_eq!(percent_decode_domain(""), None);
     }
 }

@@ -566,9 +566,8 @@ impl Browser {
         }
 
         if let Some(domain_raw) = url.strip_prefix("about:delete-cookies-") {
-            let domain = domain_raw.trim();
-            if !domain.is_empty() && !domain.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                self.delete_cookies_for_domain(domain);
+            if let Some(domain) = crate::cookies::percent_decode_domain(domain_raw) {
+                self.delete_cookies_for_domain(&domain);
             } else {
                 self.status_message = "Geçersiz cookie alan adı".to_string();
             }
@@ -2373,8 +2372,10 @@ document.addEventListener('click', function (e) {
                         r#"<li><strong>{escaped_domain}</strong><small>{count} cookie</small></li>"#
                     ));
                 } else {
+                    let encoded_domain =
+                        Self::escape_html(&crate::cookies::percent_encode_domain(&domain));
                     items.push_str(&format!(
-                        r#"<li><strong>{escaped_domain}</strong><small>{count} cookie</small><small><a href="about:delete-cookies-{escaped_domain}">Bu alanın cookie&#39;lerini sil</a></small></li>"#
+                        r#"<li><strong>{escaped_domain}</strong><small>{count} cookie</small><small><a href="about:delete-cookies-{encoded_domain}">Bu alanın cookie&#39;lerini sil</a></small></li>"#
                     ));
                 }
             }
@@ -3726,6 +3727,33 @@ mod tests {
             }
             NavigationTarget::Url(_) => panic!("about:vault must return HTML"),
         }
+    }
+
+    #[test]
+    fn delete_cookies_percent_encoded_and_invalid_escape() {
+        let guard = TempProfileGuard::new("cookies_pct");
+        let mut browser = guard.browser();
+        browser.new_tab("about:cookies");
+        browser.add_cookie("sid", "v", "sub#1.example.com", "/", None);
+
+        let html = browser.cookies_html();
+        assert!(html.contains("about:delete-cookies-sub%231.example.com"));
+
+        // Bozuk % kaçışı güvenli şekilde reddedilir ve cookie silinmez
+        match browser.plan_navigation("about:delete-cookies-sub%ZZ.example.com") {
+            NavigationTarget::Html { url, .. } => assert_eq!(url, "about:cookies"),
+            NavigationTarget::Url(_) => panic!("delete-cookies must return HTML"),
+        }
+        assert_eq!(browser.status_message, "Geçersiz cookie alan adı");
+        assert_eq!(browser.profile.data.cookies.len(), 1);
+
+        // Geçerli percent-encoded domain silinir
+        match browser.plan_navigation("about:delete-cookies-sub%231.example.com") {
+            NavigationTarget::Html { url, .. } => assert_eq!(url, "about:cookies"),
+            NavigationTarget::Url(_) => panic!("delete-cookies must return HTML"),
+        }
+        assert!(browser.profile.data.cookies.is_empty());
+        drop(guard);
     }
 
     fn test_tab(id: u32, url: &str) -> Tab {

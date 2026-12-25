@@ -49,6 +49,9 @@ enum ChromeHit {
     FindPrev,
     FindNext,
     FindClose,
+    AutofillApprove,
+    AutofillDeny,
+    AutofillUnlockVault,
 }
 
 enum ZoomChange {
@@ -90,6 +93,8 @@ impl BrowserUI {
             needs_redraw: true,
             hovered_tab_index: None,
             hovered_toolbar_btn: None,
+            active_autofill_banner: None,
+            hovered_autofill_btn: None,
             hovered_link_url: None,
             window_width: 1024.0,
             scale_factor: 1.0,
@@ -130,6 +135,8 @@ struct BrowserApp {
     needs_redraw: bool,
     hovered_tab_index: Option<usize>,
     hovered_toolbar_btn: Option<ChromeHit>,
+    active_autofill_banner: Option<crate::autofill_banner::AutofillBannerMode>,
+    hovered_autofill_btn: Option<crate::autofill_banner::AutofillBannerHit>,
     hovered_link_url: Option<String>,
     window_width: f32,
     scale_factor: f64,
@@ -265,6 +272,7 @@ impl ApplicationHandler for BrowserApp {
             WindowEvent::CursorMoved { position, .. } => {
                 let prev_hovered_tab = self.hovered_tab_index;
                 let prev_hovered_btn = self.hovered_toolbar_btn;
+                let prev_hovered_autofill = self.hovered_autofill_btn;
                 self.cursor_pos = position;
                 let logical_width = self
                     .window
@@ -301,8 +309,22 @@ impl ApplicationHandler for BrowserApp {
                 );
                 self.hovered_toolbar_btn = hit;
 
+                // Update autofill banner button hover
+                let banner_y = self.banner_y();
+                self.hovered_autofill_btn = if self.active_autofill_banner.is_some() {
+                    crate::autofill_banner::hit_test(
+                        logical_mx,
+                        logical_my,
+                        logical_width,
+                        banner_y,
+                    )
+                } else {
+                    None
+                };
+
                 if self.hovered_tab_index != prev_hovered_tab
                     || self.hovered_toolbar_btn != prev_hovered_btn
+                    || self.hovered_autofill_btn != prev_hovered_autofill
                 {
                     self.request_redraw();
                 }
@@ -370,14 +392,42 @@ impl ApplicationHandler for BrowserApp {
                         let browser = self.lock_browser();
                         (browser.tabs.len(), browser.active_tab)
                     };
-                    let hit = hit_test(
-                        logical_mx,
-                        logical_my,
-                        logical_width,
-                        tab_count,
-                        active_idx,
-                        self.find_bar.open,
-                    );
+                    let banner_y = self.banner_y();
+                    let banner_hit = self.active_autofill_banner.as_ref().and_then(|mode| {
+                        crate::autofill_banner::hit_test(
+                            logical_mx,
+                            logical_my,
+                            logical_width,
+                            banner_y,
+                        )
+                        .map(|h| match (mode, h) {
+                            (
+                                crate::autofill_banner::AutofillBannerMode::PromptCredentials {
+                                    ..
+                                },
+                                crate::autofill_banner::AutofillBannerHit::PrimaryAction,
+                            ) => ChromeHit::AutofillApprove,
+                            (
+                                crate::autofill_banner::AutofillBannerMode::PromptUnlockVault {
+                                    ..
+                                },
+                                crate::autofill_banner::AutofillBannerHit::PrimaryAction,
+                            ) => ChromeHit::AutofillUnlockVault,
+                            (_, crate::autofill_banner::AutofillBannerHit::Dismiss) => {
+                                ChromeHit::AutofillDeny
+                            }
+                        })
+                    });
+                    let hit = banner_hit.or_else(|| {
+                        hit_test(
+                            logical_mx,
+                            logical_my,
+                            logical_width,
+                            tab_count,
+                            active_idx,
+                            self.find_bar.open,
+                        )
+                    });
                     log::debug!(
                         "MouseInput logical=({:.1},{:.1}) width={:.1} tabs={} active={} hit={:?}",
                         logical_mx,
@@ -468,6 +518,65 @@ impl ApplicationHandler for BrowserApp {
                         }
                         Some(ChromeHit::Menu) => {
                             self.navigate_active("about:settings");
+                        }
+                        Some(ChromeHit::AutofillApprove) => {
+                            let active_info = self
+                                .active_autofill_banner
+                                .as_ref()
+                                .and_then(|mode| match mode {
+                                    crate::autofill_banner::AutofillBannerMode::PromptCredentials {
+                                        tab_id,
+                                        ..
+                                    } => Some(*tab_id),
+                                    _ => None,
+                                });
+                            if let Some(tab_id) = active_info {
+                                let url_opt = {
+                                    let browser = self.lock_browser();
+                                    browser.tab(tab_id).map(|t| t.url.clone())
+                                };
+                                if let Some(url) = url_opt {
+                                    let mut browser = self.lock_browser();
+                                    browser.autofill.approve(tab_id, &url);
+                                }
+                            }
+                            self.active_autofill_banner = None;
+                            self.hovered_autofill_btn = None;
+                            self.update_webview_bounds();
+                            self.apply_password_autofill();
+                            self.request_redraw();
+                        }
+                        Some(ChromeHit::AutofillDeny) => {
+                            let deny_info = self
+                                .active_autofill_banner
+                                .as_ref()
+                                .and_then(|mode| match mode {
+                                    crate::autofill_banner::AutofillBannerMode::PromptCredentials {
+                                        tab_id,
+                                        ..
+                                    } => Some(*tab_id),
+                                    _ => None,
+                                });
+                            if let Some(tab_id) = deny_info {
+                                let url_opt = {
+                                    let browser = self.lock_browser();
+                                    browser.tab(tab_id).map(|t| t.url.clone())
+                                };
+                                if let Some(url) = url_opt {
+                                    let mut browser = self.lock_browser();
+                                    browser.autofill.deny(tab_id, &url);
+                                }
+                            }
+                            self.active_autofill_banner = None;
+                            self.hovered_autofill_btn = None;
+                            self.update_webview_bounds();
+                            self.request_redraw();
+                        }
+                        Some(ChromeHit::AutofillUnlockVault) => {
+                            self.active_autofill_banner = None;
+                            self.hovered_autofill_btn = None;
+                            self.update_webview_bounds();
+                            self.navigate_active("about:vault");
                         }
                         _ => {
                             // Check if clicking on a tab for switching
@@ -919,10 +1028,12 @@ impl ApplicationHandler for BrowserApp {
         if auto_locked {
             self.last_autofill_keys.clear();
             self.refresh_active_if_vault_page();
+            self.refresh_autofill_banner_force();
             self.request_redraw();
         }
         self.drain_pending_webview_focus();
         self.drain_pending_find_results();
+        self.refresh_autofill_banner();
         self.apply_password_autofill();
         let browser_loading = self
             .ui
@@ -941,13 +1052,28 @@ impl BrowserApp {
     fn lock_browser(&self) -> std::sync::MutexGuard<'_, Browser> {
         self.ui.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+    fn find_bar_height(&self) -> f32 {
+        if self.find_bar.open {
+            FIND_BAR_HEIGHT
+        } else {
+            0.0
+        }
+    }
+
+    fn banner_y(&self) -> f32 {
+        CHROME_HEIGHT + self.find_bar_height()
+    }
+
+    fn active_banner_height(&self) -> f32 {
+        if self.active_autofill_banner.is_some() {
+            crate::autofill_banner::AUTOFILL_BANNER_HEIGHT
+        } else {
+            0.0
+        }
+    }
+
     fn top_chrome_height(&self) -> f32 {
-        CHROME_HEIGHT
-            + if self.find_bar.open {
-                FIND_BAR_HEIGHT
-            } else {
-                0.0
-            }
+        CHROME_HEIGHT + self.find_bar_height() + self.active_banner_height()
     }
 
     fn webview_bounds_for_chrome_height(
@@ -1268,6 +1394,7 @@ impl BrowserApp {
                 }
             }
         }
+        self.refresh_autofill_banner();
         self.request_redraw();
     }
 
@@ -1300,6 +1427,7 @@ impl BrowserApp {
             browser.persist_session();
         }
         self.sync_webviews();
+        self.refresh_autofill_banner();
         self.request_redraw();
     }
 
@@ -1310,6 +1438,7 @@ impl BrowserApp {
             browser.persist_session();
         }
         self.sync_webviews();
+        self.refresh_autofill_banner();
         self.request_redraw();
     }
 
@@ -1330,6 +1459,7 @@ impl BrowserApp {
             browser.close_tab_by_id(tab_id);
         }
         self.sync_webviews();
+        self.refresh_autofill_banner();
         self.request_redraw();
     }
 
@@ -1357,6 +1487,52 @@ impl BrowserApp {
         if browser.switch_to_tab_id(tab_id) {
             drop(browser);
             self.sync_webviews();
+            self.refresh_autofill_banner();
+            self.request_redraw();
+        }
+    }
+
+    fn refresh_autofill_banner(&mut self) {
+        let next_banner = {
+            let browser = self.lock_browser();
+            let Some(tab) = browser.active_tab() else {
+                return;
+            };
+            if tab.incognito || !tab.url.starts_with("https://") {
+                None
+            } else {
+                let credentials = browser.credentials_for_url(&tab.url);
+                if credentials.is_empty() {
+                    None
+                } else {
+                    browser
+                        .autofill
+                        .should_prompt_banner(
+                            tab.id,
+                            &tab.url,
+                            tab.incognito,
+                            true,
+                            credentials.len(),
+                        )
+                        .map(|prompt| {
+                            let username_preview = credentials
+                                .last()
+                                .map(|c| c.username.clone())
+                                .unwrap_or_default();
+                            crate::autofill_banner::AutofillBannerMode::PromptCredentials {
+                                tab_id: prompt.tab_id,
+                                origin: prompt.origin,
+                                username_preview,
+                                credential_count: prompt.credential_count,
+                            }
+                        })
+                }
+            }
+        };
+        if next_banner != self.active_autofill_banner {
+            self.active_autofill_banner = next_banner;
+            self.hovered_autofill_btn = None;
+            self.update_webview_bounds();
             self.request_redraw();
         }
     }
@@ -2024,6 +2200,17 @@ impl BrowserApp {
                 logical_width,
             );
         }
+        if let Some(ref banner_mode) = self.active_autofill_banner {
+            crate::autofill_banner::draw_autofill_banner(
+                pixmap,
+                width,
+                self.banner_y(),
+                banner_mode,
+                self.hovered_autofill_btn,
+                scale,
+                logical_width,
+            );
+        }
 
         if let Some(ref mut window) = self.window {
             let mode_tag = if chrome.incognito { " [Gizli]" } else { "" };
@@ -2346,15 +2533,21 @@ fn password_autofill_script(username: &str, password: &str) -> String {
     var beforePassword = candidates.filter(function (input) {{
       return inputs.indexOf(input) < inputs.indexOf(passwordInput);
     }});
+    function setNativeValue(el, value) {{
+      var descriptor = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+      if (descriptor && descriptor.set) {{
+        descriptor.set.call(el, value);
+      }} else {{
+        el.value = value;
+      }}
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }}
     var userInput = beforePassword.pop() || candidates[0];
     if (userInput && !userInput.value) {{
-      userInput.value = username;
-      userInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
-      userInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+      setNativeValue(userInput, username);
     }}
-    passwordInput.value = password;
-    passwordInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    passwordInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    setNativeValue(passwordInput, password);
   }}
   if (document.readyState === 'loading') {{
     document.addEventListener('DOMContentLoaded', fill, {{ once: true }});
@@ -3394,21 +3587,35 @@ mod tests {
     }
 
     #[test]
-    fn webview_bounds_adjust_for_find_bar_height() {
+    fn webview_bounds_adjust_for_find_bar_and_autofill_banner() {
         let closed = BrowserApp::webview_bounds_for_chrome_height(1200, 800, 1.0, CHROME_HEIGHT as f64);
-        let open = BrowserApp::webview_bounds_for_chrome_height(
+        let find_only = BrowserApp::webview_bounds_for_chrome_height(
             1200,
             800,
             1.0,
             (CHROME_HEIGHT + FIND_BAR_HEIGHT) as f64,
         );
+        let bh = crate::autofill_banner::AUTOFILL_BANNER_HEIGHT;
+        let both = BrowserApp::webview_bounds_for_chrome_height(
+            1200,
+            800,
+            1.0,
+            (CHROME_HEIGHT + FIND_BAR_HEIGHT + bh) as f64,
+        );
         let closed_pos: WryLogicalPosition<f64> = closed.position.to_logical(1.0);
         let closed_size: WryLogicalSize<f64> = closed.size.to_logical(1.0);
-        let open_pos: WryLogicalPosition<f64> = open.position.to_logical(1.0);
-        let open_size: WryLogicalSize<f64> = open.size.to_logical(1.0);
+        let find_pos: WryLogicalPosition<f64> = find_only.position.to_logical(1.0);
+        let find_size: WryLogicalSize<f64> = find_only.size.to_logical(1.0);
+        let both_pos: WryLogicalPosition<f64> = both.position.to_logical(1.0);
+        let both_size: WryLogicalSize<f64> = both.size.to_logical(1.0);
 
-        assert!((open_pos.y - closed_pos.y - FIND_BAR_HEIGHT as f64).abs() < 0.01);
-        assert!((closed_size.height - open_size.height - FIND_BAR_HEIGHT as f64).abs() < 0.01);
+        assert!((find_pos.y - closed_pos.y - FIND_BAR_HEIGHT as f64).abs() < 0.01);
+        assert!((closed_size.height - find_size.height - FIND_BAR_HEIGHT as f64).abs() < 0.01);
+        assert!((both_pos.y - (CHROME_HEIGHT + FIND_BAR_HEIGHT + bh) as f64).abs() < 0.01);
+        assert!(
+            (both_size.height - (800.0 - (CHROME_HEIGHT + FIND_BAR_HEIGHT + bh) as f64)).abs()
+                < 0.01
+        );
     }
 
     #[test]

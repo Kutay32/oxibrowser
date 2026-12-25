@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod autofill;
+pub mod autofill_banner;
 pub mod browser;
 pub mod cookies;
 pub mod crypto;
