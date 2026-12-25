@@ -1,6 +1,10 @@
 /// Browser UI - winit + softbuffer ile pencere yönetimi
 use crate::browser::{Browser, CookieItem, NavigationTarget, DEFAULT_ZOOM_PERCENT};
+use crate::find_bar::{self, FindBarHit, FindBarState, FIND_BAR_HEIGHT};
 use crate::icons;
+use crate::input::{
+    extract_printable_text, sanitize_pasted_text, FocusTarget, ModifierFlags, ShortcutRateLimiter,
+};
 use crate::types::{Color, TextAlign};
 use serde::Deserialize;
 use softbuffer::Surface;
@@ -32,13 +36,19 @@ enum ChromeHit {
     Back,
     Forward,
     Refresh,
+    FindToggle,
     UrlBar,
+    SearchAction,
     Bookmark,
     NewTab,
     CloseTab(usize),
     Vault,
     Profile,
     Menu,
+    FindInput,
+    FindPrev,
+    FindNext,
+    FindClose,
 }
 
 enum ZoomChange {
@@ -84,9 +94,14 @@ impl BrowserUI {
             window_width: 1024.0,
             scale_factor: 1.0,
             url_input: crate::url_input::UrlInputState::new(),
+            focus_target: FocusTarget::WebPage,
+            find_bar: FindBarState::new(),
+            shortcut_limiter: Arc::new(Mutex::new(ShortcutRateLimiter::default())),
             pending_shortcuts: Arc::new(Mutex::new(Vec::new())),
             pending_vault_actions: Arc::new(Mutex::new(Vec::new())),
             pending_copy_texts: Arc::new(Mutex::new(Vec::new())),
+            pending_webview_focus: Arc::new(Mutex::new(false)),
+            pending_find_results: Arc::new(Mutex::new(None)),
         };
 
         event_loop
@@ -119,9 +134,14 @@ struct BrowserApp {
     window_width: f32,
     scale_factor: f64,
     url_input: crate::url_input::UrlInputState,
+    focus_target: FocusTarget,
+    find_bar: FindBarState,
+    shortcut_limiter: Arc<Mutex<ShortcutRateLimiter>>,
     pending_shortcuts: Arc<Mutex<Vec<String>>>,
     pending_vault_actions: Arc<Mutex<Vec<(u32, String, serde_json::Value)>>>,
     pending_copy_texts: Arc<Mutex<Vec<(u32, String, String)>>>,
+    pending_webview_focus: Arc<Mutex<bool>>,
+    pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,6 +153,8 @@ struct BrowserIpcMessage {
     action: Option<String>,
     payload: Option<serde_json::Value>,
     text: Option<String>,
+    active: Option<usize>,
+    total: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -183,6 +205,7 @@ impl ApplicationHandler for BrowserApp {
         let window = event_loop
             .create_window(window_attrs)
             .expect("Pencere oluşturulamadı");
+        window.set_ime_allowed(true);
 
         let window = Arc::new(window);
 
@@ -274,6 +297,7 @@ impl ApplicationHandler for BrowserApp {
                     logical_width,
                     tab_count,
                     active_idx,
+                    self.find_bar.open,
                 );
                 self.hovered_toolbar_btn = hit;
 
@@ -286,9 +310,35 @@ impl ApplicationHandler for BrowserApp {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                let clean = sanitize_pasted_text(&text);
+                if !clean.is_empty() {
+                    match self.focus_target {
+                        FocusTarget::UrlBar => {
+                            self.url_input.insert_str(&clean);
+                            {
+                                let mut b = self.lock_browser();
+                                b.url_bar_text = self.url_input.text.clone();
+                                b.url_bar_select_all = false;
+                            }
+                            self.request_redraw();
+                        }
+                        FocusTarget::FindBar => {
+                            self.find_bar.input.insert_str(&clean);
+                            let q = self.find_bar.query().to_string();
+                            {
+                                let mut b = self.lock_browser();
+                                b.set_find_query(q.clone());
+                            }
+                            self.find_in_active_page(&q, false);
+                        }
+                        FocusTarget::WebPage => {}
+                    }
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let logical_my = self.cursor_pos.y as f32 / self.scale_factor as f32;
-                if logical_my < CHROME_HEIGHT {
+                if logical_my < self.top_chrome_height() {
                     return;
                 }
                 let scroll_delta: f32 = match delta {
@@ -320,7 +370,14 @@ impl ApplicationHandler for BrowserApp {
                         let browser = self.lock_browser();
                         (browser.tabs.len(), browser.active_tab)
                     };
-                    let hit = hit_test(logical_mx, logical_my, logical_width, tab_count, active_idx);
+                    let hit = hit_test(
+                        logical_mx,
+                        logical_my,
+                        logical_width,
+                        tab_count,
+                        active_idx,
+                        self.find_bar.open,
+                    );
                     log::debug!(
                         "MouseInput logical=({:.1},{:.1}) width={:.1} tabs={} active={} hit={:?}",
                         logical_mx,
@@ -341,8 +398,48 @@ impl ApplicationHandler for BrowserApp {
                         Some(ChromeHit::Refresh) => {
                             self.reload_active();
                         }
+                        Some(ChromeHit::FindToggle) => {
+                            self.toggle_find_bar();
+                        }
+                        Some(ChromeHit::SearchAction) => {
+                            let query = self.url_input.text.trim().to_string();
+                            if self.focus_target == FocusTarget::UrlBar && !query.is_empty() {
+                                self.focus_target = FocusTarget::WebPage;
+                                self.url_input.anchor = None;
+                                {
+                                    let mut b = self.lock_browser();
+                                    b.url_bar_focused = false;
+                                    b.url_bar_text = query.clone();
+                                }
+                                self.navigate_active(&query);
+                            } else {
+                                self.focus_url_bar_and_select_all();
+                            }
+                        }
                         Some(ChromeHit::UrlBar) => {
                             self.focus_url_bar_and_select_all();
+                        }
+                        Some(ChromeHit::FindInput) => {
+                            self.focus_target = FocusTarget::FindBar;
+                            {
+                                let mut b = self.lock_browser();
+                                if b.url_bar_focused {
+                                    b.blur_url_bar();
+                                }
+                            }
+                            if let Some(w) = &self.window {
+                                crate::win_focus::focus_parent_window(w);
+                            }
+                            self.request_redraw();
+                        }
+                        Some(ChromeHit::FindPrev) => {
+                            self.find_prev();
+                        }
+                        Some(ChromeHit::FindNext) => {
+                            self.find_next();
+                        }
+                        Some(ChromeHit::FindClose) => {
+                            self.close_find_bar();
                         }
                         Some(ChromeHit::Bookmark) => {
                             {
@@ -390,7 +487,7 @@ impl ApplicationHandler for BrowserApp {
                                     self.switch_to_tab_by_id(id);
                                 }
                             } else {
-                                let page_click = logical_my >= CHROME_HEIGHT;
+                                let page_click = logical_my >= self.top_chrome_height();
                                 {
                                     let mut b = self.lock_browser();
                                     if b.url_bar_focused {
@@ -398,6 +495,7 @@ impl ApplicationHandler for BrowserApp {
                                     }
                                 }
                                 if page_click {
+                                    self.focus_target = FocusTarget::WebPage;
                                     self.focus_active_webview();
                                 } else if let Some(w) = &self.window {
                                     crate::win_focus::focus_parent_window(w);
@@ -413,297 +511,390 @@ impl ApplicationHandler for BrowserApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
-                    let ui = self.ui.clone();
-                    let mut browser = ui.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let is_cmd = self
-                        .modifiers
-                        .contains(winit::keyboard::ModifiersState::SUPER);
-                    let is_ctrl = self
-                        .modifiers
-                        .contains(winit::keyboard::ModifiersState::CONTROL);
-                    let is_alt = self
-                        .modifiers
-                        .contains(winit::keyboard::ModifiersState::ALT);
-                    let is_shift = self
-                        .modifiers
-                        .contains(winit::keyboard::ModifiersState::SHIFT);
-                    let primary = is_cmd || is_ctrl;
+                    let mods = ModifierFlags::from_winit(self.modifiers);
+                    let primary = mods.is_shortcut_primary();
+                    let is_alt = mods.alt;
+                    let is_shift = mods.shift;
+                    let printable =
+                        extract_printable_text(event.text.as_deref(), &event.logical_key);
 
-                    match event.physical_key {
-                        PhysicalKey::Code(KeyCode::Escape) => {
-                            if browser.url_bar_focused || browser.find_bar_active {
-                                browser.blur_url_bar();
-                                self.url_input.anchor = None;
-                                drop(browser);
-                                self.request_redraw();
+                    // Find Bar odaklıyken tuş yönlendirmesi
+                    if self.focus_target == FocusTarget::FindBar {
+                        match event.physical_key {
+                            PhysicalKey::Code(KeyCode::Escape) => {
+                                self.close_find_bar();
+                                return;
                             }
-                        }
-                        PhysicalKey::Code(KeyCode::Enter)
-                        | PhysicalKey::Code(KeyCode::NumpadEnter) => {
-                            if browser.url_bar_focused {
-                                browser.url_bar_focused = false;
-                                let text = self.url_input.text.clone();
-                                browser.url_bar_text = text.clone();
-                                let find = browser.find_bar_active;
-                                browser.find_bar_active = false;
-                                self.url_input.anchor = None;
-                                if find {
-                                    browser.set_find_query(text.clone());
-                                }
-                                drop(browser);
-                                if find {
-                                    self.find_in_active_page(&text);
+                            PhysicalKey::Code(KeyCode::Enter)
+                            | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+                                if is_shift {
+                                    self.find_prev();
                                 } else {
-                                    self.navigate_active(&text);
+                                    self.find_next();
+                                }
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::Backspace) => {
+                                self.find_bar.input.backspace();
+                                let q = self.find_bar.query().to_string();
+                                self.lock_browser().set_find_query(q.clone());
+                                self.find_in_active_page(&q, false);
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::Delete) if !(primary && is_alt) => {
+                                self.find_bar.input.delete();
+                                let q = self.find_bar.query().to_string();
+                                self.lock_browser().set_find_query(q.clone());
+                                self.find_in_active_page(&q, false);
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::Space) if !primary => {
+                                self.find_bar.input.insert_str(" ");
+                                let q = self.find_bar.query().to_string();
+                                self.lock_browser().set_find_query(q.clone());
+                                self.find_in_active_page(&q, false);
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::Home) => {
+                                self.find_bar.input.move_home(is_shift);
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::End) => {
+                                self.find_bar.input.move_end(is_shift);
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::ArrowLeft) if !primary && !is_alt => {
+                                self.find_bar.input.move_left(is_shift);
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::ArrowRight) if !primary && !is_alt => {
+                                self.find_bar.input.move_right(is_shift);
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyA) if primary => {
+                                self.find_bar.input.select_all();
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyC) if primary => {
+                                if let Some(sel) = self.find_bar.input.selected_text() {
+                                    crate::win_focus::clipboard_set_text(&sel);
+                                }
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyX) if primary => {
+                                if let Some(sel) = self.find_bar.input.selected_text() {
+                                    crate::win_focus::clipboard_set_text(&sel);
+                                    self.find_bar.input.delete_selection();
+                                    let q = self.find_bar.query().to_string();
+                                    self.lock_browser().set_find_query(q.clone());
+                                    self.find_in_active_page(&q, false);
+                                }
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyV) if primary => {
+                                if let Some(clip) = crate::win_focus::clipboard_get_text() {
+                                    let clean = sanitize_pasted_text(&clip);
+                                    self.find_bar.input.insert_str(&clean);
+                                    let q = self.find_bar.query().to_string();
+                                    self.lock_browser().set_find_query(q.clone());
+                                    self.find_in_active_page(&q, false);
+                                }
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyL) if primary => {
+                                self.focus_url_bar_and_select_all();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyF) if primary => {
+                                self.open_find_bar();
+                                return;
+                            }
+                            _ if !primary => {
+                                if let Some(text) = printable {
+                                    self.find_bar.input.insert_str(&text);
+                                    let q = self.find_bar.query().to_string();
+                                    self.lock_browser().set_find_query(q.clone());
+                                    self.find_in_active_page(&q, false);
+                                    return;
                                 }
                             }
+                            _ => {}
                         }
-                        PhysicalKey::Code(KeyCode::Backspace) => {
-                            if browser.url_bar_focused {
+                    }
+
+                    // URL Bar odaklıyken düzenleme tuşları
+                    if self.focus_target == FocusTarget::UrlBar {
+                        match event.physical_key {
+                            PhysicalKey::Code(KeyCode::Escape) => {
+                                {
+                                    let mut b = self.lock_browser();
+                                    b.blur_url_bar();
+                                }
+                                self.url_input.anchor = None;
+                                self.focus_target = FocusTarget::WebPage;
+                                self.focus_active_webview();
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::Enter)
+                            | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+                                let text = self.url_input.text.clone();
+                                {
+                                    let mut b = self.lock_browser();
+                                    b.url_bar_focused = false;
+                                    b.url_bar_text = text.clone();
+                                    b.find_bar_active = false;
+                                }
+                                self.url_input.anchor = None;
+                                self.focus_target = FocusTarget::WebPage;
+                                self.navigate_active(&text);
+                                self.focus_active_webview();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::Backspace) => {
                                 self.url_input.backspace();
-                                browser.url_bar_text = self.url_input.text.clone();
-                                browser.url_bar_select_all = false;
-                                drop(browser);
+                                {
+                                    let mut b = self.lock_browser();
+                                    b.url_bar_text = self.url_input.text.clone();
+                                    b.url_bar_select_all = false;
+                                }
                                 self.request_redraw();
+                                return;
                             }
-                        }
-                        PhysicalKey::Code(KeyCode::Delete) if !(primary && is_alt) => {
-                            if browser.url_bar_focused {
+                            PhysicalKey::Code(KeyCode::Delete) if !(primary && is_alt) => {
                                 self.url_input.delete();
-                                browser.url_bar_text = self.url_input.text.clone();
-                                browser.url_bar_select_all = false;
-                                drop(browser);
+                                {
+                                    let mut b = self.lock_browser();
+                                    b.url_bar_text = self.url_input.text.clone();
+                                    b.url_bar_select_all = false;
+                                }
                                 self.request_redraw();
+                                return;
                             }
-                        }
-                        PhysicalKey::Code(KeyCode::Space) => {
-                            if browser.url_bar_focused && !primary {
+                            PhysicalKey::Code(KeyCode::Space) if !primary => {
                                 self.url_input.insert_str(" ");
-                                browser.url_bar_text = self.url_input.text.clone();
-                                browser.url_bar_select_all = false;
-                                drop(browser);
+                                {
+                                    let mut b = self.lock_browser();
+                                    b.url_bar_text = self.url_input.text.clone();
+                                    b.url_bar_select_all = false;
+                                }
                                 self.request_redraw();
+                                return;
                             }
-                        }
-                        PhysicalKey::Code(KeyCode::KeyA) if primary && browser.url_bar_focused => {
-                            self.url_input.select_all();
-                            drop(browser);
-                            self.request_redraw();
-                        }
-                        PhysicalKey::Code(KeyCode::KeyC) if primary && browser.url_bar_focused => {
-                            if let Some(sel) = self.url_input.selected_text() {
-                                crate::win_focus::clipboard_set_text(&sel);
+                            PhysicalKey::Code(KeyCode::Home) => {
+                                self.url_input.move_home(is_shift);
+                                self.lock_browser().url_bar_select_all = false;
+                                self.request_redraw();
+                                return;
                             }
-                            drop(browser);
-                        }
-                        PhysicalKey::Code(KeyCode::KeyX) if primary && browser.url_bar_focused => {
-                            if let Some(sel) = self.url_input.selected_text() {
-                                crate::win_focus::clipboard_set_text(&sel);
-                                self.url_input.delete_selection();
-                                browser.url_bar_text = self.url_input.text.clone();
-                                browser.url_bar_select_all = false;
+                            PhysicalKey::Code(KeyCode::End) => {
+                                self.url_input.move_end(is_shift);
+                                self.lock_browser().url_bar_select_all = false;
+                                self.request_redraw();
+                                return;
                             }
-                            drop(browser);
-                            self.request_redraw();
-                        }
-                        PhysicalKey::Code(KeyCode::KeyV) if primary && browser.url_bar_focused => {
-                            if let Some(clip) = crate::win_focus::clipboard_get_text() {
-                                let clean = clip.replace(['\r', '\n'], "");
-                                self.url_input.insert_str(&clean);
-                                browser.url_bar_text = self.url_input.text.clone();
-                                browser.url_bar_select_all = false;
+                            PhysicalKey::Code(KeyCode::ArrowLeft) if !primary && !is_alt => {
+                                self.url_input.move_left(is_shift);
+                                self.lock_browser().url_bar_select_all = false;
+                                self.request_redraw();
+                                return;
                             }
-                            drop(browser);
-                            self.request_redraw();
+                            PhysicalKey::Code(KeyCode::ArrowRight) if !primary && !is_alt => {
+                                self.url_input.move_right(is_shift);
+                                self.lock_browser().url_bar_select_all = false;
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyA) if primary => {
+                                self.url_input.select_all();
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyC) if primary => {
+                                if let Some(sel) = self.url_input.selected_text() {
+                                    crate::win_focus::clipboard_set_text(&sel);
+                                }
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyX) if primary => {
+                                if let Some(sel) = self.url_input.selected_text() {
+                                    crate::win_focus::clipboard_set_text(&sel);
+                                    self.url_input.delete_selection();
+                                    let mut b = self.lock_browser();
+                                    b.url_bar_text = self.url_input.text.clone();
+                                    b.url_bar_select_all = false;
+                                }
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyV) if primary => {
+                                if let Some(clip) = crate::win_focus::clipboard_get_text() {
+                                    let clean = sanitize_pasted_text(&clip);
+                                    self.url_input.insert_str(&clean);
+                                    let mut b = self.lock_browser();
+                                    b.url_bar_text = self.url_input.text.clone();
+                                    b.url_bar_select_all = false;
+                                }
+                                self.request_redraw();
+                                return;
+                            }
+                            _ if !primary => {
+                                if let Some(text) = printable {
+                                    self.url_input.insert_str(&text);
+                                    {
+                                        let mut b = self.lock_browser();
+                                        b.url_bar_text = self.url_input.text.clone();
+                                        b.url_bar_select_all = false;
+                                    }
+                                    self.request_redraw();
+                                    return;
+                                }
+                            }
+                            _ => {}
                         }
+                    }
+
+                    // Global kısayollar (AltGr ve normal yazma asla yutulmaz)
+                    match event.physical_key {
                         PhysicalKey::Code(KeyCode::Tab) if primary => {
-                            drop(browser);
                             self.switch_to_next_tab();
                         }
                         PhysicalKey::Code(KeyCode::F5) => {
-                            drop(browser);
                             self.reload_active();
                         }
                         PhysicalKey::Code(KeyCode::KeyR) if primary => {
-                            drop(browser);
                             self.reload_active();
                         }
                         PhysicalKey::Code(KeyCode::KeyN) if primary && is_shift => {
-                            drop(browser);
                             self.create_incognito_tab();
                         }
                         PhysicalKey::Code(KeyCode::KeyT) if primary => {
-                            drop(browser);
                             self.create_tab("about:welcome");
                         }
                         PhysicalKey::Code(KeyCode::KeyW) if primary => {
-                            let active_id = browser.active_tab_id();
-                            drop(browser);
+                            let active_id = self.lock_browser().active_tab_id();
                             if let Some(id) = active_id {
                                 self.close_tab(id);
                             }
                         }
                         PhysicalKey::Code(KeyCode::Equal) if primary => {
-                            drop(browser);
                             self.zoom_active(ZoomChange::In);
                         }
                         PhysicalKey::Code(KeyCode::Minus) if primary => {
-                            drop(browser);
                             self.zoom_active(ZoomChange::Out);
                         }
                         PhysicalKey::Code(KeyCode::Digit0) if primary => {
-                            drop(browser);
                             self.zoom_active(ZoomChange::Reset);
                         }
                         PhysicalKey::Code(KeyCode::KeyD) if primary => {
-                            browser.toggle_bookmark_active();
-                            drop(browser);
+                            self.lock_browser().toggle_bookmark_active();
                             self.request_redraw();
                         }
                         PhysicalKey::Code(KeyCode::KeyY) if primary => {
-                            drop(browser);
                             self.navigate_active("about:history");
                         }
                         PhysicalKey::Code(KeyCode::KeyJ) if primary => {
-                            drop(browser);
                             self.navigate_active("about:downloads");
                         }
                         PhysicalKey::Code(KeyCode::Comma) if primary => {
-                            drop(browser);
                             self.navigate_active("about:settings");
                         }
                         PhysicalKey::Code(KeyCode::KeyA) if primary && is_shift => {
-                            let active_info = browser
-                                .active_tab()
-                                .filter(|t| !t.incognito && t.url.starts_with("https://"))
-                                .map(|t| (t.id, t.url.clone()));
-                            if let Some((tab_id, url)) = active_info {
-                                browser.autofill.approve(tab_id, &url);
-                            }
-                            drop(browser);
+                            let active_info = {
+                                let mut browser = self.lock_browser();
+                                let info = browser
+                                    .active_tab()
+                                    .filter(|t| !t.incognito && t.url.starts_with("https://"))
+                                    .map(|t| (t.id, t.url.clone()));
+                                if let Some((tab_id, ref url)) = info {
+                                    browser.autofill.approve(tab_id, url);
+                                }
+                                info
+                            };
+                            let _ = active_info;
                             self.apply_password_autofill();
                             self.request_redraw();
                         }
                         PhysicalKey::Code(KeyCode::KeyP) if primary && is_shift => {
-                            drop(browser);
                             self.navigate_active("about:passwords");
                         }
                         PhysicalKey::Code(KeyCode::KeyS) if primary && is_shift => {
-                            drop(browser);
                             self.navigate_active("about:sync");
                         }
                         PhysicalKey::Code(KeyCode::KeyE) if primary && is_shift => {
-                            drop(browser);
                             self.navigate_active("about:extensions");
                         }
                         PhysicalKey::Code(KeyCode::KeyB) if primary => {
-                            drop(browser);
                             self.navigate_active("about:bookmarks");
                         }
                         PhysicalKey::Code(KeyCode::KeyF) if primary => {
-                            drop(browser);
                             self.open_find_bar();
                         }
-                        PhysicalKey::Code(KeyCode::KeyI) if primary && is_alt => {
-                            drop(browser);
+                        PhysicalKey::Code(KeyCode::KeyI)
+                            if mods.ctrl && is_alt && printable.is_none() =>
+                        {
                             self.open_devtools();
                         }
-                        PhysicalKey::Code(KeyCode::Delete) if primary && is_alt => {
-                            browser.clear_browsing_data();
-                            drop(browser);
+                        PhysicalKey::Code(KeyCode::Delete) if mods.ctrl && is_alt => {
+                            self.lock_browser().clear_browsing_data();
                             self.clear_webview_data();
                         }
-                        PhysicalKey::Code(KeyCode::PageUp) => {
-                            let vh = browser.viewport_height;
-                            drop(browser);
+                        PhysicalKey::Code(KeyCode::PageUp)
+                            if self.focus_target == FocusTarget::WebPage =>
+                        {
+                            let vh = self.lock_browser().viewport_height;
                             self.smooth_scroll_by(-vh * 0.8);
                         }
-                        PhysicalKey::Code(KeyCode::PageDown) => {
-                            let vh = browser.viewport_height;
-                            drop(browser);
+                        PhysicalKey::Code(KeyCode::PageDown)
+                            if self.focus_target == FocusTarget::WebPage =>
+                        {
+                            let vh = self.lock_browser().viewport_height;
                             self.smooth_scroll_by(vh * 0.8);
                         }
-                        PhysicalKey::Code(KeyCode::Home) => {
-                            if browser.url_bar_focused {
-                                self.url_input.move_home(is_shift);
-                                browser.url_bar_select_all = false;
-                                drop(browser);
-                                self.request_redraw();
-                            } else {
-                                drop(browser);
-                                self.smooth_scroll_to(0.0);
-                            }
+                        PhysicalKey::Code(KeyCode::Home)
+                            if self.focus_target == FocusTarget::WebPage =>
+                        {
+                            self.smooth_scroll_to(0.0);
                         }
-                        PhysicalKey::Code(KeyCode::End) => {
-                            if browser.url_bar_focused {
-                                self.url_input.move_end(is_shift);
-                                browser.url_bar_select_all = false;
-                                drop(browser);
-                                self.request_redraw();
-                            } else {
-                                let max = browser.max_scroll_offset();
-                                drop(browser);
-                                self.smooth_scroll_to(max);
-                            }
+                        PhysicalKey::Code(KeyCode::End)
+                            if self.focus_target == FocusTarget::WebPage =>
+                        {
+                            let max = self.lock_browser().max_scroll_offset();
+                            self.smooth_scroll_to(max);
                         }
-                        PhysicalKey::Code(KeyCode::ArrowUp) => {
-                            drop(browser);
+                        PhysicalKey::Code(KeyCode::ArrowUp)
+                            if self.focus_target == FocusTarget::WebPage =>
+                        {
                             self.smooth_scroll_by(-40.0);
                         }
-                        PhysicalKey::Code(KeyCode::ArrowDown) => {
-                            drop(browser);
+                        PhysicalKey::Code(KeyCode::ArrowDown)
+                            if self.focus_target == FocusTarget::WebPage =>
+                        {
                             self.smooth_scroll_by(40.0);
                         }
-                        PhysicalKey::Code(KeyCode::ArrowLeft) if primary || is_alt => {
-                            drop(browser);
+                        PhysicalKey::Code(KeyCode::ArrowLeft)
+                            if (primary || is_alt) && self.focus_target == FocusTarget::WebPage =>
+                        {
                             self.go_back_active();
                         }
-                        PhysicalKey::Code(KeyCode::ArrowRight) if primary || is_alt => {
-                            drop(browser);
+                        PhysicalKey::Code(KeyCode::ArrowRight)
+                            if (primary || is_alt) && self.focus_target == FocusTarget::WebPage =>
+                        {
                             self.go_forward_active();
-                        }
-                        PhysicalKey::Code(KeyCode::ArrowLeft) if browser.url_bar_focused => {
-                            self.url_input.move_left(is_shift);
-                            browser.url_bar_select_all = false;
-                            drop(browser);
-                            self.request_redraw();
-                        }
-                        PhysicalKey::Code(KeyCode::ArrowRight) if browser.url_bar_focused => {
-                            self.url_input.move_right(is_shift);
-                            browser.url_bar_select_all = false;
-                            drop(browser);
-                            self.request_redraw();
                         }
                         PhysicalKey::Code(KeyCode::KeyL) if primary && is_shift => {
                             // Cmd/Ctrl + Shift + L → OxiVault kasasını kilitle
-                            drop(browser);
                             self.lock_vault_now();
                         }
                         PhysicalKey::Code(KeyCode::KeyL) if primary => {
-                            // Cmd+L / Ctrl+L → focus URL bar
-                            drop(browser);
                             self.focus_url_bar_and_select_all();
                         }
-                        _ => {
-                            // Text input for URL bar
-                            if browser.url_bar_focused && !primary {
-                                if let Some(ref text) = event.text {
-                                    let mut inserted = String::new();
-                                    for ch in text.chars() {
-                                        if ch >= ' ' && ch != '\x7f' {
-                                            inserted.push(ch);
-                                        }
-                                    }
-                                    if !inserted.is_empty() {
-                                        self.url_input.insert_str(&inserted);
-                                        browser.url_bar_text = self.url_input.text.clone();
-                                        browser.url_bar_select_all = false;
-                                        drop(browser);
-                                        self.request_redraw();
-                                    }
-                                }
-                            }
-                        }
+                        _ => {}
                     }
                 }
             }
@@ -730,6 +921,8 @@ impl ApplicationHandler for BrowserApp {
             self.refresh_active_if_vault_page();
             self.request_redraw();
         }
+        self.drain_pending_webview_focus();
+        self.drain_pending_find_results();
         self.apply_password_autofill();
         let browser_loading = self
             .ui
@@ -748,8 +941,21 @@ impl BrowserApp {
     fn lock_browser(&self) -> std::sync::MutexGuard<'_, Browser> {
         self.ui.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    fn webview_bounds_for(physical_width: u32, physical_height: u32, scale: f64) -> WryRect {
-        let logical_chrome = CHROME_HEIGHT as f64;
+    fn top_chrome_height(&self) -> f32 {
+        CHROME_HEIGHT
+            + if self.find_bar.open {
+                FIND_BAR_HEIGHT
+            } else {
+                0.0
+            }
+    }
+
+    fn webview_bounds_for_chrome_height(
+        physical_width: u32,
+        physical_height: u32,
+        scale: f64,
+        logical_chrome: f64,
+    ) -> WryRect {
         WryRect {
             position: WryLogicalPosition::new(0.0, logical_chrome).into(),
             size: WryLogicalSize::new(
@@ -760,13 +966,27 @@ impl BrowserApp {
         }
     }
 
+    fn webview_bounds_for(physical_width: u32, physical_height: u32, scale: f64) -> WryRect {
+        Self::webview_bounds_for_chrome_height(
+            physical_width,
+            physical_height,
+            scale,
+            CHROME_HEIGHT as f64,
+        )
+    }
+
     fn current_webview_bounds(&self) -> WryRect {
         let size = self
             .window
             .as_ref()
             .map(|window| window.inner_size())
             .unwrap_or_else(|| winit::dpi::PhysicalSize::new(1024, 768));
-        Self::webview_bounds_for(size.width, size.height, self.scale_factor)
+        Self::webview_bounds_for_chrome_height(
+            size.width,
+            size.height,
+            self.scale_factor,
+            self.top_chrome_height() as f64,
+        )
     }
 
     fn sync_webviews(&mut self) {
@@ -829,8 +1049,11 @@ impl BrowserApp {
         let browser_for_download_finished = self.ui.clone();
         let browser_for_ipc = self.ui.clone();
         let shortcuts_for_ipc = self.pending_shortcuts.clone();
+        let shortcut_limiter_for_ipc = self.shortcut_limiter.clone();
         let vault_actions_for_ipc = self.pending_vault_actions.clone();
         let copy_texts_for_ipc = self.pending_copy_texts.clone();
+        let webview_focus_for_ipc = self.pending_webview_focus.clone();
+        let find_results_for_ipc = self.pending_find_results.clone();
 
         let init_script = format!(
             "{}\n{}",
@@ -880,6 +1103,13 @@ impl BrowserApp {
                         }
                     }
                     "shortcut" => {
+                        let allowed = shortcut_limiter_for_ipc
+                            .lock()
+                            .map(|mut limiter| limiter.allow())
+                            .unwrap_or(false);
+                        if !allowed {
+                            return;
+                        }
                         if let Some(raw_action) = message.action {
                             if let Some(action) = parse_shortcut_action(&raw_action) {
                                 if let Ok(mut queue) = shortcuts_for_ipc.lock() {
@@ -909,6 +1139,18 @@ impl BrowserApp {
                                         queue.push((tab_id, source_url, text));
                                     }
                                 }
+                            }
+                        }
+                    }
+                    "webview-focus" => {
+                        if let Ok(mut flag) = webview_focus_for_ipc.lock() {
+                            *flag = true;
+                        }
+                    }
+                    "find-result" => {
+                        if let (Some(active), Some(total)) = (message.active, message.total) {
+                            if let Ok(mut slot) = find_results_for_ipc.lock() {
+                                *slot = Some((tab_id, active, total));
                             }
                         }
                     }
@@ -1215,18 +1457,31 @@ impl BrowserApp {
         self.request_redraw();
     }
 
-    fn find_in_active_page(&mut self, query: &str) {
+    fn find_in_active_page(&mut self, query: &str, backwards: bool) {
         if query.trim().is_empty() {
-            return;
+            self.find_bar.clear_counts();
         }
-        let escaped = js_string(query);
+        let script = find_bar::build_find_script(query, backwards);
         if let Some(webview) = self.active_webview() {
-            let _ = webview.evaluate_script(&format!(
-                "window.find({}, false, false, true, false, false, false);",
-                escaped
-            ));
+            let _ = webview.evaluate_script(&script);
         }
         self.request_redraw();
+    }
+
+    fn find_next(&mut self) {
+        let q = self.find_bar.query().to_string();
+        if !q.trim().is_empty() {
+            self.lock_browser().set_find_query(q.clone());
+            self.find_in_active_page(&q, false);
+        }
+    }
+
+    fn find_prev(&mut self) {
+        let q = self.find_bar.query().to_string();
+        if !q.trim().is_empty() {
+            self.lock_browser().set_find_query(q.clone());
+            self.find_in_active_page(&q, true);
+        }
     }
 
     fn open_devtools(&self) {
@@ -1250,6 +1505,7 @@ impl BrowserApp {
             b.url_bar_text.clone()
         };
         self.url_input.set_text(url_text, true);
+        self.focus_target = FocusTarget::UrlBar;
         if let Some(w) = &self.window {
             crate::win_focus::focus_parent_window(w);
         }
@@ -1260,18 +1516,76 @@ impl BrowserApp {
         let previous = {
             let mut b = self.lock_browser();
             let prev = b.last_find_query.clone();
-            b.url_bar_focused = true;
-            b.url_bar_select_all = true;
+            b.url_bar_focused = false;
+            b.url_bar_select_all = false;
             b.find_bar_active = true;
-            b.url_bar_text = prev.clone();
-            b.status_message = "Find: sorguyu yazıp Enter'a basınca sayfada aranır".to_string();
             prev
         };
-        self.url_input.set_text(previous, true);
+        self.find_bar.open_with_last(&previous);
+        self.focus_target = FocusTarget::FindBar;
+        self.update_webview_bounds();
         if let Some(w) = &self.window {
             crate::win_focus::focus_parent_window(w);
         }
         self.request_redraw();
+    }
+
+    fn close_find_bar(&mut self) {
+        self.find_bar.close();
+        {
+            let mut b = self.lock_browser();
+            b.find_bar_active = false;
+        }
+        if self.focus_target == FocusTarget::FindBar {
+            self.focus_target = FocusTarget::WebPage;
+        }
+        self.update_webview_bounds();
+        self.focus_active_webview();
+        self.request_redraw();
+    }
+
+    fn toggle_find_bar(&mut self) {
+        if self.find_bar.open {
+            self.close_find_bar();
+        } else {
+            self.open_find_bar();
+        }
+    }
+
+    fn drain_pending_webview_focus(&mut self) {
+        let focused = match self.pending_webview_focus.lock() {
+            Ok(mut flag) => {
+                let prev = *flag;
+                *flag = false;
+                prev
+            }
+            Err(_) => false,
+        };
+        if focused {
+            let changed = self.focus_target != FocusTarget::WebPage
+                || self.lock_browser().url_bar_focused;
+            if changed {
+                self.focus_target = FocusTarget::WebPage;
+                self.url_input.anchor = None;
+                self.lock_browser().blur_url_bar();
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn drain_pending_find_results(&mut self) {
+        let result = match self.pending_find_results.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => return,
+        };
+        if let Some((tab_id, active, total)) = result {
+            let active_id = self.lock_browser().active_tab_id();
+            if self.find_bar.open && active_id == Some(tab_id) {
+                let capped_total = total.min(1_000_000);
+                self.find_bar.set_match_counts(active, capped_total);
+                self.request_redraw();
+            }
+        }
     }
 
     fn drain_pending_shortcuts(&mut self) {
@@ -1596,10 +1910,11 @@ impl BrowserApp {
 
         // Browser'dan render et (tek lock; HiDPI ölçekli)
         let scale = self.scale_factor as f32;
+        let top_chrome = self.top_chrome_height();
         let (page_pixmap, chrome, scroll_offset, max_scroll, page_background) = {
             let ui = self.ui.clone();
             let mut browser = ui.lock().unwrap_or_else(|p| p.into_inner());
-            let chrome_px = (CHROME_HEIGHT * scale).round() as u32;
+            let chrome_px = (top_chrome * scale).round() as u32;
             let page_height = height.saturating_sub(chrome_px).max(1);
             if browser.layout_result.is_some() {
                 browser.relayout(width as f32, page_height as f32);
@@ -1648,7 +1963,7 @@ impl BrowserApp {
         let logical_width = width as f32 / scale;
 
         // Page area background
-        let page_area_top = (CHROME_HEIGHT * scale) as u32;
+        let page_area_top = (top_chrome * scale) as u32;
         let page_area_h = (height as f32 - page_area_top as f32).max(0.0);
         crate::render::fill_solid_rect(
             pixmap,
@@ -1664,13 +1979,21 @@ impl BrowserApp {
                 pixmap,
                 &page_pixmap,
                 0,
-                (CHROME_HEIGHT * scale) as u32,
+                page_area_top,
                 scroll_offset * scale,
                 max_scroll * scale,
             );
-            draw_scrollbar(pixmap, width, height, scroll_offset * scale, max_scroll * scale, scale);
+            draw_scrollbar(
+                pixmap,
+                width,
+                height,
+                top_chrome,
+                scroll_offset * scale,
+                max_scroll * scale,
+                scale,
+            );
         } else {
-            draw_empty_page(pixmap, width, height, page_background, scale);
+            draw_empty_page(pixmap, width, height, top_chrome, page_background, scale);
         }
         draw_chrome_shell(
             pixmap,
@@ -1682,6 +2005,25 @@ impl BrowserApp {
             scale,
             logical_width,
         );
+        if self.find_bar.open {
+            let hovered_find = match self.hovered_toolbar_btn {
+                Some(ChromeHit::FindInput) => Some(FindBarHit::Input),
+                Some(ChromeHit::FindPrev) => Some(FindBarHit::Prev),
+                Some(ChromeHit::FindNext) => Some(FindBarHit::Next),
+                Some(ChromeHit::FindClose) => Some(FindBarHit::Close),
+                _ => None,
+            };
+            find_bar::draw_find_bar(
+                pixmap,
+                width,
+                CHROME_HEIGHT,
+                &self.find_bar,
+                self.focus_target == FocusTarget::FindBar,
+                hovered_find,
+                scale,
+                logical_width,
+            );
+        }
 
         if let Some(ref mut window) = self.window {
             let mode_tag = if chrome.incognito { " [Gizli]" } else { "" };
@@ -1895,7 +2237,24 @@ fn shortcut_forwarder_script() -> &'static str {
 (function () {
   if (window.__oxiShortcutForwarderInstalled) return;
   window.__oxiShortcutForwarderInstalled = true;
+  function isEditable(el) {
+    if (!el) return false;
+    var tag = (el.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  }
+  function notifyFocus() {
+    try {
+      window.ipc.postMessage(JSON.stringify({ kind: 'webview-focus' }));
+    } catch (_) {}
+  }
+  document.addEventListener('focusin', notifyFocus, true);
+  document.addEventListener('pointerdown', notifyFocus, true);
   document.addEventListener('keydown', function (e) {
+    var altGr = e.ctrlKey && e.altKey && !e.metaKey;
+    var editable = isEditable(e.target);
+    if (altGr) {
+      return;
+    }
     var primary = e.ctrlKey || e.metaKey;
     var k = (e.key || '').toLowerCase();
     var action = null;
@@ -1917,9 +2276,9 @@ fn shortcut_forwarder_script() -> &'static str {
       action = 'reload';
     } else if (primary && k === 'tab') {
       action = 'next-tab';
-    } else if ((e.altKey || e.ctrlKey) && e.key === 'ArrowLeft') {
+    } else if (!editable && (e.altKey || e.ctrlKey) && e.key === 'ArrowLeft') {
       action = 'back';
-    } else if ((e.altKey || e.ctrlKey) && e.key === 'ArrowRight') {
+    } else if (!editable && (e.altKey || e.ctrlKey) && e.key === 'ArrowRight') {
       action = 'forward';
     }
     if (action) {
@@ -2296,10 +2655,21 @@ fn draw_toolbar(
         refresh_hover,
         scale,
     );
+    // Find toggle button (Ctrl+F)
+    let find_hover = hovered_toolbar_btn == Some(ChromeHit::FindToggle);
+    draw_nav_button(
+        pixmap,
+        120.0 * scale,
+        btn_y,
+        "search",
+        true,
+        find_hover,
+        scale,
+    );
 
     // URL bar
-    let address_x = 128.0 * scale;
-    let address_w = (logical_width - 128.0 - 126.0).max(140.0) * scale;
+    let address_x = 158.0 * scale;
+    let address_w = (logical_width - 158.0 - 126.0).max(140.0) * scale;
 
     // URL bar background
     let url_bg = if chrome.url_bar_focused {
@@ -2355,7 +2725,7 @@ fn draw_toolbar(
     };
     let text_x = address_x + 32.0 * scale;
     let text_y = y + 18.0 * scale;
-    let max_text_w = (address_w - 80.0 * scale).max(0.0);
+    let max_text_w = (address_w - 110.0 * scale).max(0.0);
     let font_px = 13.0 * scale;
     let url_text = fit_text(url_display, max_text_w / scale, 13.0);
 
@@ -2389,7 +2759,7 @@ fn draw_toolbar(
         &url_text,
         text_x,
         text_y,
-        address_w - 78.0 * scale,
+        max_text_w,
         font_px,
         url_color,
         TextAlign::Left,
@@ -2409,6 +2779,35 @@ fn draw_toolbar(
             Color::new(32, 33, 36, 255),
         );
     }
+
+    // Search action button inside URL bar (left of bookmark star)
+    let search_hover = hovered_toolbar_btn == Some(ChromeHit::SearchAction);
+    let search_x = address_x + address_w - 68.0 * scale;
+    let search_y = y + 13.0 * scale;
+    if search_hover {
+        fill_rounded_rect(
+            pixmap,
+            search_x,
+            search_y,
+            26.0 * scale,
+            26.0 * scale,
+            13.0 * scale,
+            Color::new(224, 228, 234, 255),
+        );
+    }
+    let search_icon_color = if search_hover {
+        Color::new(32, 33, 36, 255)
+    } else {
+        Color::new(95, 99, 104, 255)
+    };
+    icons::draw_icon(
+        pixmap,
+        "search",
+        search_x + 5.0 * scale,
+        search_y + 5.0 * scale,
+        16.0 * scale,
+        search_icon_color,
+    );
 
     // Star/bookmark button
     let star_hover = hovered_toolbar_btn == Some(ChromeHit::Bookmark);
@@ -2485,13 +2884,13 @@ fn draw_toolbar(
     let menu_hover = hovered_toolbar_btn == Some(ChromeHit::Menu);
     draw_nav_button(pixmap, width - 42.0 * scale, btn_y, "menu", true, menu_hover, scale);
 
-    // Zoom pill inside URL bar (right side, left of bookmark star) when zoom != 100%
+    // Zoom pill inside URL bar (right side, left of search button) when zoom != 100%
     if chrome.zoom_percent != DEFAULT_ZOOM_PERCENT {
         let zoom_label = format!("{}%", chrome.zoom_percent);
         crate::render::draw_ui_text(
             pixmap,
             &zoom_label,
-            address_x + address_w - 78.0 * scale,
+            address_x + address_w - 112.0 * scale,
             y + 20.0 * scale,
             40.0 * scale,
             11.0 * scale,
@@ -2505,17 +2904,18 @@ fn draw_scrollbar(
     pixmap: &mut Pixmap,
     width: u32,
     height: u32,
+    top_chrome: f32,
     scroll_offset: f32,
     max_scroll: f32,
     scale: f32,
 ) {
-    let page_height = (height as f32 - (CHROME_HEIGHT * scale)) as f32;
+    let page_height = (height as f32 - (top_chrome * scale)) as f32;
     if page_height <= 0.0 || max_scroll <= 0.0 {
         return;
     }
 
     let sb_x = width as f32 - (SCROLLBAR_WIDTH + 2.0) * scale;
-    let sb_y = CHROME_HEIGHT * scale;
+    let sb_y = top_chrome * scale;
     let sb_h = page_height;
 
     // Track background
@@ -2544,13 +2944,20 @@ fn draw_scrollbar(
     );
 }
 
-fn draw_empty_page(pixmap: &mut Pixmap, width: u32, height: u32, background: Color, scale: f32) {
+fn draw_empty_page(
+    pixmap: &mut Pixmap,
+    width: u32,
+    height: u32,
+    top_chrome: f32,
+    background: Color,
+    scale: f32,
+) {
     crate::render::fill_solid_rect(
         pixmap,
         0.0,
-        CHROME_HEIGHT * scale,
+        top_chrome * scale,
         width as f32,
-        (height as f32 - CHROME_HEIGHT * scale).max(0.0),
+        (height as f32 - top_chrome * scale).max(0.0),
         background,
     );
 }
@@ -2777,7 +3184,19 @@ fn hit_test(
     logical_width: f32,
     tab_count: usize,
     active_tab: usize,
+    find_bar_open: bool,
 ) -> Option<ChromeHit> {
+    if find_bar_open {
+        if let Some(find_hit) = find_bar::hit_test(mx, my, logical_width, CHROME_HEIGHT) {
+            return Some(match find_hit {
+                FindBarHit::Input => ChromeHit::FindInput,
+                FindBarHit::Prev => ChromeHit::FindPrev,
+                FindBarHit::Next => ChromeHit::FindNext,
+                FindBarHit::Close => ChromeHit::FindClose,
+            });
+        }
+    }
+
     let toolbar_y = TAB_STRIP_HEIGHT;
 
     // Back button: x=12..42, y=toolbar_y+10..toolbar_y+40
@@ -2792,10 +3211,22 @@ fn hit_test(
     if mx >= 84.0 && mx < 114.0 && my >= toolbar_y + 10.0 && my < toolbar_y + 40.0 {
         return Some(ChromeHit::Refresh);
     }
+    // Find toggle button (Ctrl+F): x=120..150
+    if mx >= 120.0 && mx < 150.0 && my >= toolbar_y + 10.0 && my < toolbar_y + 40.0 {
+        return Some(ChromeHit::FindToggle);
+    }
 
-    // URL bar: x=128..width-126, y=toolbar_y+8..toolbar_y+44
-    let url_x = 128.0;
+    // URL bar: x=158..width-126, y=toolbar_y+8..toolbar_y+44
+    let url_x = 158.0;
     let url_right = (logical_width - 126.0).max(url_x + 100.0);
+    // Search action icon inside URL bar, left of bookmark star
+    if mx >= url_right - 68.0
+        && mx < url_right - 42.0
+        && my >= toolbar_y + 10.0
+        && my < toolbar_y + 42.0
+    {
+        return Some(ChromeHit::SearchAction);
+    }
     // Bookmark star at the right side of URL bar
     if mx >= url_right - 42.0
         && mx < url_right - 10.0
@@ -2885,25 +3316,58 @@ mod tests {
     #[test]
     fn hit_test_matches_toolbar_controls() {
         let w = 1200.0;
-        assert_eq!(hit_test(25.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::Back));
-        assert_eq!(hit_test(60.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::Forward));
-        assert_eq!(hit_test(95.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::Refresh));
-        assert_eq!(hit_test(300.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0), Some(ChromeHit::UrlBar));
+        let url_right = w - 126.0;
+        assert_eq!(hit_test(25.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Back));
+        assert_eq!(hit_test(60.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Forward));
+        assert_eq!(hit_test(95.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Refresh));
+        assert_eq!(hit_test(135.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::FindToggle));
+        assert_eq!(hit_test(300.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::UrlBar));
         assert_eq!(
-            hit_test(w - 152.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            hit_test(url_right - 55.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
+            Some(ChromeHit::SearchAction)
+        );
+        assert_eq!(
+            hit_test(w - 152.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
             Some(ChromeHit::Bookmark)
         );
         assert_eq!(
-            hit_test(w - 100.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            hit_test(w - 100.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
             Some(ChromeHit::Vault)
         );
         assert_eq!(
-            hit_test(w - 64.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            hit_test(w - 64.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
             Some(ChromeHit::Profile)
         );
         assert_eq!(
-            hit_test(w - 28.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0),
+            hit_test(w - 28.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
             Some(ChromeHit::Menu)
+        );
+    }
+
+    #[test]
+    fn hit_test_matches_find_bar_when_open_and_ignores_when_closed() {
+        let w = 1200.0;
+        let r = find_bar::FindBarRects::compute(w, CHROME_HEIGHT);
+
+        assert_eq!(
+            hit_test(r.input_x + 12.0, r.input_y + 12.0, w, 1, 0, false),
+            None
+        );
+        assert_eq!(
+            hit_test(r.input_x + 12.0, r.input_y + 12.0, w, 1, 0, true),
+            Some(ChromeHit::FindInput)
+        );
+        assert_eq!(
+            hit_test(r.prev_x + 10.0, r.prev_y + 10.0, w, 1, 0, true),
+            Some(ChromeHit::FindPrev)
+        );
+        assert_eq!(
+            hit_test(r.next_x + 10.0, r.next_y + 10.0, w, 1, 0, true),
+            Some(ChromeHit::FindNext)
+        );
+        assert_eq!(
+            hit_test(r.close_x + 10.0, r.close_y + 10.0, w, 1, 0, true),
+            Some(ChromeHit::FindClose)
         );
     }
 
@@ -2911,9 +3375,9 @@ mod tests {
     fn hit_test_matches_multiple_tab_close_and_new_tab_buttons() {
         let w = 1200.0;
         // max_tab_w = clamp(300, 120, 220) = 220, tab 0: 12..232, tab 1: 234..454, plus: 456..484
-        assert_eq!(hit_test(218.0, 20.0, w, 2, 1), Some(ChromeHit::CloseTab(0)));
-        assert_eq!(hit_test(440.0, 20.0, w, 2, 1), Some(ChromeHit::CloseTab(1)));
-        assert_eq!(hit_test(470.0, 20.0, w, 2, 1), Some(ChromeHit::NewTab));
+        assert_eq!(hit_test(218.0, 20.0, w, 2, 1, false), Some(ChromeHit::CloseTab(0)));
+        assert_eq!(hit_test(440.0, 20.0, w, 2, 1, false), Some(ChromeHit::CloseTab(1)));
+        assert_eq!(hit_test(470.0, 20.0, w, 2, 1, false), Some(ChromeHit::NewTab));
         assert_eq!(hit_test_tab(80.0, 20.0, 2, 1, w), Some(0));
         assert_eq!(hit_test_tab(300.0, 20.0, 2, 1, w), Some(1));
     }
@@ -2927,6 +3391,24 @@ mod tests {
         assert!((pos.y - CHROME_HEIGHT as f64).abs() < 0.01);
         assert!((size.width - 1200.0).abs() < 0.01);
         assert!((size.height - (800.0 - CHROME_HEIGHT as f64)).abs() < 0.01);
+    }
+
+    #[test]
+    fn webview_bounds_adjust_for_find_bar_height() {
+        let closed = BrowserApp::webview_bounds_for_chrome_height(1200, 800, 1.0, CHROME_HEIGHT as f64);
+        let open = BrowserApp::webview_bounds_for_chrome_height(
+            1200,
+            800,
+            1.0,
+            (CHROME_HEIGHT + FIND_BAR_HEIGHT) as f64,
+        );
+        let closed_pos: WryLogicalPosition<f64> = closed.position.to_logical(1.0);
+        let closed_size: WryLogicalSize<f64> = closed.size.to_logical(1.0);
+        let open_pos: WryLogicalPosition<f64> = open.position.to_logical(1.0);
+        let open_size: WryLogicalSize<f64> = open.size.to_logical(1.0);
+
+        assert!((open_pos.y - closed_pos.y - FIND_BAR_HEIGHT as f64).abs() < 0.01);
+        assert!((closed_size.height - open_size.height - FIND_BAR_HEIGHT as f64).abs() < 0.01);
     }
 
     #[test]

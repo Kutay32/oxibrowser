@@ -8,7 +8,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 #[cfg(windows)]
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 #[cfg(windows)]
@@ -66,12 +66,13 @@ pub fn clipboard_get_text() -> Option<String> {
                 return None;
             }
 
-            let mut len = 0usize;
-            while *ptr.add(len) != 0 {
-                len += 1;
+            let max_u16 = GlobalSize(hglobal) / core::mem::size_of::<u16>();
+            if max_u16 == 0 {
+                let _ = GlobalUnlock(hglobal);
+                return None;
             }
-            let slice = core::slice::from_raw_parts(ptr, len);
-            let text = String::from_utf16_lossy(slice);
+            let slice = core::slice::from_raw_parts(ptr, max_u16);
+            let text = decode_bounded_utf16(slice);
             let _ = GlobalUnlock(hglobal);
             Some(text)
         }
@@ -127,5 +128,46 @@ pub fn clipboard_set_text(text: &str) -> bool {
     {
         let _ = text;
         false
+    }
+}
+
+/// Null-terminator veya dilim sonuna kadar sınırlı UTF-16 kod birimlerini güvenli şekilde çözer.
+pub fn decode_bounded_utf16(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_bounded_utf16_stops_at_first_null() {
+        let data: Vec<u16> = "merhaba\0gizli"
+            .encode_utf16()
+            .collect();
+        assert_eq!(decode_bounded_utf16(&data), "merhaba");
+    }
+
+    #[test]
+    fn decode_bounded_utf16_handles_missing_null_terminator() {
+        let data: Vec<u16> = "oxibrowser".encode_utf16().collect();
+        assert_eq!(decode_bounded_utf16(&data), "oxibrowser");
+    }
+
+    #[test]
+    fn decode_bounded_utf16_handles_empty_buffer() {
+        assert_eq!(decode_bounded_utf16(&[]), "");
+        assert_eq!(decode_bounded_utf16(&[0]), "");
+    }
+
+    #[test]
+    fn decode_bounded_utf16_preserves_turkish_characters() {
+        let expected = "çğıİöşüÇĞÖŞÜ";
+        let data: Vec<u16> = expected
+            .encode_utf16()
+            .chain(core::iter::once(0))
+            .collect();
+        assert_eq!(decode_bounded_utf16(&data), expected);
     }
 }
