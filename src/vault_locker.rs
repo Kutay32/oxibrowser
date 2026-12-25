@@ -530,6 +530,14 @@ impl VaultLocker {
 
     /// Kasa açıksa tüm kayıtları çözer, sorguya göre filtreler; önce favoriler sonra `updated_at` azalan sıralar.
     pub fn list_entries(&self, search_query: &str) -> Result<Vec<VaultDecryptedEntry>, String> {
+        self.list_entries_with_unreadable_count(search_query).map(|(entries, _)| entries)
+    }
+
+    /// Arama sonuçları ile birlikte, aramadan bağımsız olarak okunamayan kayıt sayısını döndürür.
+    pub fn list_entries_with_unreadable_count(
+        &self,
+        search_query: &str,
+    ) -> Result<(Vec<VaultDecryptedEntry>, usize), String> {
         let Some(cipher) = self.active_cipher.as_ref() else {
             return Err("Kasa kilitli — önce kilidi açın".to_string());
         };
@@ -539,12 +547,14 @@ impl VaultLocker {
 
         let q = search_query.trim().to_ascii_lowercase();
         let mut results = Vec::new();
+        let mut unreadable = 0;
         for entry in &disk.entries {
-            if !q.is_empty() && !matches_query(entry, &q) {
-                continue;
-            }
-            if let Ok(decrypted) = decrypt_entry(cipher, entry) {
-                results.push(decrypted);
+            match decrypt_entry(cipher, entry) {
+                Ok(decrypted) if q.is_empty() || matches_query(entry, &q) => {
+                    results.push(decrypted);
+                }
+                Ok(_) => {}
+                Err(_) => unreadable += 1,
             }
         }
 
@@ -554,7 +564,7 @@ impl VaultLocker {
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
                 .then_with(|| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()))
         });
-        Ok(results)
+        Ok((results, unreadable))
     }
 
     /// Yalnızca kasa açıkken, verilen HTTPS origin ile tam eşleşen `Login` kayıtlarını döndürür.
@@ -760,7 +770,9 @@ fn entry_field_aad(id: &str, field: &str) -> Vec<u8> {
 }
 
 fn decrypt_entry(cipher: &VaultCipher, entry: &VaultDiskEntry) -> Result<VaultDecryptedEntry, String> {
-    let password = cipher.decrypt(&entry.password_enc, &entry_field_aad(&entry.id, "password"))?;
+    let mut password = Zeroizing::new(
+        cipher.decrypt(&entry.password_enc, &entry_field_aad(&entry.id, "password"))?,
+    );
     let notes = if entry.notes_enc.is_empty() {
         String::new()
     } else {
@@ -772,7 +784,7 @@ fn decrypt_entry(cipher: &VaultCipher, entry: &VaultDiskEntry) -> Result<VaultDe
         category: entry.category,
         origin: entry.origin.clone(),
         username: entry.username.clone(),
-        password,
+        password: std::mem::take(&mut *password),
         notes,
         tags: entry.tags.clone(),
         favorite: entry.favorite,

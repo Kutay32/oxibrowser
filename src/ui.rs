@@ -256,6 +256,7 @@ impl BrowserUI {
             hovered_vertical_close: None,
             hovered_mute_tab: None,
             last_window_title: String::new(),
+            profile_error_shown: false,
             last_titlebar_click: None,
             anim_last_frame: None,
             loading_phase: 0.0,
@@ -367,7 +368,7 @@ struct BrowserApp {
     pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
     pending_https_upgrades: Arc<Mutex<Vec<(u32, String)>>>,
     pending_cookie_sweeps: Arc<Mutex<Vec<(u32, String)>>>,
-    pending_start_searches: Arc<Mutex<Vec<String>>>,
+    pending_start_searches: Arc<Mutex<Vec<(u32, String)>>>,
     pending_pick_download_dir: Arc<Mutex<bool>>,
     pending_html_fullscreen: Arc<Mutex<Option<(u32, bool)>>>,
     pending_favicon_requests: Arc<Mutex<Vec<(u32, String, String)>>>,
@@ -385,6 +386,7 @@ struct BrowserApp {
     hovered_vertical_close: Option<usize>,
     hovered_mute_tab: Option<usize>,
     last_window_title: String,
+    profile_error_shown: bool,
     last_titlebar_click: Option<(Instant, f32, f32)>,
     anim_last_frame: Option<Instant>,
     loading_phase: f32,
@@ -730,13 +732,7 @@ impl ApplicationHandler for BrowserApp {
                 self.close_menu_popup(false);
                 self.close_omnibox_popup();
                 self.close_palette_popup(false);
-                if let Ok(mut browser) = self.ui.lock() {
-                    browser.persist_session();
-                    if let Err(err) = browser.profile.flush() {
-                        log::warn!("Çıkışta profil diske yazılamadı: {err}");
-                    }
-                }
-                event_loop.exit();
+                self.request_exit(event_loop);
             }
             WindowEvent::Focused(false) => {
                 self.mouse_down = false;
@@ -1486,13 +1482,7 @@ impl ApplicationHandler for BrowserApp {
                             self.request_redraw();
                         }
                         Some(ChromeHit::WinClose) => {
-                            if let Ok(mut browser) = self.ui.lock() {
-                                browser.persist_session();
-                                if let Err(err) = browser.profile.flush() {
-                        log::warn!("Çıkışta profil diske yazılamadı: {err}");
-                    }
-                            }
-                            event_loop.exit();
+                            self.request_exit(event_loop);
                         }
                         Some(ChromeHit::AutofillApprove) => {
                             let active_info = self
@@ -2086,6 +2076,11 @@ impl ApplicationHandler for BrowserApp {
         self.drain_pending_favicon_events();
         self.drain_pending_media_audio();
         self.poll_ubol_background_tasks();
+        let write_failed = self.lock_browser().profile.last_write_error().is_some();
+        if write_failed && !self.profile_error_shown {
+            self.show_profile_error();
+        }
+        self.profile_error_shown = write_failed;
         let auto_locked = {
             let mut browser = self.lock_browser();
             browser.vault_locker.check_auto_lock()
@@ -2157,6 +2152,39 @@ impl ApplicationHandler for BrowserApp {
 }
 
 impl BrowserApp {
+    fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
+        let result = {
+            let mut browser = self.lock_browser();
+            browser.persist_session();
+            browser.profile.flush()
+        };
+        if result.is_ok() {
+            event_loop.exit();
+        } else {
+            self.show_profile_error();
+        }
+    }
+
+    fn show_profile_error(&mut self) {
+        self.profile_error_shown = true;
+        self.close_menu_popup(false);
+        self.close_omnibox_popup();
+        self.close_palette_popup(false);
+        let (id, target) = {
+            let mut browser = self.lock_browser();
+            let existing = browser.tabs.iter().find(|tab| tab.url == "about:profile-save")
+                .map(|tab| tab.id);
+            let id = existing.unwrap_or_else(|| browser.new_tab("about:profile-save"));
+            browser.switch_to_tab_id(id);
+            (id, browser.navigation_target_for_url("about:profile-save"))
+        };
+        self.sync_webviews();
+        if let Some(view) = self.webviews.get(&id) {
+            apply_navigation_target(view, target);
+        }
+        self.request_redraw();
+    }
+
     fn lock_browser(&self) -> std::sync::MutexGuard<'_, Browser> {
         self.ui.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -3437,13 +3465,7 @@ impl BrowserApp {
             MenuAction::Settings => self.navigate_active("about:settings"),
             MenuAction::About => self.navigate_active("about:version"),
             MenuAction::Exit => {
-                if let Ok(mut browser) = self.ui.lock() {
-                    browser.persist_session();
-                    if let Err(err) = browser.profile.flush() {
-                        log::warn!("Çıkışta profil diske yazılamadı: {err}");
-                    }
-                }
-                event_loop.exit();
+                self.request_exit(event_loop);
             }
             MenuAction::ZoomOut | MenuAction::ZoomReset | MenuAction::ZoomIn => {}
         }
@@ -3977,7 +3999,7 @@ impl BrowserApp {
                                 let clean = text.trim().to_string();
                                 if !clean.is_empty() && clean.len() <= 2048 {
                                     if let Ok(mut queue) = start_searches_for_ipc.lock() {
-                                        queue.push(clean);
+                                        queue.push((tab_id, clean));
                                     }
                                 }
                             }
@@ -4001,7 +4023,7 @@ impl BrowserApp {
                     "ext-install" => {
                         if let Ok(mut browser) = browser_for_ipc.lock() {
                             let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
-                            if is_authorized_extensions_ipc(&source_url, tab_url) {
+                            if !incognito && is_authorized_extensions_ipc(&source_url, tab_url) {
                                 if let Some(raw) = message.text {
                                     if let Some(ext_id) =
                                         crate::extensions::extract_cws_extension_id_from_input(&raw)
@@ -4139,7 +4161,7 @@ impl BrowserApp {
             })
             .with_new_window_req_handler(move |url, _features| {
                 if let Ok(mut browser) = browser_for_new_window.lock() {
-                    browser.queue_new_tab(url);
+                    browser.queue_new_tab_from(tab_id, url);
                 }
                 NewWindowResponse::Deny
             })
@@ -4147,8 +4169,10 @@ impl BrowserApp {
                 if let Some(ext_id) =
                     crate::extensions::extract_cws_extension_id_from_download_url(&url)
                 {
-                    if let Ok(mut browser) = browser_for_download_started.lock() {
-                        browser.queue_cws_extension_install(ext_id);
+                    if !incognito {
+                        if let Ok(mut browser) = browser_for_download_started.lock() {
+                            browser.queue_cws_extension_install(ext_id);
+                        }
                     }
                     return false;
                 }
@@ -4160,16 +4184,18 @@ impl BrowserApp {
                             .or_else(dirs::home_dir)
                             .unwrap_or_else(|| PathBuf::from("."))
                     });
-                let target = download_target_for_url(&url, path, &downloads_dir);
-                *path = target.clone();
                 if let Ok(mut browser) = browser_for_download_started.lock() {
-                    browser.record_download_started(url, target);
+                    let target = browser.available_download_path(download_target_for_url(&url, path, &downloads_dir));
+                    *path = target.clone();
+                    browser.record_download_started_for_tab(tab_id, url, target);
+                } else {
+                    return false;
                 }
                 true
             })
             .with_download_completed_handler(move |url, path, success| {
                 if let Ok(mut browser) = browser_for_download_finished.lock() {
-                    browser.record_download_finished(url, path, success);
+                    browser.record_download_finished_for_tab(tab_id, url, path, success);
                 }
             });
 
@@ -4291,6 +4317,7 @@ impl BrowserApp {
             if let Some(cookies) = maybe_cookies {
                 browser.sync_cookies_from_webview(cookies);
             }
+            let source_id = browser.active_tab_id();
             let target = browser.plan_navigation(input);
             if normalized_preview == "about:purge-tracker-cookies" && wv_purged > 0 {
                 browser.status_message = format!("{wv_purged} izleyici çerez otomatik temizlendi.");
@@ -4306,7 +4333,7 @@ impl BrowserApp {
             } else {
                 None
             };
-            (browser.active_tab_id(), target, ext_dir)
+            (source_id, target, ext_dir)
         };
         if let Some(dir) = synced_ext_dir {
             self.active_extensions_dir = dir;
@@ -4335,7 +4362,9 @@ impl BrowserApp {
         let target = {
             let mut browser = self.lock_browser();
             let prev_active = browser.active_tab_id();
-            browser.switch_to_tab_id(tab_id);
+            if !browser.switch_to_tab_id(tab_id) {
+                return;
+            }
             let target = browser.plan_navigation(input);
             if let Some(prev) = prev_active {
                 browser.switch_to_tab_id(prev);
@@ -4912,12 +4941,14 @@ impl BrowserApp {
     }
 
     fn drain_pending_start_searches(&mut self) {
-        let queries: Vec<String> = match self.pending_start_searches.lock() {
+        let queries: Vec<(u32, String)> = match self.pending_start_searches.lock() {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => return,
         };
-        for query in queries {
-            self.navigate_active(&query);
+        for (tab_id, query) in queries {
+            if self.lock_browser().active_tab_id() == Some(tab_id) {
+                self.navigate_active(&query);
+            }
         }
     }
 
@@ -5158,12 +5189,11 @@ impl BrowserApp {
     }
 
     fn drain_pending_new_tabs(&mut self) {
-        let pending = {
-            let mut browser = self.lock_browser();
-            browser.take_pending_new_tabs()
-        };
-        for url in pending {
-            self.create_tab(&url);
+        let opened = self.lock_browser().open_pending_new_tabs();
+        if opened > 0 {
+            self.sync_webviews();
+            self.refresh_autofill_banner_force();
+            self.request_redraw();
         }
     }
 
@@ -6119,6 +6149,9 @@ pub fn is_authorized_extensions_ipc(source_url: &str, tab_url: Option<&str>) -> 
 /// tetiklemesini engeller.
 pub fn allow_internal_navigation(tab_url: Option<&str>, target: &str) -> bool {
     let target = target.trim();
+    if target.starts_with("about:sync-") && tab_url != Some("about:sync") {
+        return false;
+    }
     if !target.starts_with("about:") || target == "about:blank" {
         return false;
     }

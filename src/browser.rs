@@ -10,7 +10,7 @@ use crate::types::Color;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_ZOOM_PERCENT: u16 = 100;
@@ -161,6 +161,7 @@ pub enum HistoryClearRange {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrowserSettings {
     pub default_search_url: String,
     pub restore_session: bool,
@@ -258,12 +259,43 @@ pub struct SyncSnapshotEnvelope {
     pub data: ProfileData,
 }
 
+struct SyncPreview {
+    tab_id: u32,
+    data: ProfileData,
+    summary: String,
+}
+
+// Eski yedekler verinin boşluksuz JSON özetiyle yazıldı. Alan sırasını
+// ve dizgileri koruyarak doğrula, sonra eksik alanlara varsayılanları uygula.
+fn compact_snapshot_json(raw: &str) -> String {
+    let mut result = String::with_capacity(raw.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+        } else if ch == '"' {
+            quoted = true;
+        } else if ch.is_ascii_whitespace() {
+            continue;
+        }
+        result.push(ch);
+    }
+    result
+}
+
 #[derive(Clone)]
 pub struct ProfileStore {
     pub path: PathBuf,
     pub data: ProfileData,
     pub vault: VaultCipher,
-    bg_writer: Option<Arc<crate::hw_accel::AsyncProfileWriter>>,
+    bg_writer: Arc<OnceLock<crate::hw_accel::AsyncProfileWriter>>,
 }
 
 impl std::fmt::Debug for ProfileStore {
@@ -272,7 +304,7 @@ impl std::fmt::Debug for ProfileStore {
             .field("path", &self.path)
             .field("data", &self.data)
             .field("vault", &self.vault)
-            .field("bg_writer", &self.bg_writer.is_some())
+            .field("bg_writer", &self.bg_writer.get().is_some())
             .finish()
     }
 }
@@ -305,7 +337,7 @@ impl ProfileStore {
             path,
             data,
             vault,
-            bg_writer: None,
+            bg_writer: Arc::default(),
         };
         // Eski düz metin parolaları otomatik olarak AES-256-GCM biçimine yükselt.
         let mut migrated = false;
@@ -324,36 +356,33 @@ impl ProfileStore {
         store
     }
 
+    fn queue_save(&self) -> Result<(), String> {
+        let writer = self.bg_writer.get_or_init(|| {
+            crate::hw_accel::AsyncProfileWriter::new(self.path.clone())
+        });
+        let payload = serde_json::to_vec_pretty(&self.data)
+            .map_err(|e| format!("Profil JSON yazılamadı: {e}"));
+        writer.enqueue_result(payload)
+    }
+
     pub fn save(&self) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(&self.data)
-            .map_err(|e| format!("Profil JSON yazılamadı: {}", e))?;
-        crate::crypto::write_file_atomic(&self.path, json.as_bytes(), false)
+        self.queue_save()?;
+        self.flush()
     }
 
     pub fn save_background(&mut self) {
-        let Ok(json) = serde_json::to_string_pretty(&self.data) else {
-            return;
-        };
-        let writer = self
-            .bg_writer
-            .get_or_insert_with(|| {
-                Arc::new(crate::hw_accel::AsyncProfileWriter::new(self.path.clone()))
-            })
-            .clone();
-        if writer.enqueue(json.into_bytes()).is_err() {
-            let _ = self.save();
-        }
+        let _ = self.queue_save();
     }
 
     pub fn flush(&self) -> Result<(), String> {
-        match &self.bg_writer {
+        match self.bg_writer.get() {
             Some(writer) => writer.flush(),
             None => Ok(()),
         }
     }
 
     pub fn last_write_error(&self) -> Option<String> {
-        self.bg_writer.as_ref().and_then(|w| w.last_error())
+        self.bg_writer.get().and_then(|w| w.last_error())
     }
 }
 
@@ -489,8 +518,22 @@ fn default_zoom_percent() -> u16 {
     DEFAULT_ZOOM_PERCENT
 }
 
+pub struct PendingTab {
+    pub source_tab_id: u32,
+    pub url: String,
+    pub incognito: bool,
+}
+
+struct PendingDownload {
+    tab_id: u32,
+    url: String,
+    path: PathBuf,
+    incognito: bool,
+}
+
 /// Browser ana durumu
 pub struct Browser {
+    sync_preview: Option<SyncPreview>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub current_url: String,
@@ -511,7 +554,8 @@ pub struct Browser {
     /// Viewport height for scroll calculations
     pub viewport_height: f32,
     pub profile: ProfileStore,
-    pub pending_new_tabs: Vec<String>,
+    pub pending_new_tabs: Vec<PendingTab>,
+    pending_downloads: Vec<PendingDownload>,
     pub pending_internal_navs: Vec<(u32, String)>,
     pub last_find_query: String,
     pub find_bar_active: bool,
@@ -571,7 +615,9 @@ impl Browser {
             viewport_height: 600.0,
             profile,
             pending_new_tabs: Vec::new(),
+            pending_downloads: Vec::new(),
             pending_internal_navs: Vec::new(),
+            sync_preview: None,
             last_find_query: String::new(),
             find_bar_active: false,
             autofill: crate::autofill::AutofillConsentManager::new(),
@@ -1178,6 +1224,18 @@ impl Browser {
     pub fn plan_navigation(&mut self, input: &str) -> NavigationTarget {
         let search_template = self.profile.data.settings.default_search_url.clone();
         let url = net::normalize_url_with_search(input, &search_template);
+        if url == "about:profile-retry" && self.current_url == "about:profile-save" {
+            self.status_message = match self.profile.save() {
+                Ok(()) => "Profil kaydedildi.".into(),
+                Err(_) => "Kaydedilemedi.".into(),
+            };
+            return self.navigation_target_for_url("about:profile-save");
+        }
+        if self.sync_preview.as_ref().is_some_and(|preview| {
+            Some(preview.tab_id) == self.active_tab_id() && !url.starts_with("about:sync-")
+        }) {
+            self.sync_preview = None;
+        }
         if let Some(target) = self.handle_about_action(&url) {
             return target;
         }
@@ -1287,29 +1345,15 @@ impl Browser {
             return self.finish_internal_action(target_page);
         }
 
-        if matches!(url.as_str(), "about:sync-export" | "about:sync-import") {
-            let result = if url == "about:sync-export" {
-                self.export_sync_snapshot()
-            } else {
-                self.import_sync_snapshot()
-            };
-            self.status_message = result.unwrap_or_else(|err| err);
-            self.current_url = "about:sync".to_string();
-            self.url_bar_text = self.current_url.clone();
-            self.url_bar_focused = false;
-            self.url_bar_select_all = false;
-            self.find_bar_active = false;
-            self.scroll_offset = 0.0;
-            if let Some(tab) = self.active_tab_mut() {
-                tab.loading = false;
-                tab.url = "about:sync".to_string();
-                tab.title = title_for_url("about:sync");
+        if matches!(url.as_str(), "about:sync-export" | "about:sync-import"
+            | "about:sync-import-tabs" | "about:sync-import-confirm" | "about:sync-cancel")
+        {
+            if self.current_url != "about:sync" {
+                return self.navigation_target_for_url(&self.current_url);
             }
-            self.persist_session();
-            return NavigationTarget::Html {
-                html: self.about_page_html("about:sync"),
-                url: "about:sync".to_string(),
-            };
+            let result = self.sync_action(&url);
+            self.status_message = result.unwrap_or_else(|err| err);
+            return self.navigation_target_for_url("about:sync");
         }
 
         if url == "about:clear-passwords" {
@@ -1834,11 +1878,32 @@ impl Browser {
     }
 
     pub fn queue_new_tab(&mut self, url: String) {
-        self.pending_new_tabs.push(url);
+        if let Some(id) = self.active_tab_id() {
+            self.queue_new_tab_from(id, url);
+        }
     }
 
-    pub fn take_pending_new_tabs(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending_new_tabs)
+    pub fn queue_new_tab_from(&mut self, source_tab_id: u32, url: String) {
+        let Some(source) = self.tab(source_tab_id) else {
+            return;
+        };
+        self.pending_new_tabs.push(PendingTab {
+            source_tab_id,
+            url,
+            incognito: source.incognito,
+        });
+    }
+
+    pub fn open_pending_new_tabs(&mut self) -> usize {
+        let pending = std::mem::take(&mut self.pending_new_tabs);
+        let count = pending.len();
+        for request in pending {
+            self.new_tab_with_options(&request.url, request.incognito);
+        }
+        if count > 0 {
+            self.persist_session();
+        }
+        count
     }
 
     pub fn queue_internal_nav(&mut self, tab_id: u32, url: String) {
@@ -1904,6 +1969,10 @@ impl Browser {
         let Some(tab) = self.active_tab().cloned() else {
             return false;
         };
+        if tab.incognito {
+            self.status_message = "Gizli sekmede yer imi değiştirilemez.".into();
+            return false;
+        }
         if let Some(index) = self
             .profile
             .data
@@ -1971,7 +2040,49 @@ impl Browser {
         self.profile.save_background();
     }
 
+    pub fn available_download_path(&self, path: PathBuf) -> PathBuf {
+        let occupied = |candidate: &std::path::Path| {
+            candidate.exists() || self.pending_downloads.iter().any(|d| d.path == candidate)
+        };
+        if !occupied(&path) {
+            return path;
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let suffix = path.extension().map(|ext| format!(".{}", ext.to_string_lossy())).unwrap_or_default();
+        for i in 1.. {
+            let candidate = path.with_file_name(format!("{stem} ({i}){suffix}"));
+            if !occupied(&candidate) {
+                return candidate;
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn record_download_started_for_tab(&mut self, tab_id: u32, url: String, path: PathBuf) {
+        let Some(tab) = self.tab(tab_id) else {
+            return;
+        };
+        let incognito = tab.incognito;
+        self.pending_downloads.push(PendingDownload {
+            tab_id,
+            url: url.clone(),
+            path: path.clone(),
+            incognito,
+        });
+        if incognito {
+            self.status_message = "Gizli indirme başladı".to_string();
+            return;
+        }
+        self.record_normal_download_started(url, path);
+    }
+
     pub fn record_download_started(&mut self, url: String, path: PathBuf) {
+        if let Some(tab_id) = self.active_tab_id() {
+            self.record_download_started_for_tab(tab_id, url, path);
+        }
+    }
+
+    fn record_normal_download_started(&mut self, url: String, path: PathBuf) {
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1994,25 +2105,54 @@ impl Browser {
         self.profile.save_background();
     }
 
-    pub fn record_download_finished(&mut self, url: String, path: Option<PathBuf>, success: bool) {
-        if let Some(item) = self
+    pub fn record_download_finished_for_tab(
+        &mut self,
+        tab_id: u32,
+        url: String,
+        path: Option<PathBuf>,
+        success: bool,
+    ) {
+        // Wry başarısız indirmelerde dosya yolunu bildirmiyor.
+        let mut matches = self.pending_downloads.iter().enumerate().filter(|(_, download)| {
+            download.tab_id == tab_id
+                && download.url == url
+                && path.as_ref().is_none_or(|p| *p == download.path)
+        });
+        let Some((index, _)) = matches.next() else {
+            return;
+        };
+        if matches.next().is_some() {
+            return;
+        }
+        let download = self.pending_downloads.remove(index);
+        if download.incognito {
+            self.status_message = if success {
+                "Gizli indirme tamamlandı".to_string()
+            } else {
+                "Gizli indirme başarısız".to_string()
+            };
+            return;
+        }
+        let Some(item) = self
             .profile
             .data
             .downloads
             .iter_mut()
             .rev()
-            .find(|download| download.url == url && download.state == DownloadState::InProgress)
-        {
-            if path.is_some() {
-                item.path = path;
-            }
-            item.state = if success {
-                DownloadState::Completed
-            } else {
-                DownloadState::Failed
-            };
-            item.finished_at = Some(now_secs());
-        }
+            .find(|item| {
+                item.url == url
+                    && item.state == DownloadState::InProgress
+                    && item.path.as_ref() == Some(&download.path)
+            })
+        else {
+            return;
+        };
+        item.state = if success {
+            DownloadState::Completed
+        } else {
+            DownloadState::Failed
+        };
+        item.finished_at = Some(now_secs());
         self.status_message = if success {
             "İndirme tamamlandı".to_string()
         } else {
@@ -2021,9 +2161,16 @@ impl Browser {
         self.profile.save_background();
     }
 
+    pub fn record_download_finished(&mut self, url: String, path: Option<PathBuf>, success: bool) {
+        if let Some(tab_id) = self.active_tab_id() {
+            self.record_download_finished_for_tab(tab_id, url, path, success);
+        }
+    }
+
     pub fn clear_browsing_data(&mut self) {
         self.profile.data.history.clear();
         self.profile.data.downloads.clear();
+        self.pending_downloads.clear();
         self.profile.data.cookies.clear();
         self.status_message = "Geçmiş, indirme ve cookie kayıtları temizlendi".to_string();
         let _ = self.profile.save();
@@ -2195,7 +2342,14 @@ impl Browser {
             self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
             return false;
         }
-        self.profile.data.downloads.remove(idx);
+        let removed = self.profile.data.downloads.remove(idx);
+        if removed.state == DownloadState::InProgress {
+            self.pending_downloads.retain(|pending| {
+                pending.incognito
+                    || pending.url != removed.url
+                    || removed.path.as_ref() != Some(&pending.path)
+            });
+        }
         self.status_message = "İndirme kaydı listeden kaldırıldı".to_string();
         let _ = self.profile.save();
         true
@@ -2321,7 +2475,7 @@ impl Browser {
     ) -> bool {
         // Gizli sekme kontrolü aktif sekme yerine gerçek kaynak sekme üzerinden yapılır.
         if let Some(tid) = tab_id {
-            if self.tab(tid).map(|t| t.incognito).unwrap_or(false) {
+            if self.tab(tid).is_none_or(|tab| tab.incognito) {
                 return false;
             }
         } else if self.active_tab().map(|t| t.incognito).unwrap_or(false) {
@@ -2625,73 +2779,169 @@ impl Browser {
         let _ = self.profile.save();
     }
 
+    fn snapshot_path(&self) -> PathBuf {
+        self.profile.data.settings.sync_snapshot_path.clone()
+            .unwrap_or_else(default_sync_snapshot_path)
+    }
+
     pub fn export_sync_snapshot(&mut self) -> Result<String, String> {
-        let path = self
-            .profile
-            .data
-            .settings
-            .sync_snapshot_path
-            .clone()
-            .unwrap_or_else(default_sync_snapshot_path);
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Sync klasörü oluşturulamadı: {}", e))?;
-            }
+        let path = self.snapshot_path();
+        let mut data = self.profile.data.clone();
+        if !self.tabs.is_empty() {
+            Self::store_session(&mut data, &self.tabs, self.active_tab);
         }
-        // Taşınabilir sync snapshot'ına cihaz anahtarına bağlı/hassas parolalar eklenmez.
-        let mut export_data = self.profile.data.clone();
-        export_data.passwords.clear();
-        export_data.session_tabs.retain(|t| !t.incognito);
-
-        let canonical_data = serde_json::to_vec(&export_data)
-            .map_err(|e| format!("Sync verisi serileştirilemedi: {}", e))?;
-        let digest = crypto::sha256_hex(&canonical_data);
-
+        data.passwords.clear();
+        data.session_tabs.retain(|tab| !tab.incognito);
+        data.cookies.clear();
+        data.extensions.clear();
+        let bytes = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
         let envelope = SyncSnapshotEnvelope {
             version: 1,
             exported_at: now_secs(),
-            sha256: digest.clone(),
-            data: export_data,
+            sha256: crypto::sha256_hex(&bytes),
+            data,
         };
-        let json = serde_json::to_string_pretty(&envelope)
-            .map_err(|e| format!("Sync JSON hazırlanamadı: {}", e))?;
-        std::fs::write(&path, json).map_err(|e| format!("Sync yazılamadı: {}", e))?;
-        self.profile.data.settings.sync_snapshot_path = Some(path.clone());
-        let _ = self.profile.save();
-        Ok(format!(
-            "Sync snapshot yazıldı (SHA-256: {}…, parolalar dışlandı): {}",
-            &digest[..12],
-            path.display()
-        ))
+        let json = serde_json::to_vec_pretty(&envelope).map_err(|e| e.to_string())?;
+        crypto::write_file_atomic(&path, &json, true)?;
+        Ok(format!("Yerel yedek kaydedildi: {}", path.display()))
+    }
+
+    fn read_snapshot(&self) -> Result<ProfileData, String> {
+        #[derive(Deserialize)]
+        struct SnapshotFile {
+            version: u32,
+            sha256: String,
+            data: Box<serde_json::value::RawValue>,
+        }
+        let text = std::fs::read_to_string(self.snapshot_path())
+            .map_err(|e| format!("Yedek okunamadı: {e}"))?;
+        let file: SnapshotFile = serde_json::from_str(&text)
+            .map_err(|e| format!("Yedek bozuk: {e}"))?;
+        if file.version != 1 {
+            return Err("Desteklenmeyen yedek sürümü.".into());
+        }
+        let compact = compact_snapshot_json(file.data.get());
+        if crypto::sha256_hex(compact.as_bytes()) != file.sha256 {
+            return Err("Yedek bütünlüğü doğrulanamadı.".into());
+        }
+        serde_json::from_str(&compact).map_err(|e| format!("Yedek verisi bozuk: {e}"))
+    }
+
+    fn sync_action(&mut self, url: &str) -> Result<String, String> {
+        let tab = self.active_tab().filter(|tab| tab.url == "about:sync" && !tab.incognito)
+            .ok_or("Yedek işlemi için normal bir sekmede Sync sayfasını açın.")?;
+        let tab_id = tab.id;
+        let preview = self.sync_preview.take();
+        match url {
+            "about:sync-export" => self.export_sync_snapshot(),
+            "about:sync-import" => {
+                let data = self.read_snapshot()?;
+                let summary = self.snapshot_summary(&data);
+                self.sync_preview = Some(SyncPreview { tab_id, data, summary });
+                Ok("Yedek doğrulandı. İçe aktarma seçeneğini belirleyin.".into())
+            }
+            "about:sync-cancel" => Ok("İçe aktarma iptal edildi.".into()),
+            _ => {
+                let preview = preview.filter(|p| p.tab_id == tab_id)
+                    .ok_or("Önce yedeği önizleyin.")?;
+                self.apply_snapshot(preview.data, url == "about:sync-import-tabs")
+            }
+        }
     }
 
     pub fn import_sync_snapshot(&mut self) -> Result<String, String> {
-        let path = self
-            .profile
-            .data
-            .settings
-            .sync_snapshot_path
-            .clone()
-            .unwrap_or_else(default_sync_snapshot_path);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Sync snapshot okunamadı: {}", e))?;
-        let envelope: SyncSnapshotEnvelope =
-            serde_json::from_str(&text).map_err(|e| format!("Sync JSON bozuk: {}", e))?;
-        let canonical_data = serde_json::to_vec(&envelope.data)
-            .map_err(|e| format!("Sync verisi doğrulanamadı: {}", e))?;
-        let actual_digest = crypto::sha256_hex(&canonical_data);
-        if actual_digest != envelope.sha256 {
-            return Err("Sync snapshot SHA-256 bütünlük doğrulaması başarısız!".to_string());
+        let data = self.read_snapshot()?;
+        self.apply_snapshot(data, true)
+    }
+
+    fn snapshot_summary(&self, data: &ProfileData) -> String {
+        let mut merged = self.profile.data.clone();
+        let added = Self::merge_library(&mut merged, data);
+        let tabs = self.snapshot_tabs(data).iter().filter(|(_, existing)| existing.is_none()).count();
+        let skipped = data.bookmarks.len() + data.history.len() + data.session_tabs.len()
+            + data.extensions.len() + data.downloads.len() + data.cookies.len() + data.passwords.len()
+            - added - tabs;
+        format!("{added} yer imi ve geçmiş kaydı, {tabs} sekme eklenebilir. {skipped} kayıt atlanacak.")
+    }
+
+    // Aynı adresi taşıyan ayrı sekmelerin sayısını ve sırasını koru.
+    fn snapshot_tabs(&self, data: &ProfileData) -> Vec<(usize, Option<usize>)> {
+        let mut positions: HashMap<&str, std::collections::VecDeque<usize>> = HashMap::new();
+        for (index, tab) in self.tabs.iter().enumerate().filter(|(_, tab)| !tab.incognito) {
+            positions.entry(&tab.url).or_default().push_back(index);
         }
-        self.merge_profile_data(envelope.data);
-        self.profile.data.settings.sync_snapshot_path = Some(path.clone());
-        let _ = self.profile.save();
-        Ok(format!(
-            "Sync snapshot doğrulandı ve içe aktarıldı (SHA-256: {}…): {}",
-            &actual_digest[..12],
-            path.display()
-        ))
+        data.session_tabs.iter().enumerate()
+            .filter(|(_, tab)| !tab.incognito && Self::can_restore_url(&tab.url))
+            .map(|(index, tab)| {
+                let existing = positions.get_mut(tab.url.as_str()).and_then(|list| list.pop_front());
+                (index, existing)
+            }).collect()
+    }
+
+    fn can_restore_url(url: &str) -> bool {
+        Self::origin_for_url(url).is_some() || matches!(url,
+            "about:welcome" | "about:settings" | "about:bookmarks" | "about:history"
+            | "about:downloads" | "about:version" | "about:security" | "about:shield")
+    }
+
+    fn merge_library(target: &mut ProfileData, source: &ProfileData) -> usize {
+        let before = target.bookmarks.len() + target.history.len();
+        for bookmark in &source.bookmarks {
+            if Self::can_restore_url(&bookmark.url)
+                && !target.bookmarks.iter().any(|b| b.url == bookmark.url)
+            {
+                target.bookmarks.push(bookmark.clone());
+            }
+        }
+        for entry in &source.history {
+            if Self::origin_for_url(&entry.url).is_some()
+                && !target.history.iter().any(|h| h.url == entry.url && h.visited_at == entry.visited_at)
+            {
+                target.history.push(entry.clone());
+            }
+        }
+        target.bookmarks.len() + target.history.len() - before
+    }
+
+    fn apply_snapshot(&mut self, source: ProfileData, open_tabs: bool) -> Result<String, String> {
+        let mut staged = self.profile.clone();
+        let added = Self::merge_library(&mut staged.data, &source);
+        let mut tabs = self.tabs.clone();
+        let mut next_id = self.next_tab_id;
+        let mut active = self.active_tab;
+        if open_tabs {
+            for (index, existing) in self.snapshot_tabs(&source) {
+                let tab = &source.session_tabs[index];
+                let position = match existing {
+                    Some(position) => position,
+                    None => {
+                        let mut new_tab = tab.clone();
+                        new_tab.id = next_id;
+                        next_id = next_id.checked_add(1).ok_or("Sekme sınırı aşıldı.")?;
+                        new_tab.loading = false;
+                        new_tab.history = vec![tab.url.clone()];
+                        new_tab.history_pos = 0;
+                        new_tab.group_id = None;
+                        tabs.push(new_tab);
+                        tabs.len() - 1
+                    }
+                };
+                if index == source.active_tab {
+                    active = position;
+                }
+            }
+        }
+        let new_count = tabs.len() - self.tabs.len();
+        if !tabs.is_empty() {
+            Self::store_session(&mut staged.data, &tabs, active);
+        }
+        staged.save()?;
+        self.profile.data = staged.data;
+        self.tabs = tabs;
+        self.active_tab = active;
+        self.next_tab_id = next_id;
+        self.sync_active_tab_to_globals();
+        Ok(format!("{added} yer imi ve geçmiş kaydı, {new_count} sekme eklendi."))
     }
 
     pub fn import_chrome_bookmarks_default(&mut self) -> Result<usize, String> {
@@ -2927,24 +3177,18 @@ impl Browser {
     }
 
     pub fn persist_session(&mut self) {
-        // Gizli sekmelerin URL ve geçmişleri asla diske yazılmaz.
-        let normal_tabs: Vec<Tab> = self
-            .tabs
-            .iter()
-            .filter(|tab| !tab.incognito)
-            .cloned()
-            .collect();
-        let active_normal = if normal_tabs.is_empty() {
-            0
-        } else {
-            let active_id = self.active_tab_id();
-            active_id
-                .and_then(|id| normal_tabs.iter().position(|tab| tab.id == id))
-                .unwrap_or_else(|| self.active_tab.min(normal_tabs.len().saturating_sub(1)))
-        };
-        self.profile.data.session_tabs = normal_tabs;
-        self.profile.data.active_tab = active_normal;
+        Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab);
         self.profile.save_background();
+    }
+
+    fn store_session(data: &mut ProfileData, tabs: &[Tab], active: usize) {
+        let normal: Vec<_> = tabs.iter()
+            .filter(|tab| !tab.incognito && tab.url != "about:profile-save")
+            .cloned().collect();
+        data.active_tab = tabs.get(active)
+            .and_then(|selected| normal.iter().position(|tab| tab.id == selected.id))
+            .unwrap_or_else(|| active.min(normal.len().saturating_sub(1)));
+        data.session_tabs = normal;
     }
 
     pub fn origin_for_url(url: &str) -> Option<String> {
@@ -2977,7 +3221,7 @@ impl Browser {
         }
 
         // Gizli sekmenin kendi incognito bayrağını kontrol et
-        if self.tab(tab_id).map(|tab| tab.incognito).unwrap_or(false) {
+        if self.tab(tab_id).is_none_or(|tab| tab.incognito) {
             return;
         }
 
@@ -3007,66 +3251,6 @@ impl Browser {
         self.profile.save_background();
     }
 
-    fn merge_profile_data(&mut self, imported: ProfileData) {
-        if self.profile.data.settings.user_profile.is_none() {
-            self.profile.data.settings.user_profile = imported.settings.user_profile;
-        }
-        for bookmark in imported.bookmarks {
-            if !self
-                .profile
-                .data
-                .bookmarks
-                .iter()
-                .any(|existing| existing.url == bookmark.url)
-            {
-                self.profile.data.bookmarks.push(bookmark);
-            }
-        }
-        for history in imported.history {
-            if !self.profile.data.history.iter().any(|existing| {
-                existing.url == history.url && existing.visited_at == history.visited_at
-            }) {
-                self.profile.data.history.push(history);
-            }
-        }
-        for download in imported.downloads {
-            if !self.profile.data.downloads.iter().any(|existing| {
-                existing.url == download.url && existing.started_at == download.started_at
-            }) {
-                self.profile.data.downloads.push(download);
-            }
-        }
-        for cookie in imported.cookies {
-            if !self.profile.data.cookies.iter().any(|existing| {
-                existing.name == cookie.name
-                    && existing.domain == cookie.domain
-                    && existing.path == cookie.path
-            }) {
-                self.profile.data.cookies.push(cookie);
-            }
-        }
-        for extension in imported.extensions {
-            if !self
-                .profile
-                .data
-                .extensions
-                .iter()
-                .any(|existing| existing.path == extension.path)
-            {
-                self.profile.data.extensions.push(extension);
-            }
-        }
-        if !imported.session_tabs.is_empty() {
-            self.profile.data.session_tabs = imported
-                .session_tabs
-                .into_iter()
-                .filter(|t| !t.incognito)
-                .collect();
-            self.profile.data.active_tab = imported
-                .active_tab
-                .min(self.profile.data.session_tabs.len().saturating_sub(1));
-        }
-    }
 
     fn about_page_html(&self, url: &str) -> String {
         if let Some(query) = Self::parse_about_history_query(url) {
@@ -3085,6 +3269,10 @@ impl Browser {
             "about:vault" => self.vault_html(),
             "about:cookies" => self.cookies_html(),
             "about:sync" => self.sync_html(),
+            "about:profile-save" => self.list_page_html("Profil kaydı", "Son değişiklikler", &format!(
+                r#"<li><strong>{}</strong><a href="about:profile-retry">Yeniden dene</a></li>"#,
+                if self.profile.last_write_error().is_some() { "Kaydedilemedi" } else { "Kaydedildi" }
+            )),
             "about:extensions" => self.extensions_html(),
             "about:devtools" => self.devtools_html(),
             "about:welcome" => self.welcome_html(),
@@ -4407,27 +4595,22 @@ document.addEventListener('click', function (e) {
     }
 
     fn sync_html(&self) -> String {
-        let path = self
-            .profile
-            .data
-            .settings
-            .sync_snapshot_path
-            .clone()
-            .unwrap_or_else(default_sync_snapshot_path);
-        let items = format!(
-            r#"
-            <li><a href="about:sync-export">Snapshot dışa aktar</a><small>{path}</small></li>
-            <li><a href="about:sync-import">Snapshot içe aktar</a><small>Yer imleri, geçmiş, şifreler, uzantı kayıtları ve session verisi birleştirilir.</small></li>
-            <li><strong>Durum</strong><small>{status}</small></li>
-            "#,
-            path = Self::escape_html(&path.display().to_string()),
-            status = Self::escape_html(&self.status_message)
-        );
-        self.list_page_html(
-            "Sync",
-            "Google hesabı yerine taşınabilir yerel JSON snapshot senkronu",
-            &items,
-        )
+        let preview = self.sync_preview.as_ref().filter(|p| Some(p.tab_id) == self.active_tab_id());
+        let actions = if let Some(preview) = preview {
+            format!(r#"<li><strong>Önizleme</strong><small>{}</small>
+                <a href="about:sync-import-tabs">İçe aktar ve sekmeleri de aç</a> ·
+                <a href="about:sync-import-confirm">Yalnız yer imleri ve geçmişi aktar</a> ·
+                <a href="about:sync-cancel">İptal</a></li>"#, Self::escape_html(&preview.summary))
+        } else {
+            r#"<li><a href="about:sync-import">Yedeği önizle</a></li>"#.to_string()
+        };
+        let items = format!(r#"
+            <li><a href="about:sync-export">Yedeği kaydet</a><small>{}</small></li>
+            {actions}
+            <li><strong>Durum</strong><small>{}</small></li>"#,
+            Self::escape_html(&self.snapshot_path().display().to_string()),
+            Self::escape_html(&self.status_message));
+        self.list_page_html("Sync", "Yerel JSON yedeği · Yer imleri, geçmiş ve normal sekmeler içe aktarılabilir. İndirme kayıtları yalnız dışa aktarılır. Parolalar taşınmaz.", &items)
     }
 
     fn extensions_html(&self) -> String {
@@ -4716,10 +4899,15 @@ document.addEventListener('click', function (e) {
                 count = self.vault_locker.entry_count()
             ),
             VaultLockState::Unlocked => {
-                let entries = self
+                let (entries, unreadable) = self
                     .vault_locker
-                    .list_entries(&self.vault_search_query)
+                    .list_entries_with_unreadable_count(&self.vault_search_query)
                     .unwrap_or_default();
+                let warning_html = if unreadable > 0 {
+                    format!(r#"<div class="banner banner-err" role="alert">{unreadable} kayıt okunamadı.</div>"#)
+                } else {
+                    String::new()
+                };
                 let migrate_btn = if !self.profile.data.passwords.is_empty() {
                     format!(
                         r#"<button id="vault-migrate-btn" class="btn-secondary">Eski Şifreleri Aktar ({})</button>"#,
@@ -4820,6 +5008,7 @@ document.addEventListener('click', function (e) {
                         </div>
                     </div>
                     {feedback_html}
+                    {warning_html}
                     <section class="panel">
                         <h2>Yeni Kayıt Ekle</h2>
                         <div class="form-grid">
@@ -5591,6 +5780,50 @@ mod tests {
     }
 
     #[test]
+    fn profile_store_orders_background_and_explicit_saves() {
+        let guard = TempProfileGuard::new("ordered_saves");
+        let mut browser = guard.browser();
+        for index in 0..100 {
+            browser.new_tab(&format!("https://example.test/{index}"));
+            browser.persist_session();
+            browser.profile.data.settings.home_url = format!("https://home.test/{index}");
+            browser.profile.save().unwrap();
+        }
+        browser.profile.flush().unwrap();
+        let mut restored = guard.browser();
+        restored.restore_session_or_welcome(None);
+        assert_eq!(restored.tabs.len(), 100);
+        assert_eq!(restored.current_url, "https://example.test/99");
+        assert_eq!(restored.profile.data.settings.home_url, "https://home.test/99");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_store_preserves_previous_file_on_write_error_and_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let guard = TempProfileGuard::new("retry_save");
+        let mut store = ProfileStore::load_from_path(guard.path.clone());
+        store.save().unwrap();
+        let previous = std::fs::read(&guard.path).unwrap();
+        // FILE_SHARE_READ izin verir, yazma ve dosya değişimini engeller.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&guard.path)
+            .unwrap();
+        store.data.settings.home_url = "https://home.test/".to_string();
+        store.save_background();
+        assert!(store.flush().is_err());
+        assert!(store.last_write_error().is_some());
+        assert_eq!(std::fs::read(&guard.path).unwrap(), previous);
+        drop(held);
+        store.save().unwrap();
+        assert!(store.last_write_error().is_none());
+        assert_eq!(guard.browser().profile.data.settings.home_url, "https://home.test/");
+    }
+
+    #[test]
     fn profile_store_loads_saved_json_and_falls_back_on_bad_json() {
         let g = TempProfileGuard::new("profile_store");
         let store = ProfileStore {
@@ -5604,7 +5837,7 @@ mod tests {
                 ..ProfileData::default()
             },
             vault: VaultCipher::load_or_create_for_profile(&g.path).unwrap(),
-            bg_writer: None,
+            bg_writer: Arc::default(),
         };
         store.save().unwrap();
 
@@ -5680,6 +5913,48 @@ mod tests {
     }
 
     #[test]
+    fn queued_children_keep_source_mode_after_parent_closes() {
+        let guard = TempProfileGuard::new("queued_children");
+        let mut browser = guard.browser();
+        let normal = browser.new_tab("https://normal.example");
+        let private = browser.new_incognito_tab("https://private.example");
+        browser.queue_new_tab_from(normal, "https://normal.example/child".into());
+        browser.queue_new_tab_from(private, "https://private.example/child".into());
+        assert!(browser.close_tab_by_id(private));
+        assert!(!browser.close_tab_by_id(normal));
+        assert_eq!(browser.open_pending_new_tabs(), 2);
+        assert!(!browser.tabs[1].incognito);
+        assert!(browser.tabs[2].incognito);
+        let child = browser.tabs[2].id;
+        assert!(browser.close_tab_by_id(child));
+        browser.finish_tab_load(child, "https://private.example/late");
+        assert!(browser.profile.data.history.is_empty());
+        assert!(browser.closed_tabs.is_empty());
+        browser.profile.flush().unwrap();
+        let disk = std::fs::read_to_string(&guard.path).unwrap();
+        assert!(disk.contains("normal.example/child"));
+        assert!(!disk.contains("private.example"));
+    }
+
+    #[test]
+    fn download_completion_uses_source_and_target_when_urls_match() {
+        let guard = TempProfileGuard::new("download_identity");
+        let mut browser = guard.browser();
+        let first = browser.new_tab("https://one.example");
+        let second = browser.new_tab("https://two.example");
+        let url = "https://files.example/report.pdf";
+        let path_a = guard.dir.join("a.pdf");
+        let path_b = guard.dir.join("b.pdf");
+        browser.record_download_started_for_tab(first, url.into(), path_a.clone());
+        browser.record_download_started_for_tab(second, url.into(), path_b.clone());
+        browser.record_download_finished_for_tab(first, url.into(), Some(path_a), true);
+        browser.record_download_finished_for_tab(second, url.into(), None, false);
+        assert_eq!(browser.profile.data.downloads[0].state, DownloadState::Completed);
+        assert_eq!(browser.profile.data.downloads[1].state, DownloadState::Failed);
+        assert_eq!(browser.profile.data.downloads[1].path, Some(path_b));
+    }
+
+    #[test]
     fn incognito_tabs_are_excluded_from_persisted_session_and_history() {
         let g = TempProfileGuard::new("incog_persist");
         let mut browser = g.browser();
@@ -5694,6 +5969,103 @@ mod tests {
         let disk = std::fs::read_to_string(&g.path).unwrap();
         assert!(!disk.contains("private.example"));
         assert!(disk.contains("normal.example"));
+    }
+
+    #[test]
+    fn sync_import_handles_legacy_profile_and_preserves_duplicate_tabs() {
+        let src = TempProfileGuard::new("legacy_sync");
+        let dst = TempProfileGuard::new("legacy_profile");
+        let legacy = serde_json::json!({
+            "settings": {"restore_session": true, "home_url": "about:welcome"},
+            "session_tabs": [
+                {"id": 12, "url": "https://old.example/a"},
+                {"id": 13, "url": "https://old.example/a"},
+                {"id": 14, "url": "https://private.example/", "incognito": true}
+            ],
+            "active_tab": 1
+        });
+        let digest = crypto::sha256_hex(&serde_json::to_vec(&legacy).unwrap());
+        let envelope = serde_json::json!({"version": 1, "sha256": digest, "data": legacy});
+        std::fs::write(src.sync_path(), serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+        let mut browser = dst.browser();
+        browser.profile.data.settings.sync_snapshot_path = Some(src.sync_path());
+        browser.new_tab("about:sync");
+        browser.import_sync_snapshot().unwrap();
+        browser.import_sync_snapshot().unwrap();
+        assert_eq!(browser.tabs.len(), 3);
+        assert_eq!(browser.active_tab, 2);
+        assert!(!std::fs::read_to_string(&dst.path).unwrap().contains("private.example"));
+    }
+
+    #[test]
+    fn sync_import_keeps_tabs_after_restart() {
+        let src = TempProfileGuard::new("sync_src");
+        let dst = TempProfileGuard::new("sync_dst");
+        let mut a = src.browser();
+        a.profile.data.settings.sync_snapshot_path = Some(src.sync_path());
+        let urls = ["https://study.example/one", "https://study.example/two"];
+        for url in urls {
+            a.new_tab(url);
+        }
+        a.persist_session();
+        a.profile.flush().unwrap();
+        a.export_sync_snapshot().unwrap();
+
+        let mut b = dst.browser();
+        b.profile.data.settings.sync_snapshot_path = Some(src.sync_path());
+        b.new_tab("https://existing.example/");
+        b.new_tab("about:sync");
+        let _ = b.plan_navigation("about:sync-import");
+        assert!(b.sync_html().contains("2 sekme"));
+        assert_eq!(b.tabs.len(), 2);
+        let _ = b.plan_navigation("about:sync-import-tabs");
+        assert_eq!(b.current_url, urls[1]);
+        assert_eq!(b.tabs.len(), 4);
+        assert_eq!(b.tabs[0].url, "https://existing.example/");
+        assert_eq!(b.tabs.iter().map(|t| t.id).collect::<std::collections::HashSet<_>>().len(), 4);
+        b.switch_to_tab_id(2);
+        let _ = b.plan_navigation("about:sync-import");
+        let _ = b.plan_navigation("about:sync-import-tabs");
+        assert_eq!(b.tabs.len(), 4);
+        assert_eq!(b.current_url, urls[1]);
+        b.profile.flush().unwrap();
+        drop(b);
+
+        let mut reopened = dst.browser();
+        reopened.restore_session_or_welcome(None);
+        assert_eq!(reopened.current_url, urls[1]);
+        let restored: Vec<_> = reopened.tabs.iter()
+            .map(|tab| tab.url.as_str())
+            .filter(|url| urls.contains(url))
+            .collect();
+        assert_eq!(restored, urls);
+    }
+
+    #[test]
+    fn sync_import_requires_confirmation_and_keeps_target_on_cancel_or_error() {
+        let src = TempProfileGuard::new("sync_cancel");
+        let dst = TempProfileGuard::new("sync_target");
+        let mut a = src.browser();
+        a.profile.data.settings.sync_snapshot_path = Some(src.sync_path());
+        a.new_tab("https://study.example/one");
+        a.export_sync_snapshot().unwrap();
+        let mut b = dst.browser();
+        b.profile.data.settings.sync_snapshot_path = Some(src.sync_path());
+        b.new_tab("about:sync");
+        b.persist_session();
+        b.profile.flush().unwrap();
+        let before = std::fs::read(&dst.path).unwrap();
+        b.plan_navigation("about:sync-import");
+        b.plan_navigation("about:sync-cancel");
+        b.plan_navigation("about:sync-import-tabs");
+        assert_eq!(b.tabs.len(), 1);
+        let text = std::fs::read_to_string(src.sync_path()).unwrap();
+        std::fs::write(src.sync_path(), text.replace("\"version\": 1", "\"version\": 99")).unwrap();
+        assert!(b.import_sync_snapshot().is_err());
+        b.plan_navigation("about:sync-import");
+        b.plan_navigation("about:sync-import-tabs");
+        b.profile.flush().unwrap();
+        assert_eq!(std::fs::read(&dst.path).unwrap(), before);
     }
 
     #[test]
@@ -5868,6 +6240,36 @@ mod tests {
             NavigationTarget::Url(_) => panic!("delete-cookies must return HTML"),
         }
         assert!(browser.profile.data.cookies.is_empty());
+    }
+
+    #[test]
+    fn vault_page_counts_unreadable_entries_without_exposing_them() {
+        use crate::vault_locker::{VaultCategory, VaultDiskData};
+
+        let guard = TempProfileGuard::new("unreadable_entries");
+        let mut browser = guard.browser();
+        let vault = &mut browser.vault_locker;
+        vault.initialize("TestPassword123", "TestPassword123").unwrap();
+        for title in ["Bir", "İki", "Gizli başlık"] {
+            vault.add_entry(title, VaultCategory::Login, "https://example.test",
+                "test", "password", "", Vec::new(), false).unwrap();
+        }
+        let path = vault.path().to_path_buf();
+        vault.lock();
+        let mut disk: VaultDiskData = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        disk.entries[2].password_enc = "invalid".to_string();
+        let bytes = serde_json::to_vec(&disk).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut browser = guard.browser();
+        assert!(!browser.vault_html().contains("kayıt okunamadı"));
+        browser.vault_locker.unlock("TestPassword123").unwrap();
+        let html = browser.vault_html();
+        assert_eq!(html.matches("class=\"entry-card\"").count(), 2);
+        assert!(html.contains("1 kayıt okunamadı"));
+        assert!(!html.contains("Gizli başlık"));
+        browser.vault_search_query = "Bir".to_string();
+        assert!(browser.vault_html().contains("1 kayıt okunamadı"));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]

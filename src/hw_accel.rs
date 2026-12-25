@@ -191,7 +191,7 @@ pub fn select_all_sleepable_background_tabs(
 }
 
 enum WriterMsg {
-    Write(Vec<u8>),
+    Write(Result<Vec<u8>, String>),
     Flush(Sender<Result<(), String>>),
     Shutdown(Sender<Result<(), String>>),
 }
@@ -211,7 +211,7 @@ impl AsyncProfileWriter {
         let err_slot = last_error.clone();
         let handle = thread::Builder::new()
             .name("oxibrowser-io".to_string())
-            .spawn(move || writer_loop(path, rx, err_slot))
+            .spawn(move || writer_loop(rx, err_slot, |bytes| write_atomic_with_retry(&path, bytes)))
             .ok();
         Self {
             tx,
@@ -221,7 +221,17 @@ impl AsyncProfileWriter {
     }
 
     pub fn enqueue(&self, json_bytes: Vec<u8>) -> Result<(), ()> {
-        self.tx.send(WriterMsg::Write(json_bytes)).map_err(|_| ())
+        self.enqueue_result(Ok(json_bytes)).map_err(|_| ())
+    }
+
+    pub(crate) fn enqueue_result(&self, payload: Result<Vec<u8>, String>) -> Result<(), String> {
+        self.tx.send(WriterMsg::Write(payload)).map_err(|_| {
+            let error = "Arka plan yazıcı kanalı kapalı".to_string();
+            if let Ok(mut slot) = self.last_error.lock() {
+                *slot = Some(error.clone());
+            }
+            error
+        })
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -266,32 +276,25 @@ fn write_atomic_with_retry(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn writer_loop(
-    path: PathBuf,
     rx: Receiver<WriterMsg>,
     last_error: Arc<Mutex<Option<String>>>,
+    mut write: impl FnMut(&[u8]) -> Result<(), String>,
 ) {
     while let Ok(msg) = rx.recv() {
         match msg {
             WriterMsg::Write(mut latest) => {
-                let mut flush_acks = Vec::new();
-                let mut shutdown_acks = Vec::new();
-
-                loop {
+                // Flush ve Shutdown, kendilerinden sonraki yazımlarla birleştirilemez.
+                let barrier = loop {
                     match rx.try_recv() {
                         Ok(WriterMsg::Write(newer)) => {
                             latest = newer;
                         }
-                        Ok(WriterMsg::Flush(ack)) => {
-                            flush_acks.push(ack);
-                        }
-                        Ok(WriterMsg::Shutdown(ack)) => {
-                            shutdown_acks.push(ack);
-                        }
-                        Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                        Ok(msg) => break Some(msg),
+                        Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break None,
                     }
-                }
+                };
 
-                let res = write_atomic_with_retry(&path, &latest);
+                let res = latest.and_then(|bytes| write(&bytes));
                 match &res {
                     Ok(()) => {
                         if let Ok(mut slot) = last_error.lock() {
@@ -299,21 +302,22 @@ fn writer_loop(
                         }
                     }
                     Err(err) => {
-                        log::warn!("Arka plan profil yazımı başarısız ({}): {}", path.display(), err);
+                        log::warn!("Arka plan profil yazımı başarısız: {err}");
                         if let Ok(mut slot) = last_error.lock() {
                             *slot = Some(err.clone());
                         }
                     }
                 }
 
-                for ack in flush_acks {
-                    let _ = ack.send(res.clone());
-                }
-                if !shutdown_acks.is_empty() {
-                    for ack in shutdown_acks {
-                        let _ = ack.send(res.clone());
+                match barrier {
+                    Some(WriterMsg::Flush(ack)) => {
+                        let _ = ack.send(res);
                     }
-                    break;
+                    Some(WriterMsg::Shutdown(ack)) => {
+                        let _ = ack.send(res);
+                        break;
+                    }
+                    _ => {}
                 }
             }
             WriterMsg::Flush(ack) => {
@@ -460,6 +464,29 @@ mod tests {
         assert_eq!(writer.last_error(), None);
 
         drop(writer);
+    }
+
+    #[test]
+    fn async_profile_writer_flush_reports_failure_before_next_write() {
+        let (tx, rx) = mpsc::channel();
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        tx.send(WriterMsg::Write(Ok(b"first".to_vec()))).unwrap();
+        tx.send(WriterMsg::Flush(first_tx)).unwrap();
+        tx.send(WriterMsg::Write(Ok(b"second".to_vec()))).unwrap();
+        tx.send(WriterMsg::Flush(second_tx)).unwrap();
+        drop(tx);
+        let mut writes = Vec::new();
+        writer_loop(rx, Arc::new(Mutex::new(None)), |payload| {
+            writes.push(payload.to_vec());
+            if payload == b"first" {
+                return Err("Yazılamadı".to_string());
+            }
+            Ok(())
+        });
+        assert!(first_rx.recv().unwrap().is_err());
+        assert!(second_rx.recv().unwrap().is_ok());
+        assert_eq!(writes, [b"first".to_vec(), b"second".to_vec()]);
     }
 
     #[test]
