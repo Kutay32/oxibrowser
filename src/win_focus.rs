@@ -222,9 +222,9 @@ pub fn focus_parent_window(window: &winit::window::Window) {
     window.focus_window();
 }
 
-/// Windows 11 çerçevesiz (frameless) pencereye yerel yuvarlatılmış köşe ve ince kenarlık uygular.
+/// Windows 11 çerçevesiz (frameless) pencereye yerel koyu mod, yuvarlatılmış köşe ve ince kenarlık uygular.
 /// Not: `DwmExtendFrameIntoClientArea` bilinçli olarak çağrılmaz (softbuffer XRGB alpha=0 glass bleed önlenir).
-pub fn apply_win11_frameless_style(window: &winit::window::Window) {
+pub fn apply_win11_frameless_style_themed(window: &winit::window::Window, dark_mode: bool) {
     #[cfg(windows)]
     {
         #[link(name = "dwmapi")]
@@ -236,15 +236,24 @@ pub fn apply_win11_frameless_style(window: &winit::window::Window) {
                 cb_attribute: u32,
             ) -> i32;
         }
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
         const DWMWCP_ROUND: u32 = 2;
         const DWMWA_BORDER_COLOR: u32 = 34;
-        const WIN11_BORDER_COLOR: u32 = 0x00D8D4D0;
+        const WIN11_BORDER_COLOR_LIGHT: u32 = 0x00D8D4D0;
+        const WIN11_BORDER_COLOR_DARK: u32 = 0x003C4043;
 
         if let Ok(raw) = window.window_handle() {
             if let RawWindowHandle::Win32(handle) = raw.as_raw() {
                 let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
                 unsafe {
+                    let immersive_dark: u32 = if dark_mode { 1 } else { 0 };
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        (&immersive_dark as *const u32).cast(),
+                        core::mem::size_of::<u32>() as u32,
+                    );
                     let corner_pref = DWMWCP_ROUND;
                     let _ = DwmSetWindowAttribute(
                         hwnd,
@@ -252,7 +261,11 @@ pub fn apply_win11_frameless_style(window: &winit::window::Window) {
                         (&corner_pref as *const u32).cast(),
                         core::mem::size_of::<u32>() as u32,
                     );
-                    let border_color = WIN11_BORDER_COLOR;
+                    let border_color = if dark_mode {
+                        WIN11_BORDER_COLOR_DARK
+                    } else {
+                        WIN11_BORDER_COLOR_LIGHT
+                    };
                     let _ = DwmSetWindowAttribute(
                         hwnd,
                         DWMWA_BORDER_COLOR,
@@ -260,6 +273,283 @@ pub fn apply_win11_frameless_style(window: &winit::window::Window) {
                         core::mem::size_of::<u32>() as u32,
                     );
                 }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, dark_mode);
+    }
+}
+
+/// Windows 11 çerçevesiz (frameless) pencereye açık temalı yerel yuvarlatılmış köşe ve ince kenarlık uygular.
+pub fn apply_win11_frameless_style(window: &winit::window::Window) {
+    apply_win11_frameless_style_themed(window, false);
+}
+
+/// Fiziksel/istemci koordinatlarında basit tamsayı dikdörtgen (`WM_NCHITTEST` geometrisi için).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NcRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl NcRect {
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        self.w > 0
+            && self.h > 0
+            && px >= self.x
+            && py >= self.y
+            && px < self.x.saturating_add(self.w)
+            && py < self.y.saturating_add(self.h)
+    }
+}
+
+/// Windows 11 Snap Layouts ve çerçevesiz yeniden boyutlandırma için güncel pencere hit-test geometrisi.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NcHitGeometry {
+    pub win_w: i32,
+    pub win_h: i32,
+    pub resize_border: i32,
+    pub is_maximized: bool,
+    pub is_fullscreen: bool,
+    pub menu_open: bool,
+    pub max_btn: NcRect,
+    pub caption_rects: Vec<NcRect>,
+}
+
+/// İstemci koordinatının `WM_NCHITTEST` karşılığı.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NcHitResult {
+    Client,
+    Caption,
+    MaxButton,
+    ResizeLeft,
+    ResizeRight,
+    ResizeTop,
+    ResizeBottom,
+    ResizeTopLeft,
+    ResizeTopRight,
+    ResizeBottomLeft,
+    ResizeBottomRight,
+}
+
+/// Platformdan bağımsız, saf `WM_NCHITTEST` sınıflandırma mantığı.
+pub fn classify_nc_hit(client_x: i32, client_y: i32, geom: &NcHitGeometry) -> NcHitResult {
+    if geom.is_fullscreen || geom.menu_open || geom.win_w <= 0 || geom.win_h <= 0 {
+        return NcHitResult::Client;
+    }
+
+    if !geom.is_maximized && geom.resize_border > 0 {
+        let b = geom.resize_border;
+        let in_x = client_x >= 0 && client_x < geom.win_w;
+        let in_y = client_y >= 0 && client_y < geom.win_h;
+        let on_left = in_x && client_x < b;
+        let on_right = in_x && client_x >= geom.win_w.saturating_sub(b);
+        let on_top = in_y && client_y < b;
+        let on_bottom = in_y && client_y >= geom.win_h.saturating_sub(b);
+
+        if on_top && on_left {
+            return NcHitResult::ResizeTopLeft;
+        }
+        if on_top && on_right {
+            return NcHitResult::ResizeTopRight;
+        }
+        if on_bottom && on_left {
+            return NcHitResult::ResizeBottomLeft;
+        }
+        if on_bottom && on_right {
+            return NcHitResult::ResizeBottomRight;
+        }
+        if on_top && in_x {
+            return NcHitResult::ResizeTop;
+        }
+        if on_bottom && in_x {
+            return NcHitResult::ResizeBottom;
+        }
+        if on_left && in_y {
+            return NcHitResult::ResizeLeft;
+        }
+        if on_right && in_y {
+            return NcHitResult::ResizeRight;
+        }
+    }
+
+    if geom.max_btn.contains(client_x, client_y) {
+        return NcHitResult::MaxButton;
+    }
+    if geom
+        .caption_rects
+        .iter()
+        .any(|rect| rect.contains(client_x, client_y))
+    {
+        return NcHitResult::Caption;
+    }
+    NcHitResult::Client
+}
+
+/// Win32 `WM_NCHITTEST` `lparam` değerindeki işaretli 16-bit ekran koordinatlarını çözer.
+#[cfg(any(windows, test))]
+fn decode_lparam_screen_coords(lparam: isize) -> (i32, i32) {
+    let raw = lparam as u32;
+    let x = (raw & 0xFFFF) as i16 as i32;
+    let y = ((raw >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+static NC_GEOM: std::sync::OnceLock<std::sync::Mutex<NcHitGeometry>> = std::sync::OnceLock::new();
+
+fn nc_geom_store() -> &'static std::sync::Mutex<NcHitGeometry> {
+    NC_GEOM.get_or_init(|| std::sync::Mutex::new(NcHitGeometry::default()))
+}
+
+/// `WM_NCHITTEST` subclass geri çağrısının kullanacağı güncel geometriyi günceller.
+pub fn update_win11_nchittest_geometry(geom: NcHitGeometry) {
+    let mut guard = nc_geom_store().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = geom;
+}
+
+#[cfg(windows)]
+mod win11_subclass {
+    use super::{classify_nc_hit, decode_lparam_screen_coords, nc_geom_store, NcHitResult};
+
+    pub const SUBCLASS_ID: usize = 0x0F11_0001;
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const WM_NCLBUTTONUP: u32 = 0x00A2;
+
+    const HTCAPTION: isize = 2;
+    const HTMAXBUTTON: isize = 9;
+    const HTLEFT: isize = 10;
+    const HTRIGHT: isize = 11;
+    const HTTOP: isize = 12;
+    const HTTOPLEFT: isize = 13;
+    const HTTOPRIGHT: isize = 14;
+    const HTBOTTOM: isize = 15;
+    const HTBOTTOMLEFT: isize = 16;
+    const HTBOTTOMRIGHT: isize = 17;
+
+    const SW_MAXIMIZE: i32 = 3;
+    const SW_RESTORE: i32 = 9;
+
+    #[repr(C)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+
+    type SubclassProc = unsafe extern "system" fn(
+        hwnd: *mut core::ffi::c_void,
+        umsg: u32,
+        wparam: usize,
+        lparam: isize,
+        uid_subclass: usize,
+        dw_ref_data: usize,
+    ) -> isize;
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        pub fn SetWindowSubclass(
+            hwnd: *mut core::ffi::c_void,
+            pfn_subclass: SubclassProc,
+            uid_subclass: usize,
+            dw_ref_data: usize,
+        ) -> i32;
+        fn RemoveWindowSubclass(
+            hwnd: *mut core::ffi::c_void,
+            pfn_subclass: SubclassProc,
+            uid_subclass: usize,
+        ) -> i32;
+        fn DefSubclassProc(
+            hwnd: *mut core::ffi::c_void,
+            umsg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn ScreenToClient(hwnd: *mut core::ffi::c_void, lp_point: *mut WinPoint) -> i32;
+        fn ShowWindow(hwnd: *mut core::ffi::c_void, n_cmd_show: i32) -> i32;
+        fn IsZoomed(hwnd: *mut core::ffi::c_void) -> i32;
+    }
+
+    pub unsafe extern "system" fn nchittest_proc(
+        hwnd: *mut core::ffi::c_void,
+        umsg: u32,
+        wparam: usize,
+        lparam: isize,
+        uid_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> isize {
+        match umsg {
+            WM_NCHITTEST => {
+                // Senkron Windows mesajı içinde deadlock riskini önlemek için try_lock kullanılır.
+                let hit = if let Ok(geom) = nc_geom_store().try_lock() {
+                    let (screen_x, screen_y) = decode_lparam_screen_coords(lparam);
+                    let mut pt = WinPoint {
+                        x: screen_x,
+                        y: screen_y,
+                    };
+                    if ScreenToClient(hwnd, &mut pt) != 0 {
+                        classify_nc_hit(pt.x, pt.y, &geom)
+                    } else {
+                        NcHitResult::Client
+                    }
+                } else {
+                    NcHitResult::Client
+                };
+
+                match hit {
+                    NcHitResult::Client => DefSubclassProc(hwnd, umsg, wparam, lparam),
+                    NcHitResult::Caption => HTCAPTION,
+                    NcHitResult::MaxButton => HTMAXBUTTON,
+                    NcHitResult::ResizeLeft => HTLEFT,
+                    NcHitResult::ResizeRight => HTRIGHT,
+                    NcHitResult::ResizeTop => HTTOP,
+                    NcHitResult::ResizeBottom => HTBOTTOM,
+                    NcHitResult::ResizeTopLeft => HTTOPLEFT,
+                    NcHitResult::ResizeTopRight => HTTOPRIGHT,
+                    NcHitResult::ResizeBottomLeft => HTBOTTOMLEFT,
+                    NcHitResult::ResizeBottomRight => HTBOTTOMRIGHT,
+                }
+            }
+            // Varsayılan Win32 buton döngüsünün tıklamayı yutmasını engelle.
+            WM_NCLBUTTONDOWN if wparam as isize == HTMAXBUTTON => 0,
+            WM_NCLBUTTONUP if wparam as isize == HTMAXBUTTON => {
+                let cmd = if IsZoomed(hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                let _ = ShowWindow(hwnd, cmd);
+                0
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, nchittest_proc, uid_subclass);
+                DefSubclassProc(hwnd, umsg, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, umsg, wparam, lparam),
+        }
+    }
+}
+
+/// Windows 11 Snap Layouts (`HTMAXBUTTON`) ve yerel yeniden boyutlandırma için idempotent subclass kurar.
+pub fn install_win11_nchittest_subclass(window: &winit::window::Window) {
+    #[cfg(windows)]
+    {
+        if let Some(raw_hwnd) = raw_hwnd_isize(window) {
+            unsafe {
+                let _ = win11_subclass::SetWindowSubclass(
+                    raw_hwnd as *mut core::ffi::c_void,
+                    win11_subclass::nchittest_proc,
+                    win11_subclass::SUBCLASS_ID,
+                    0,
+                );
             }
         }
     }
@@ -601,5 +891,83 @@ mod tests {
             Some((960, 0, 960, 1032))
         );
         assert_eq!(compute_snap_rect(100, 50, 100, 800, SnapSide::Left), None);
+    }
+
+    #[test]
+    fn classify_nc_hit_handles_states_edges_corners_max_and_caption() {
+        let base = NcHitGeometry {
+            win_w: 1000,
+            win_h: 700,
+            resize_border: 6,
+            is_maximized: false,
+            is_fullscreen: false,
+            menu_open: false,
+            max_btn: NcRect { x: 908, y: 0, w: 46, h: 40 },
+            caption_rects: vec![
+                NcRect { x: 400, y: 0, w: 462, h: 40 },
+                NcRect { x: 862, y: 0, w: 46, h: 40 },
+            ],
+        };
+
+        // 4 köşe
+        assert_eq!(classify_nc_hit(0, 0, &base), NcHitResult::ResizeTopLeft);
+        assert_eq!(classify_nc_hit(999, 0, &base), NcHitResult::ResizeTopRight);
+        assert_eq!(classify_nc_hit(0, 699, &base), NcHitResult::ResizeBottomLeft);
+        assert_eq!(classify_nc_hit(999, 699, &base), NcHitResult::ResizeBottomRight);
+
+        // 4 kenar
+        assert_eq!(classify_nc_hit(500, 0, &base), NcHitResult::ResizeTop);
+        assert_eq!(classify_nc_hit(500, 699, &base), NcHitResult::ResizeBottom);
+        assert_eq!(classify_nc_hit(0, 350, &base), NcHitResult::ResizeLeft);
+        assert_eq!(classify_nc_hit(999, 350, &base), NcHitResult::ResizeRight);
+
+        // MaxButton (resize_border dışında) ve Caption ve Client
+        assert_eq!(classify_nc_hit(925, 20, &base), NcHitResult::MaxButton);
+        assert_eq!(classify_nc_hit(500, 20, &base), NcHitResult::Caption);
+        assert_eq!(classify_nc_hit(100, 20, &base), NcHitResult::Client);
+        assert_eq!(classify_nc_hit(500, 200, &base), NcHitResult::Client);
+
+        // Ekran dışı koordinatlar Client döner
+        assert_eq!(classify_nc_hit(-5, 20, &base), NcHitResult::Client);
+        assert_eq!(classify_nc_hit(1005, 20, &base), NcHitResult::Client);
+
+        // Maximized: resize border kapalı, üst kenar MaxButton / Caption olabilir
+        let mut max_geom = base.clone();
+        max_geom.is_maximized = true;
+        assert_eq!(classify_nc_hit(0, 0, &max_geom), NcHitResult::Client);
+        assert_eq!(classify_nc_hit(999, 699, &max_geom), NcHitResult::Client);
+        assert_eq!(classify_nc_hit(925, 0, &max_geom), NcHitResult::MaxButton);
+        assert_eq!(classify_nc_hit(500, 0, &max_geom), NcHitResult::Caption);
+
+        // Fullscreen / menu_open / sıfır ve negatif boyutlar -> her zaman Client
+        let mut fs_geom = base.clone();
+        fs_geom.is_fullscreen = true;
+        assert_eq!(classify_nc_hit(0, 0, &fs_geom), NcHitResult::Client);
+        assert_eq!(classify_nc_hit(925, 20, &fs_geom), NcHitResult::Client);
+        assert_eq!(classify_nc_hit(500, 20, &fs_geom), NcHitResult::Client);
+
+        let mut menu_geom = base.clone();
+        menu_geom.menu_open = true;
+        assert_eq!(classify_nc_hit(0, 0, &menu_geom), NcHitResult::Client);
+        assert_eq!(classify_nc_hit(925, 20, &menu_geom), NcHitResult::Client);
+
+        let mut zero_geom = base.clone();
+        zero_geom.win_w = 0;
+        assert_eq!(classify_nc_hit(0, 0, &zero_geom), NcHitResult::Client);
+
+        let mut neg_geom = base;
+        neg_geom.win_h = -10;
+        assert_eq!(classify_nc_hit(500, 20, &neg_geom), NcHitResult::Client);
+    }
+
+    #[test]
+    fn decode_lparam_screen_coords_sign_extends_negative_monitors() {
+        let neg_x: i16 = -1920;
+        let neg_y: i16 = -120;
+        let packed = ((neg_x as u16 as u32) | ((neg_y as u16 as u32) << 16)) as i32 as isize;
+        assert_eq!(decode_lparam_screen_coords(packed), (-1920, -120));
+
+        let pos_packed = ((640_i16 as u16 as u32) | ((480_i16 as u16 as u32) << 16)) as i32 as isize;
+        assert_eq!(decode_lparam_screen_coords(pos_packed), (640, 480));
     }
 }
