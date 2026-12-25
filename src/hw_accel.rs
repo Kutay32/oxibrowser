@@ -12,6 +12,10 @@ use std::thread::{self, JoinHandle};
 pub const WRY_DEFAULT_DISABLE_FEATURES: &str =
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
 
+/// Privacy Sandbox / FLEDGE / Topics API bayraklarını kapatmak için devre dışı bırakılan özellikler.
+pub const PRIVACY_SANDBOX_DISABLE_FEATURES: &str =
+    "PrivacySandboxAdsAPIsOverride,Topics,Fledge,InterestGroupStorage";
+
 /// WebView2 donanım hızlandırma ve kaynak bütçesi profili.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum HwAccelProfile {
@@ -87,40 +91,65 @@ impl HwAccelProfile {
     }
 }
 
-/// Donanım hızlandırma ve Güvenli DNS (DoH) bayraklarını tek bir `--enable-features=...`
-/// bayrağında birleştirir (Chromium tekrarlanan `--enable-features` bayraklarını ezer).
+/// Donanım hızlandırma, Privacy Sandbox kapatma ve Güvenli DNS (DoH) bayraklarını
+/// tek bir `--disable-features=...` ve en fazla bir `--enable-features=...` bayrağında birleştirir.
+/// (Chromium tekrarlanan `--disable-features` / `--enable-features` bayraklarını ezer.)
 pub fn build_browser_launch_args(
     hw: HwAccelProfile,
     dns: crate::dns::DnsProvider,
 ) -> String {
     let base = hw.additional_browser_args();
-    let Some(template) = dns.doh_template() else {
-        return base;
-    };
 
     let mut other_tokens: Vec<&str> = Vec::new();
+    let mut disabled_features: Vec<&str> = Vec::new();
     let mut enabled_features: Vec<&str> = Vec::new();
     for token in base.split_whitespace() {
-        if let Some(list) = token.strip_prefix("--enable-features=") {
+        if let Some(list) = token.strip_prefix("--disable-features=") {
             for feat in list.split(',').filter(|s| !s.is_empty()) {
-                enabled_features.push(feat);
+                if !disabled_features.contains(&feat) {
+                    disabled_features.push(feat);
+                }
+            }
+        } else if let Some(list) = token.strip_prefix("--enable-features=") {
+            for feat in list.split(',').filter(|s| !s.is_empty()) {
+                if !enabled_features.contains(&feat) {
+                    enabled_features.push(feat);
+                }
             }
         } else {
             other_tokens.push(token);
         }
     }
 
-    if !enabled_features.contains(&"dns-over-https<DoHTrial") {
+    for feat in PRIVACY_SANDBOX_DISABLE_FEATURES
+        .split(',')
+        .filter(|s| !s.is_empty())
+    {
+        if !disabled_features.contains(&feat) {
+            disabled_features.push(feat);
+        }
+    }
+
+    let doh_template = dns.doh_template();
+    if doh_template.is_some() && !enabled_features.contains(&"dns-over-https<DoHTrial") {
         enabled_features.push("dns-over-https<DoHTrial");
     }
 
-    let encoded = crate::dns::encode_doh_field_trial_param(template);
-    let mut out = other_tokens.join(" ");
-    out.push_str(" --enable-features=");
-    out.push_str(&enabled_features.join(","));
-    out.push_str(&format!(
-        " --force-fieldtrials=DoHTrial/Group1 --force-fieldtrial-params=DoHTrial.Group1:server/{encoded}/method/POST"
-    ));
+    let mut out = format!("--disable-features={}", disabled_features.join(","));
+    if !other_tokens.is_empty() {
+        out.push(' ');
+        out.push_str(&other_tokens.join(" "));
+    }
+    if !enabled_features.is_empty() {
+        out.push_str(" --enable-features=");
+        out.push_str(&enabled_features.join(","));
+    }
+    if let Some(template) = doh_template {
+        let encoded = crate::dns::encode_doh_field_trial_param(template);
+        out.push_str(&format!(
+            " --force-fieldtrials=DoHTrial/Group1 --force-fieldtrial-params=DoHTrial.Group1:server/{encoded}/method/POST"
+        ));
+    }
     out
 }
 
@@ -401,6 +430,42 @@ mod tests {
                     assert!(args.contains(&format!("server/{encoded}/method/POST")));
                 } else {
                     assert!(!args.contains("DoHTrial"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_browser_launch_args_disables_privacy_sandbox_once_without_dupes() {
+        for dns in [crate::dns::DnsProvider::Cloudflare, crate::dns::DnsProvider::System] {
+            for hw in HwAccelProfile::ALL {
+                let args = build_browser_launch_args(hw, dns);
+                assert_eq!(args.matches("--disable-features=").count(), 1);
+                let flag = args
+                    .split_whitespace()
+                    .find_map(|tok| tok.strip_prefix("--disable-features="))
+                    .expect("--disable-features= bulunmalı");
+                let feats: Vec<&str> = flag.split(',').collect();
+                let mut unique = std::collections::HashSet::new();
+                for f in &feats {
+                    assert!(
+                        unique.insert(*f),
+                        "Tekrarlanan disabled feature '{f}' ({hw:?}, {dns:?}): {flag}"
+                    );
+                }
+                for required in [
+                    "msWebOOUI",
+                    "msPdfOOUI",
+                    "msSmartScreenProtection",
+                    "PrivacySandboxAdsAPIsOverride",
+                    "Topics",
+                    "Fledge",
+                    "InterestGroupStorage",
+                ] {
+                    assert!(
+                        feats.contains(&required),
+                        "Eksik disabled feature '{required}' ({hw:?}, {dns:?}): {flag}"
+                    );
                 }
             }
         }
