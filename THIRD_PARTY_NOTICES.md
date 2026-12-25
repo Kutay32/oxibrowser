@@ -3,16 +3,15 @@
 OxiBrowser is licensed under the **MIT License** (see [LICENSE](LICENSE)).
 Generated from `cargo metadata --format-version 1` after dependency cleanup.
 
-## Direct Dependencies (27 entries)
+## Direct Dependencies (26 entries)
 
 | Crate | Version | SPDX License | Repository |
 |---|---|---|---|
-| `ab_glyph` | `0.2.33` | `Apache-2.0` | https://github.com/alexheretic/ab-glyph |
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
 | `base64` | `0.23.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
+| `cosmic-text` | `0.19.0` | `MIT OR Apache-2.0` | https://github.com/pop-os/cosmic-text |
 | `dirs` | `6.0.0` | `MIT OR Apache-2.0` | https://github.com/soc/dirs-rs |
 | `env_logger` | `0.11.13` | `MIT OR Apache-2.0` | https://github.com/rust-cli/env_logger |
-| `fontdb` | `0.16.2` | `MIT` | https://github.com/RazrFalcon/fontdb |
 | `log` | `0.4.35` | `MIT OR Apache-2.0` | https://github.com/rust-lang/log |
 | `objc2` | `0.5.3` | `MIT` | https://github.com/madsmtm/objc2 |
 | `objc2` | `0.6.5` | `MIT` | https://github.com/madsmtm/objc2 |
@@ -35,42 +34,46 @@ Generated from `cargo metadata --format-version 1` after dependency cleanup.
 | `zeroize` | `1.9.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
 | `zip` | `2` | `MIT` | https://github.com/zip-rs/zip2 |
 
-## Transitive Dependency License Summary (453 external crates across all targets)
+## Transitive Dependency License Summary (482 external crates across all targets)
 
 | Count | SPDX License Expression |
 |---:|---|
-| 202 | `MIT OR Apache-2.0` |
-| 121 | `MIT` |
-| 24 | `Apache-2.0 OR MIT` |
+| 214 | `MIT OR Apache-2.0` |
+| 127 | `MIT` |
+| 28 | `Apache-2.0 OR MIT` |
 | 18 | `Unicode-3.0` |
+| 17 | `MIT/Apache-2.0` |
 | 17 | `Zlib OR Apache-2.0 OR MIT` |
-| 13 | `MIT/Apache-2.0` |
-| 6 | `Apache-2.0` |
+| 8 | `Apache-2.0` |
 | 6 | `Unlicense OR MIT` |
 | 6 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` |
 | 5 | `MPL-2.0` |
 | 5 | `MIT OR Apache-2.0 OR Zlib` |
-| 3 | `BSD-3-Clause` |
 | 3 | `Zlib` |
 | 3 | `ISC` |
-| 2 | `Unlicense/MIT` |
+| 3 | `BSD-3-Clause` |
+| 2 | `Apache-2.0 OR ISC OR MIT` |
 | 2 | `MIT OR Zlib OR Apache-2.0` |
 | 2 | `BSD-3-Clause OR MIT OR Apache-2.0` |
+| 2 | `Unlicense/MIT` |
 | 2 | `BSD-2-Clause OR Apache-2.0 OR MIT` |
-| 2 | `Apache-2.0 OR ISC OR MIT` |
-| 1 | `CC0-1.0 OR MIT-0 OR Apache-2.0` |
-| 1 | `BSD-2-Clause` |
-| 1 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` |
-| 1 | `Apache-2.0/MIT` |
-| 1 | `Apache-2.0 WITH LLVM-exception` |
-| 1 | `Apache-2.0 OR BSL-1.0` |
-| 1 | `Apache-2.0 AND MIT` |
-| 1 | `Apache-2.0 AND ISC` |
 | 1 | `0BSD OR MIT OR Apache-2.0` |
-| 1 | `CDLA-Permissive-2.0` |
+| 1 | `BSD-2-Clause` |
+| 1 | `Apache-2.0/MIT` |
+| 1 | `Apache-2.0 AND MIT` |
+| 1 | `CC0-1.0 OR MIT-0 OR Apache-2.0` |
+| 1 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` |
+| 1 | `Apache-2.0 AND ISC` |
+| 1 | `Apache-2.0 OR BSL-1.0` |
+| 1 | `Apache-2.0 OR GPL-2.0-only` |
+| 1 | `Apache-2.0 WITH LLVM-exception` |
 | 1 | `(MIT OR Apache-2.0) AND Unicode-3.0` |
+| 1 | `CDLA-Permissive-2.0` |
 
 > Note: Unused `cssparser` (MPL-2.0), `image`, `raw-window-handle`, and `unicode-linebreak` were removed from `Cargo.toml`.
+> Note: Direct dependencies `ab_glyph` (`0.2.33`, `Apache-2.0`) and `fontdb` (`0.16.2`, `MIT`) were replaced by `cosmic-text` (`0.19.0`, `MIT OR Apache-2.0`), which brings `harfrust`, `swash`, `skrifa`, and `fontdb` (`0.23.0`) transitively.
+> Note: Transitive `self_cell` (`1.3.0`) is dual-licensed `Apache-2.0 OR GPL-2.0-only`; OxiBrowser elects the permissive `Apache-2.0` license.
+> Note: Transitive `r-efi` (`7.2.0`) is multi-licensed `MIT OR Apache-2.0 OR LGPL-2.1-or-later`; OxiBrowser elects `MIT`/`Apache-2.0`.
 > Note: `ring` uses a permissive OpenSSL/ISC-style multi-license; inspect the crate's `LICENSE` file before commercial redistribution.
 > Note: `rusqlite` (`features = ["bundled"]`) compiles `libsqlite3-sys` (`0.41.0`, `MIT`) with bundled SQLite (`Public Domain`, https://www.sqlite.org/copyright.html).
 

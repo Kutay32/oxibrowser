@@ -1,8 +1,11 @@
 /// Render engine - tiny-skia ile sayfa çizimi
 use crate::layout::{BoxType, LayoutBox};
 use crate::types::*;
-use ab_glyph::{point, Font, FontArc, FontVec, PxScale, ScaleFont};
-use std::sync::OnceLock;
+use cosmic_text::{
+    Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, SwashImage,
+    Wrap,
+};
+use std::sync::{Mutex, OnceLock};
 
 /// Render listesi öğesi
 #[derive(Debug, Clone)]
@@ -217,6 +220,60 @@ fn render_command(cmd: &DisplayCommand, pixmap: &mut tiny_skia::Pixmap) {
     }
 }
 
+struct TextEngine {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    preferred_family: Option<&'static str>,
+}
+
+impl TextEngine {
+    fn new() -> Self {
+        let font_system = FontSystem::new();
+        let swash_cache = SwashCache::new();
+
+        #[cfg(target_os = "windows")]
+        const PREFERRED_FAMILIES: &[&str] = &["Segoe UI Variable Text", "Segoe UI"];
+        #[cfg(not(target_os = "windows"))]
+        const PREFERRED_FAMILIES: &[&str] = &["Helvetica Neue"];
+
+        let preferred_family = PREFERRED_FAMILIES.iter().copied().find(|target| {
+            font_system.db().faces().any(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(target))
+            })
+        });
+
+        Self {
+            font_system,
+            swash_cache,
+            preferred_family,
+        }
+    }
+
+    fn preferred_attrs(&self) -> Attrs<'static> {
+        let family = self
+            .preferred_family
+            .map(Family::Name)
+            .unwrap_or(Family::SansSerif);
+        Attrs::new().family(family)
+    }
+}
+
+fn text_engine() -> &'static Mutex<TextEngine> {
+    static ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
+    ENGINE.get_or_init(|| Mutex::new(TextEngine::new()))
+}
+
+fn to_cosmic_align(text_align: TextAlign) -> Option<Align> {
+    Some(match text_align {
+        TextAlign::Left => Align::Left,
+        TextAlign::Center => Align::Center,
+        TextAlign::Right => Align::Right,
+        TextAlign::Justify => Align::Justified,
+    })
+}
+
 fn draw_text(
     pixmap: &mut tiny_skia::Pixmap,
     text: &str,
@@ -228,47 +285,56 @@ fn draw_text(
     color: Color,
     text_align: TextAlign,
 ) {
-    let Some(font) = default_font() else {
-        draw_text_fallback(pixmap, text, x, y, max_width, font_size, line_height, color);
+    if text.is_empty()
+        || !x.is_finite()
+        || !y.is_finite()
+        || !max_width.is_finite()
+        || max_width <= 0.0
+        || !font_size.is_finite()
+    {
         return;
-    };
+    }
 
     let font_size = font_size.max(1.0);
-    let line_height = line_height.max(font_size * 1.05);
-    let scale = PxScale::from(font_size);
-    let scaled_font = font.as_scaled(scale);
-    let ascent = scaled_font.ascent();
-    let lines = wrap_text(font, text, max_width.max(1.0), font_size);
-    let mut line_top = y;
+    let line_height = if line_height.is_finite() {
+        line_height.max(font_size * 1.05)
+    } else {
+        font_size * 1.25
+    };
+    let metrics = Metrics::new(font_size, line_height);
+    let cosmic_align = to_cosmic_align(text_align);
 
-    for line in lines {
-        let line_width = measure_text(font, &line, font_size);
-        let line_x = match text_align {
-            TextAlign::Center => x + ((max_width - line_width) / 2.0).max(0.0),
-            TextAlign::Right => x + (max_width - line_width).max(0.0),
-            TextAlign::Left | TextAlign::Justify => x,
-        };
-        let baseline = (line_top + ascent).round();
-        let mut caret = line_x;
+    let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    let attrs = engine.preferred_attrs();
+    let TextEngine {
+        ref mut font_system,
+        ref mut swash_cache,
+        ..
+    } = *engine;
 
-        for ch in line.chars() {
-            let glyph_id = font.glyph_id(ch);
-            let snapped_x = caret.round();
-            let glyph = glyph_id.with_scale_and_position(scale, point(snapped_x, baseline));
+    let mut buffer = Buffer::new(font_system, metrics);
+    {
+        let mut borrowed = buffer.borrow_with(font_system);
+        borrowed.set_wrap(Wrap::Word);
+        borrowed.set_size(Some(max_width), None);
+        borrowed.set_text(text, &attrs, Shaping::Advanced, cosmic_align);
+        borrowed.shape_until_scroll(true);
+    }
 
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                outlined.draw(|gx, gy, coverage| {
-                    let px = gx as i32 + bounds.min.x as i32;
-                    let py = gy as i32 + bounds.min.y as i32;
-                    blend_pixel(pixmap, px, py, color, coverage);
-                });
-            }
-
-            caret += scaled_font.h_advance(glyph_id);
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs.iter() {
+            let physical = glyph.physical((x, y + run.line_y), 1.0);
+            let glyph_color = glyph
+                .color_opt
+                .map_or(color, |c| Color::new(c.r(), c.g(), c.b(), c.a()));
+            let Some(image) = swash_cache
+                .get_image(font_system, physical.cache_key)
+                .as_ref()
+            else {
+                continue;
+            };
+            blit_swash_image(pixmap, image, physical.x, physical.y, glyph_color);
         }
-
-        line_top += line_height;
     }
 }
 
@@ -295,205 +361,194 @@ pub fn draw_ui_text(
     );
 }
 
-fn draw_text_fallback(
-    pixmap: &mut tiny_skia::Pixmap,
+fn measure_buffer_width(
+    font_system: &mut FontSystem,
+    attrs: &Attrs<'_>,
     text: &str,
-    x: f32,
-    y: f32,
-    max_width: f32,
     font_size: f32,
-    line_height: f32,
-    color: Color,
-) {
-    let char_width = (font_size * 0.55).max(1.0);
-    let lines = wrap_text_by_estimate(text, max_width, char_width);
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(
-        (color.r * 255.0) as u8,
-        (color.g * 255.0) as u8,
-        (color.b * 255.0) as u8,
-        (color.a * 255.0) as u8,
-    );
-
-    for (idx, line) in lines.iter().enumerate() {
-        let width = (line.chars().count() as f32 * char_width).min(max_width);
-        let line_y = y + idx as f32 * line_height + font_size * 0.75;
-        fill_rect_safe(pixmap, x, line_y, width, 2.0, &paint);
+) -> f32 {
+    if text.is_empty() || !font_size.is_finite() {
+        return 0.0;
     }
-}
-
-fn default_font() -> Option<&'static FontArc> {
-    static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
-    FONT.get_or_init(load_system_font).as_ref()
-}
-
-fn load_system_font() -> Option<FontArc> {
-    let mut db = fontdb::Database::new();
-    db.load_system_fonts();
-
-    #[cfg(target_os = "windows")]
-    let families = [
-        fontdb::Family::Name("Segoe UI Variable Text"),
-        fontdb::Family::Name("Segoe UI Variable"),
-        fontdb::Family::Name("Segoe UI"),
-        fontdb::Family::Name("Tahoma"),
-        fontdb::Family::Name("Arial"),
-        fontdb::Family::SansSerif,
-        fontdb::Family::Serif,
-    ];
-    #[cfg(not(target_os = "windows"))]
-    let families = [
-        fontdb::Family::Name("Helvetica Neue"),
-        fontdb::Family::Name("Helvetica"),
-        fontdb::Family::Name("Arial"),
-        fontdb::Family::SansSerif,
-        fontdb::Family::Serif,
-    ];
-    let query = fontdb::Query {
-        families: &families,
-        ..fontdb::Query::default()
-    };
-
-    let id = db
-        .query(&query)
-        .or_else(|| db.faces().next().map(|face| face.id))?;
-    db.with_face_data(id, |data, face_index| {
-        FontVec::try_from_vec_and_index(data.to_vec(), face_index)
-            .ok()
-            .map(FontArc::new)
-    })
-    .flatten()
-}
-
-fn wrap_text(font: &FontArc, text: &str, max_width: f32, font_size: f32) -> Vec<String> {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return Vec::new();
+    let font_size = font_size.max(1.0);
+    let metrics = Metrics::new(font_size, font_size * 1.25);
+    let mut buffer = Buffer::new(font_system, metrics);
+    {
+        let mut borrowed = buffer.borrow_with(font_system);
+        borrowed.set_wrap(Wrap::None);
+        borrowed.set_size(None, None);
+        borrowed.set_text(text, attrs, Shaping::Advanced, None);
+        borrowed.shape_until_scroll(true);
     }
 
-    let mut lines = Vec::new();
-    let mut current = String::new();
-
-    for word in collapsed.split_whitespace() {
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{} {}", current, word)
-        };
-
-        if current.is_empty() || measure_text(font, &candidate, font_size) <= max_width {
-            current = candidate;
-        } else {
-            lines.push(current);
-            current = word.to_string();
-        }
-    }
-
-    if !current.is_empty() {
-        lines.push(current);
-    }
-
-    lines
-}
-
-fn wrap_text_by_estimate(text: &str, max_width: f32, char_width: f32) -> Vec<String> {
-    let max_chars = (max_width / char_width).floor().max(1.0) as usize;
-    let mut lines = Vec::new();
-    let mut current = String::new();
-
-    for word in text.split_whitespace() {
-        let candidate_len = if current.is_empty() {
-            word.chars().count()
-        } else {
-            current.chars().count() + 1 + word.chars().count()
-        };
-
-        if current.is_empty() || candidate_len <= max_chars {
-            if !current.is_empty() {
-                current.push(' ');
-            }
-            current.push_str(word);
-        } else {
-            lines.push(current);
-            current = word.to_string();
-        }
-    }
-
-    if !current.is_empty() {
-        lines.push(current);
-    }
-
-    lines
+    buffer
+        .layout_runs()
+        .map(|run| {
+            let glyph_end = run
+                .glyphs
+                .iter()
+                .map(|g| g.x + g.w)
+                .fold(0.0_f32, f32::max);
+            run.line_w.max(glyph_end)
+        })
+        .fold(0.0_f32, f32::max)
 }
 
 pub fn measure_ui_text_width(text: &str, font_size: f32) -> f32 {
-    if text.is_empty() {
+    if text.is_empty() || !font_size.is_finite() {
         return 0.0;
     }
-    if let Some(font) = default_font() {
-        measure_text(font, text, font_size)
-    } else {
-        text.chars().count() as f32 * (font_size * 0.55)
-    }
+    let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    let attrs = engine.preferred_attrs();
+    measure_buffer_width(&mut engine.font_system, &attrs, text, font_size)
 }
 
-/// Metni verilen genişliğe `O(chars)` tek geçişte sığdırır, taşarsa sonuna `…` ekler.
+/// Metni verilen genişliğe `cosmic-text` şekillendirmesiyle sığdırır, taşarsa sonuna `…` ekler.
 pub fn fit_text_exact(text: &str, font_size: f32, max_width: f32) -> String {
-    if max_width <= 0.0 || text.is_empty() {
+    if text.is_empty() || !max_width.is_finite() || max_width <= 0.0 || !font_size.is_finite() {
         return String::new();
     }
-    let ellipsis = '…';
-    let font = default_font();
-    let scaled = font.map(|f| (f, f.as_scaled(PxScale::from(font_size.max(1.0)))));
-    let fallback_w = (font_size * 0.55).max(0.0);
 
-    let char_width = |ch: char| -> f32 {
-        match &scaled {
-            Some((f, sf)) => sf.h_advance(f.glyph_id(ch)),
-            None => fallback_w,
-        }
-    };
-
-    let ellipsis_w = char_width(ellipsis);
-    let mut total_w = 0.0_f32;
-    let mut fit_byte_len = 0_usize;
-    let mut fit_with_ellipsis_done = false;
-    let mut overflowed = false;
-
-    for (byte_idx, ch) in text.char_indices() {
-        let adv = char_width(ch);
-        if !fit_with_ellipsis_done {
-            if total_w + adv + ellipsis_w <= max_width {
-                fit_byte_len = byte_idx + ch.len_utf8();
-            } else {
-                fit_with_ellipsis_done = true;
-            }
-        }
-        total_w += adv;
-        if total_w > max_width {
-            overflowed = true;
-            break;
-        }
-    }
-
-    if !overflowed {
+    let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    let attrs = engine.preferred_attrs();
+    if measure_buffer_width(&mut engine.font_system, &attrs, text, font_size) <= max_width {
         return text.to_string();
     }
-    if ellipsis_w > max_width {
+
+    let ellipsis = '…';
+    if measure_buffer_width(&mut engine.font_system, &attrs, "…", font_size) > max_width {
         return String::new();
     }
-    let mut out = String::with_capacity(fit_byte_len + ellipsis.len_utf8());
-    out.push_str(&text[..fit_byte_len]);
+
+    let mut boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(text.len());
+    let mut lo = 0_usize;
+    let mut hi = boundaries.len() - 1;
+    let mut best_end = 0_usize;
+    let mut candidate = String::with_capacity(text.len() + ellipsis.len_utf8());
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let byte_end = boundaries[mid];
+        candidate.clear();
+        candidate.push_str(&text[..byte_end]);
+        candidate.push(ellipsis);
+        let width = measure_buffer_width(&mut engine.font_system, &attrs, &candidate, font_size);
+        if width <= max_width {
+            best_end = byte_end;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    let mut out = String::with_capacity(best_end + ellipsis.len_utf8());
+    out.push_str(&text[..best_end]);
     out.push(ellipsis);
     out
 }
 
-fn measure_text(font: &FontArc, text: &str, font_size: f32) -> f32 {
-    let scale = PxScale::from(font_size.max(1.0));
-    let scaled_font = font.as_scaled(scale);
-    text.chars()
-        .map(|ch| scaled_font.h_advance(font.glyph_id(ch)))
-        .sum()
+fn blit_swash_image(
+    pixmap: &mut tiny_skia::Pixmap,
+    image: &SwashImage,
+    physical_x: i32,
+    physical_y: i32,
+    color: Color,
+) {
+    let width = image.placement.width as usize;
+    let height = image.placement.height as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+
+    let base_x = physical_x + image.placement.left;
+    let base_y = physical_y - image.placement.top;
+
+    match image.content {
+        SwashContent::Mask => {
+            let needed = width.saturating_mul(height);
+            if image.data.len() < needed {
+                return;
+            }
+            for oy in 0..height {
+                let row_offset = oy * width;
+                for ox in 0..width {
+                    let coverage = image.data[row_offset + ox] as f32 / 255.0;
+                    if coverage > 0.0 {
+                        blend_pixel(
+                            pixmap,
+                            base_x + ox as i32,
+                            base_y + oy as i32,
+                            color,
+                            coverage,
+                        );
+                    }
+                }
+            }
+        }
+        SwashContent::SubpixelMask => {
+            let needed = width.saturating_mul(height).saturating_mul(4);
+            if image.data.len() < needed {
+                return;
+            }
+            for oy in 0..height {
+                let row_offset = oy * width * 4;
+                for ox in 0..width {
+                    let i = row_offset + ox * 4;
+                    let cov_r = image.data[i] as f32 / 255.0;
+                    let cov_g = image.data[i + 1] as f32 / 255.0;
+                    let cov_b = image.data[i + 2] as f32 / 255.0;
+                    if cov_r > 0.0 || cov_g > 0.0 || cov_b > 0.0 {
+                        blend_subpixel_pixel(
+                            pixmap,
+                            base_x + ox as i32,
+                            base_y + oy as i32,
+                            color,
+                            cov_r,
+                            cov_g,
+                            cov_b,
+                        );
+                    }
+                }
+            }
+        }
+        SwashContent::Color => {
+            let needed = width.saturating_mul(height).saturating_mul(4);
+            if image.data.len() < needed {
+                return;
+            }
+            for oy in 0..height {
+                let row_offset = oy * width * 4;
+                for ox in 0..width {
+                    let i = row_offset + ox * 4;
+                    let a = image.data[i + 3];
+                    if a > 0 {
+                        blend_rgba_pixel(
+                            pixmap,
+                            base_x + ox as i32,
+                            base_y + oy as i32,
+                            image.data[i],
+                            image.data[i + 1],
+                            image.data[i + 2],
+                            a,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn adjust_coverage(color: Color, coverage: f32) -> f32 {
+    let is_dark_ink = (color.r + color.g + color.b) < 1.5;
+    let clamped = coverage.clamp(0.0, 1.0);
+    if is_dark_ink {
+        clamped.powf(0.76)
+    } else {
+        clamped
+    }
 }
 
 fn blend_pixel(pixmap: &mut tiny_skia::Pixmap, x: i32, y: i32, color: Color, coverage: f32) {
@@ -509,13 +564,7 @@ fn blend_pixel(pixmap: &mut tiny_skia::Pixmap, x: i32, y: i32, color: Color, cov
         return;
     }
 
-    let is_dark_ink = (color.r + color.g + color.b) < 1.5;
-    let eff_cov = if is_dark_ink {
-        coverage.clamp(0.0, 1.0).powf(0.76)
-    } else {
-        coverage.clamp(0.0, 1.0)
-    };
-    let alpha = (color.a * eff_cov).clamp(0.0, 1.0);
+    let alpha = (color.a * adjust_coverage(color, coverage)).clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return;
     }
@@ -530,6 +579,73 @@ fn blend_pixel(pixmap: &mut tiny_skia::Pixmap, x: i32, y: i32, color: Color, cov
     data[idx] = ((color.r * alpha + dst_r * inv_alpha) * 255.0).round() as u8;
     data[idx + 1] = ((color.g * alpha + dst_g * inv_alpha) * 255.0).round() as u8;
     data[idx + 2] = ((color.b * alpha + dst_b * inv_alpha) * 255.0).round() as u8;
+    data[idx + 3] = 255;
+}
+
+fn blend_subpixel_pixel(
+    pixmap: &mut tiny_skia::Pixmap,
+    x: i32,
+    y: i32,
+    color: Color,
+    cov_r: f32,
+    cov_g: f32,
+    cov_b: f32,
+) {
+    if x < 0 || y < 0 {
+        return;
+    }
+
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let x = x as u32;
+    let y = y as u32;
+    if x >= width || y >= height {
+        return;
+    }
+
+    let ar = (color.a * adjust_coverage(color, cov_r)).clamp(0.0, 1.0);
+    let ag = (color.a * adjust_coverage(color, cov_g)).clamp(0.0, 1.0);
+    let ab = (color.a * adjust_coverage(color, cov_b)).clamp(0.0, 1.0);
+    if ar <= 0.0 && ag <= 0.0 && ab <= 0.0 {
+        return;
+    }
+
+    let idx = ((y * width + x) as usize) * 4;
+    let data = pixmap.data_mut();
+    let dst_r = data[idx] as f32 / 255.0;
+    let dst_g = data[idx + 1] as f32 / 255.0;
+    let dst_b = data[idx + 2] as f32 / 255.0;
+
+    data[idx] = ((color.r * ar + dst_r * (1.0 - ar)) * 255.0).round() as u8;
+    data[idx + 1] = ((color.g * ag + dst_g * (1.0 - ag)) * 255.0).round() as u8;
+    data[idx + 2] = ((color.b * ab + dst_b * (1.0 - ab)) * 255.0).round() as u8;
+    data[idx + 3] = 255;
+}
+
+fn blend_rgba_pixel(pixmap: &mut tiny_skia::Pixmap, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+    if x < 0 || y < 0 || a == 0 {
+        return;
+    }
+
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let x = x as u32;
+    let y = y as u32;
+    if x >= width || y >= height {
+        return;
+    }
+
+    let alpha = a as f32 / 255.0;
+    let inv_alpha = 1.0 - alpha;
+    let idx = ((y * width + x) as usize) * 4;
+    let data = pixmap.data_mut();
+    let dst_r = data[idx] as f32 / 255.0;
+    let dst_g = data[idx + 1] as f32 / 255.0;
+    let dst_b = data[idx + 2] as f32 / 255.0;
+
+    data[idx] = (((r as f32 / 255.0) * alpha + dst_r * inv_alpha) * 255.0).round() as u8;
+    data[idx + 1] = (((g as f32 / 255.0) * alpha + dst_g * inv_alpha) * 255.0).round() as u8;
+    data[idx + 2] = (((b as f32 / 255.0) * alpha + dst_b * inv_alpha) * 255.0).round() as u8;
     data[idx + 3] = 255;
 }
 
@@ -809,5 +925,93 @@ mod tests {
         assert_eq!(pixmap.pixel(2, 0).unwrap().red(), 32);
         blend_pixel(&mut pixmap, 3, 0, Color::new(255, 255, 255, 255), 0.5);
         assert_eq!(pixmap.pixel(3, 0).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn cosmic_text_renders_turkish_and_dark_theme_text_crisply() {
+        let sample = "ÇĞİŞÖÜ çğışöü OxiBrowser";
+
+        // Light background with dark ink
+        let light_bg = Color::new(255, 255, 255, 255);
+        let dark_ink = Color::new(32, 33, 36, 255);
+        let mut light_pm = render_to_pixmap_with_background(&[], 320, 48, light_bg);
+        draw_ui_text(
+            &mut light_pm,
+            sample,
+            8.0,
+            10.0,
+            304.0,
+            16.0,
+            dark_ink,
+            TextAlign::Left,
+        );
+
+        let mut light_aa = 0_usize;
+        let mut light_ink_hits = 0_usize;
+        for px in light_pm.pixels() {
+            let r = px.red();
+            if r < 245 {
+                light_ink_hits += 1;
+            }
+            if r > 40 && r < 245 {
+                light_aa += 1;
+            }
+        }
+        assert!(
+            light_ink_hits > 40,
+            "expected visible Turkish text pixels on light bg, got {light_ink_hits}"
+        );
+        assert!(
+            light_aa > 15,
+            "expected antialiased edge pixels on light bg, got {light_aa}"
+        );
+
+        // Dark background with light ink (must NOT be darkened by dark-ink curve)
+        let dark_bg = Color::new(24, 24, 28, 255);
+        let light_ink = Color::new(240, 242, 245, 255);
+        let mut dark_pm = render_to_pixmap_with_background(&[], 320, 48, dark_bg);
+        draw_ui_text(
+            &mut dark_pm,
+            sample,
+            8.0,
+            10.0,
+            304.0,
+            16.0,
+            light_ink,
+            TextAlign::Left,
+        );
+
+        let mut dark_aa = 0_usize;
+        let mut max_red = 0_u8;
+        for px in dark_pm.pixels() {
+            let r = px.red();
+            if r > max_red {
+                max_red = r;
+            }
+            if r > 35 && r < 230 {
+                dark_aa += 1;
+            }
+        }
+        assert!(
+            max_red >= 220,
+            "expected bright light-ink pixels on dark bg (not darkened), max_red={max_red}"
+        );
+        assert!(
+            dark_aa > 15,
+            "expected antialiased edge pixels on dark bg, got {dark_aa}"
+        );
+
+        // Edge-case safety for fit_text_exact and measure_ui_text_width
+        assert_eq!(fit_text_exact("", 13.0, 100.0), "");
+        assert_eq!(fit_text_exact(sample, 13.0, -5.0), "");
+        assert_eq!(fit_text_exact(sample, 13.0, f32::NAN), "");
+        assert_eq!(fit_text_exact(sample, 13.0, 1.0), "");
+        assert_eq!(measure_ui_text_width(sample, f32::NAN), 0.0);
+
+        // Light ink on dark bg must use linear coverage (not powf(0.76))
+        let mut linear_pm = render_to_pixmap_with_background(&[], 2, 1, dark_bg);
+        blend_pixel(&mut linear_pm, 0, 0, light_ink, 0.5);
+        let expected_r = ((light_ink.r * 0.5 + dark_bg.r * 0.5) * 255.0).round() as u8;
+        assert_eq!(linear_pm.pixel(0, 0).unwrap().red(), expected_r);
     }
 }
