@@ -187,6 +187,7 @@ impl BrowserUI {
             pending_webview_focus: Arc::new(Mutex::new(false)),
             pending_find_results: Arc::new(Mutex::new(None)),
             pending_https_upgrades: Arc::new(Mutex::new(Vec::new())),
+            pending_cookie_sweeps: Arc::new(Mutex::new(Vec::new())),
             pending_start_searches: Arc::new(Mutex::new(Vec::new())),
             pending_pick_download_dir: Arc::new(Mutex::new(false)),
             last_window_title: String::new(),
@@ -255,6 +256,7 @@ struct BrowserApp {
     pending_webview_focus: Arc<Mutex<bool>>,
     pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
     pending_https_upgrades: Arc<Mutex<Vec<(u32, String)>>>,
+    pending_cookie_sweeps: Arc<Mutex<Vec<(u32, String)>>>,
     pending_start_searches: Arc<Mutex<Vec<String>>>,
     pending_pick_download_dir: Arc<Mutex<bool>>,
     last_window_title: String,
@@ -1419,6 +1421,7 @@ impl ApplicationHandler for BrowserApp {
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
         self.drain_pending_https_upgrades();
+        self.drain_pending_cookie_sweeps();
         self.drain_pending_shortcuts();
         self.drain_pending_vault_actions();
         self.drain_pending_copy_texts();
@@ -1775,6 +1778,7 @@ impl BrowserApp {
         let upgrades_for_nav = self.pending_https_upgrades.clone();
         let browser_for_title = self.ui.clone();
         let browser_for_load = self.ui.clone();
+        let cookie_sweeps_for_load = self.pending_cookie_sweeps.clone();
         let browser_for_new_window = self.ui.clone();
         let browser_for_download_started = self.ui.clone();
         let browser_for_download_finished = self.ui.clone();
@@ -1988,10 +1992,16 @@ impl BrowserApp {
                 if url == "about:blank" || url.starts_with("data:") {
                     return;
                 }
+                let is_http = url.starts_with("http://") || url.starts_with("https://");
                 if let Ok(mut browser) = browser_for_load.lock() {
                     match event {
                         PageLoadEvent::Started => browser.mark_tab_loading(tab_id, &url),
                         PageLoadEvent::Finished => browser.finish_tab_load(tab_id, &url),
+                    }
+                }
+                if matches!(event, PageLoadEvent::Finished) && is_http {
+                    if let Ok(mut queue) = cookie_sweeps_for_load.lock() {
+                        queue.push((tab_id, url));
                     }
                 }
             })
@@ -2054,10 +2064,20 @@ impl BrowserApp {
     fn navigate_active(&mut self, input: &str) {
         self.close_omnibox();
         let mut maybe_cookies = None;
+        let mut wv_purged = 0usize;
         let normalized_preview = input.trim();
-        if matches!(
+        if normalized_preview == "about:purge-tracker-cookies" {
+            let active_id = self.lock_browser().active_tab_id();
+            if let Some(tab_id) = active_id {
+                wv_purged = self.sweep_webview_tracker_cookies(tab_id, None, true);
+            }
+        } else if matches!(
             normalized_preview,
-            "about:cookies" | "about:clear-cookies" | "about:account" | "about:profile"
+            "about:cookies"
+                | "about:clear-cookies"
+                | "about:account"
+                | "about:profile"
+                | "about:settings"
         ) {
             if let Some(wv) = self.active_webview() {
                 if normalized_preview == "about:clear-cookies" {
@@ -2085,6 +2105,9 @@ impl BrowserApp {
                 browser.sync_cookies_from_webview(cookies);
             }
             let target = browser.plan_navigation(input);
+            if normalized_preview == "about:purge-tracker-cookies" && wv_purged > 0 {
+                browser.status_message = format!("{wv_purged} izleyici çerez otomatik temizlendi.");
+            }
             (browser.active_tab_id(), target)
         };
 
@@ -2565,6 +2588,123 @@ impl BrowserApp {
                 if let Some(webview) = self.webviews.get(&tab_id) {
                     let _ = webview.load_url(&https_url);
                 }
+            }
+        }
+    }
+
+    fn sweep_webview_tracker_cookies(
+        &mut self,
+        tab_id: u32,
+        site_url: Option<&str>,
+        force: bool,
+    ) -> usize {
+        let (policy, auto_purge, allowlist) = {
+            let browser = self.lock_browser();
+            (
+                browser.profile.data.settings.cookie_policy,
+                browser.profile.data.settings.auto_purge_tracker_cookies,
+                browser.profile.data.settings.cookie_allowlist.clone(),
+            )
+        };
+        if !force && !auto_purge {
+            return 0;
+        }
+        if policy == crate::cookies::CookiePolicyMode::AllowAll {
+            return 0;
+        }
+        let site_host = site_url
+            .and_then(|u| url::Url::parse(u).ok())
+            .and_then(|p| p.host_str().map(str::to_string));
+
+        let Some(wv) = self.webviews.get(&tab_id) else {
+            return 0;
+        };
+        // Browser kilidi tutulmadan WebView2 çerez yöneticisi sorgulanır (deadlock önleme).
+        let Ok(raw_cookies) = wv.cookies() else {
+            return 0;
+        };
+
+        let mut purged = 0usize;
+        let mut surviving = Vec::with_capacity(raw_cookies.len());
+        for raw_cookie in raw_cookies {
+            let name = raw_cookie.name();
+            let domain = raw_cookie.domain().unwrap_or("");
+            if crate::cookies::should_purge_cookie(
+                name,
+                domain,
+                site_host.as_deref(),
+                policy,
+                &allowlist,
+            ) {
+                let _ = wv.delete_cookie(&raw_cookie);
+                purged += 1;
+            } else {
+                surviving.push(CookieItem {
+                    name: name.to_string(),
+                    value: String::new(),
+                    domain: domain.to_string(),
+                    path: raw_cookie.path().unwrap_or("/").to_string(),
+                    created_at: 0,
+                    expires_at: None,
+                });
+            }
+        }
+
+        let mut browser = self.lock_browser();
+        let is_incognito = browser.tab(tab_id).map(|t| t.incognito).unwrap_or(false);
+        if !is_incognito {
+            browser.sync_cookies_from_webview(surviving);
+        }
+        if purged > 0 {
+            browser.record_tracker_cookies_purged(purged);
+        }
+        purged
+    }
+
+    fn drain_pending_cookie_sweeps(&mut self) {
+        let sweeps: Vec<(u32, String)> = match self.pending_cookie_sweeps.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        let mut swept_tabs = HashSet::new();
+        for (tab_id, _url) in sweeps {
+            if swept_tabs.insert(tab_id) {
+                // `wry::WebView::cookies()` profildeki tüm alan adlarının çerezlerini döndürdüğü
+                // için burada `None` geçilir; böylece diğer açık sekmelerin işlevsel çerezleri korunur.
+                let _ = self.sweep_webview_tracker_cookies(tab_id, None, false);
+            }
+        }
+
+        let pending_force = {
+            let mut browser = self.lock_browser();
+            let flag = browser.pending_cookie_purge;
+            browser.pending_cookie_purge = false;
+            flag
+        };
+        if pending_force {
+            let mut live_ids: Vec<u32> = self.webviews.keys().copied().collect();
+            live_ids.sort_unstable();
+            let mut total_purged = 0usize;
+            for tab_id in live_ids {
+                total_purged += self.sweep_webview_tracker_cookies(tab_id, None, true);
+            }
+            let refresh_target = {
+                let browser = self.lock_browser();
+                browser.active_tab().and_then(|tab| {
+                    if matches!(tab.url.as_str(), "about:cookies" | "about:settings") {
+                        Some((tab.id, browser.navigation_target_for_url(&tab.url)))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((active_id, target)) = refresh_target {
+                if let Some(webview) = self.webviews.get(&active_id) {
+                    apply_navigation_target(webview, target);
+                }
+            }
+            if total_purged > 0 {
+                self.request_redraw();
             }
         }
     }
