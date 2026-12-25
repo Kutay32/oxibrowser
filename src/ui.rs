@@ -342,8 +342,8 @@ struct BrowserApp {
     pending_start_searches: Arc<Mutex<Vec<String>>>,
     pending_pick_download_dir: Arc<Mutex<bool>>,
     pending_html_fullscreen: Arc<Mutex<Option<(u32, bool)>>>,
-    pending_favicon_requests: Arc<Mutex<Vec<(u32, String)>>>,
-    pending_favicon_results: Arc<Mutex<Vec<(String, Option<Arc<Pixmap>>)>>>,
+    pending_favicon_requests: Arc<Mutex<Vec<(u32, String, String)>>>,
+    pending_favicon_results: Arc<Mutex<Vec<(u32, String, Option<Arc<Pixmap>>)>>>,
     pending_favicon_hosts: HashSet<String>,
     favicon_cache: FaviconCache,
     pending_media_audio: Arc<Mutex<Vec<(u32, bool)>>>,
@@ -453,6 +453,24 @@ impl FullscreenState {
 pub fn is_authorized_html_fullscreen_source(source_url: &str) -> bool {
     let lower = source_url.trim().to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// İki URL'nin de `http`/`https` şemasında olduğunu ve aynı ASCII origin'e (`scheme://host:port`)
+/// ait olduğunu doğrular; cross-origin iframe, `file://`, `data:`, `about:`, alt-alan adı spoof
+/// girişimlerini reddeder.
+pub fn same_http_origin(source_url: &str, tab_url: &str) -> bool {
+    let (Ok(src), Ok(tab)) = (
+        url::Url::parse(source_url.trim()),
+        url::Url::parse(tab_url.trim()),
+    ) else {
+        return false;
+    };
+    let src_scheme = src.scheme();
+    let tab_scheme = tab.scheme();
+    if !matches!(src_scheme, "http" | "https") || !matches!(tab_scheme, "http" | "https") {
+        return false;
+    }
+    src.origin().ascii_serialization() == tab.origin().ascii_serialization()
 }
 
 #[derive(Debug, Deserialize)]
@@ -685,6 +703,7 @@ impl ApplicationHandler for BrowserApp {
                     }
                 }
                 if size.width > 0 && size.height > 0 {
+                    self.window_width = size.width as f32 / self.scale_factor as f32;
                     self.pixmap = Pixmap::new(size.width, size.height);
                     if let Some(ref mut p) = self.pixmap {
                         p.fill(tiny_skia::Color::WHITE);
@@ -880,6 +899,15 @@ impl ApplicationHandler for BrowserApp {
                     }
                     if let Some(vis_idx) = tab_groups::hit_test_vertical_tab(logical_mx, logical_my, &vslots) {
                         self.hovered_vertical_tab = visible.get(vis_idx).copied();
+                        if let (Some(&tab_idx), Some(slot)) = (visible.get(vis_idx), vslots.get(vis_idx)) {
+                            let has_audio = tab_audio_flags.get(tab_idx).copied().unwrap_or(false);
+                            if has_audio
+                                && logical_mx >= slot.close_x - 24.0
+                                && logical_mx < slot.close_x - 6.0
+                            {
+                                self.hovered_mute_tab = Some(tab_idx);
+                            }
+                        }
                     }
                 }
 
@@ -2876,24 +2904,29 @@ impl BrowserApp {
     }
 
     fn drain_pending_favicon_events(&mut self) {
-        let requests: Vec<(u32, String)> = match self.pending_favicon_requests.lock() {
+        let requests: Vec<(u32, String, String)> = match self.pending_favicon_requests.lock() {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => Vec::new(),
         };
-        for (tab_id, url) in requests {
-            if !favicon_cache::is_safe_favicon_url(&url) {
+        for (tab_id, source_url, url) in requests {
+            if !source_url.trim().to_ascii_lowercase().starts_with("https://")
+                || !favicon_cache::is_safe_favicon_url(&url)
+            {
                 continue;
             }
-            let (host, is_active) = {
+            let (host, is_active, origin_ok) = {
                 let browser = self.lock_browser();
                 let is_active = browser.active_tab_id() == Some(tab_id);
-                let host = browser
-                    .tab(tab_id)
-                    .and_then(|t| url::Url::parse(&t.url).ok())
+                let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                let origin_ok = tab_url
+                    .map(|tu| same_http_origin(&source_url, tu))
+                    .unwrap_or(false);
+                let host = tab_url
+                    .and_then(|tu| url::Url::parse(tu).ok())
                     .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
-                (host, is_active)
+                (host, is_active, origin_ok)
             };
-            if !is_active {
+            if !is_active || !origin_ok {
                 continue;
             }
             let Some(host) = host else {
@@ -2912,18 +2945,29 @@ impl BrowserApp {
                 .spawn(move || {
                     let decoded = fetch_favicon_ssrf_safe(&url).map(Arc::new);
                     if let Ok(mut out) = slot.lock() {
-                        out.push((host, decoded));
+                        out.push((tab_id, host, decoded));
                     }
                 });
         }
 
-        let results: Vec<(String, Option<Arc<Pixmap>>)> = match self.pending_favicon_results.lock() {
-            Ok(mut q) => q.drain(..).collect(),
-            Err(_) => Vec::new(),
-        };
+        let results: Vec<(u32, String, Option<Arc<Pixmap>>)> =
+            match self.pending_favicon_results.lock() {
+                Ok(mut q) => q.drain(..).collect(),
+                Err(_) => Vec::new(),
+            };
         let mut updated = false;
-        for (host, icon) in results {
+        for (tab_id, host, icon) in results {
             self.pending_favicon_hosts.remove(&host);
+            let current_host = {
+                let browser = self.lock_browser();
+                browser
+                    .tab(tab_id)
+                    .and_then(|t| url::Url::parse(&t.url).ok())
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+            };
+            if current_host.as_deref() != Some(host.as_str()) {
+                continue;
+            }
             if let Some(pixmap) = icon {
                 self.favicon_cache.insert(&host, pixmap);
                 updated = true;
@@ -3534,9 +3578,12 @@ impl BrowserApp {
             self.top_chrome_height()
         };
         let sidebar_w = self.current_sidebar_width();
-        let split_rects = self
-            .split_view
-            .compute_split_bounds(logical_w, logical_h, top_chrome, sidebar_w);
+        let split_rects = if self.fullscreen.is_active() {
+            None
+        } else {
+            self.split_view
+                .compute_split_bounds(logical_w, logical_h, top_chrome, sidebar_w)
+        };
         let single_bounds = self.current_webview_bounds();
 
         for tab in &tabs {
@@ -3857,10 +3904,17 @@ impl BrowserApp {
                     }
                     "favicon" => {
                         if let Some(fav_url) = message.url {
-                            if favicon_cache::is_safe_favicon_url(&fav_url) {
+                            let authorized = source_url.trim().to_ascii_lowercase().starts_with("https://")
+                                && favicon_cache::is_safe_favicon_url(&fav_url)
+                                && browser_for_ipc
+                                    .lock()
+                                    .ok()
+                                    .and_then(|b| b.tab(tab_id).map(|t| same_http_origin(&source_url, &t.url)))
+                                    .unwrap_or(false);
+                            if authorized {
                                 if let Ok(mut queue) = favicon_reqs_for_ipc.lock() {
                                     if queue.len() < 32 {
-                                        queue.push((tab_id, fav_url));
+                                        queue.push((tab_id, source_url, fav_url));
                                     }
                                 }
                             }
@@ -3868,9 +3922,16 @@ impl BrowserApp {
                     }
                     "media-audio" => {
                         if let Some(audible) = message.audible {
-                            if let Ok(mut queue) = media_audio_for_ipc.lock() {
-                                if queue.len() < 64 {
-                                    queue.push((tab_id, audible));
+                            let authorized = browser_for_ipc
+                                .lock()
+                                .ok()
+                                .and_then(|b| b.tab(tab_id).map(|t| same_http_origin(&source_url, &t.url)))
+                                .unwrap_or(false);
+                            if authorized {
+                                if let Ok(mut queue) = media_audio_for_ipc.lock() {
+                                    if queue.len() < 64 {
+                                        queue.push((tab_id, audible));
+                                    }
                                 }
                             }
                         }
@@ -3991,7 +4052,7 @@ impl BrowserApp {
     }
 
     fn update_webview_bounds(&mut self) {
-        if self.split_view.active {
+        if self.split_view.active && !self.fullscreen.is_active() {
             let size = self
                 .window
                 .as_ref()
@@ -8079,6 +8140,41 @@ mod tests {
         assert_eq!(parse_shortcut_action("clear-data"), None);
         assert_eq!(parse_shortcut_action("FOCUS-URL"), None);
         assert_eq!(parse_shortcut_action("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn same_http_origin_allows_matching_origin_and_blocks_spoofing() {
+        assert!(same_http_origin(
+            "https://example.com/page?a=1",
+            "https://example.com/other"
+        ));
+        assert!(same_http_origin(
+            "https://example.com:443/",
+            "https://example.com/dashboard"
+        ));
+        assert!(same_http_origin(
+            "http://localhost:8080/a",
+            "http://localhost:8080/b"
+        ));
+
+        let blocked = [
+            ("https://evil.com/", "https://example.com/"),
+            ("https://evil.example.com/", "https://example.com/"),
+            ("https://example.com:8443/", "https://example.com/"),
+            ("http://example.com/", "https://example.com/"),
+            ("file:///C:/evil.html", "https://example.com/"),
+            ("data:text/html,<script>alert(1)</script>", "https://example.com/"),
+            ("about:blank", "https://example.com/"),
+            ("javascript:alert(1)", "https://example.com/"),
+            ("https://example.com/", "about:settings"),
+            ("", "https://example.com/"),
+        ];
+        for (src, tab) in blocked {
+            assert!(
+                !same_http_origin(src, tab),
+                "expected blocked: src={src:?}, tab={tab:?}"
+            );
+        }
     }
 
     #[test]
