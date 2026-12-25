@@ -592,6 +592,10 @@ impl Browser {
         ) {
             self.pending_cookie_purge = true;
         }
+        let _ = crate::tracker_guard::apply_privacy_prefs_to_webview(
+            &self.profile_dir().join("webview2-data"),
+            policy != crate::cookies::CookiePolicyMode::AllowAll,
+        );
         let _ = self.profile.save();
         self.status_message = format!("Çerez politikası güncellendi: {}", policy.label_tr());
     }
@@ -3292,6 +3296,25 @@ document.addEventListener('click', function (e) {
         } else {
             "status-pill"
         };
+        let total_blocked_trackers = self
+            .shield
+            .subresource_blocked
+            .saturating_add(self.shield.js_tracker_cookies_blocked)
+            .saturating_add(self.tracker_cookies_purged);
+        let (cookie_pill_cls, cookie_pill_text) =
+            if settings.cookie_policy == crate::cookies::CookiePolicyMode::AllowAll {
+                (
+                    "status-pill status-pill-muted",
+                    "Çerez Koruması: Kapalı".to_string(),
+                )
+            } else if total_blocked_trackers > 0 {
+                (
+                    "status-pill",
+                    format!("İzleyici Engeli: {total_blocked_trackers}"),
+                )
+            } else {
+                ("status-pill", "Çerez Koruması: Aktif".to_string())
+            };
 
         // Speed dial: önce kullanıcının http/https yer imleri (en fazla 8), azsa temiz varsayılanlarla tamamla
         let palette = [
@@ -3396,6 +3419,7 @@ document.addEventListener('click', function (e) {
             </div>
             <div class="start-pills">
                 <a class="{adblock_pill_cls}" href="about:settings">{adblock_pill_text}</a>
+                <a class="{cookie_pill_cls}" href="about:settings">{cookie_pill_text}</a>
                 <a class="{dns_pill_cls}" href="about:settings">DNS: {dns_badge}</a>
             </div>
         </div>
@@ -3421,6 +3445,8 @@ document.addEventListener('click', function (e) {
             css = crate::page_styles::welcome_css(),
             adblock_pill_cls = adblock_pill_cls,
             adblock_pill_text = Self::escape_html(adblock_pill_text),
+            cookie_pill_cls = cookie_pill_cls,
+            cookie_pill_text = Self::escape_html(&cookie_pill_text),
             dns_pill_cls = dns_pill_cls,
             dns_badge = Self::escape_html(dns_badge),
             placeholder = Self::escape_html(&placeholder),
@@ -3638,6 +3664,35 @@ document.addEventListener('click', function (e) {
             ));
         }
 
+        let mut cookie_policy_pills = String::new();
+        for mode in crate::cookies::CookiePolicyMode::ALL {
+            let cls = if settings.cookie_policy == mode {
+                "pill-link pill-active"
+            } else {
+                "pill-link"
+            };
+            cookie_policy_pills.push_str(&format!(
+                r#"<a class="{cls}" href="about:set-cookie-policy-{key}">{label}</a>"#,
+                key = mode.key(),
+                label = Self::escape_html(mode.label_tr()),
+            ));
+        }
+        let cookie_counts = crate::cookies::summarize_by_category(&self.profile.data.cookies);
+        let cookie_policy_badge = match settings.cookie_policy {
+            crate::cookies::CookiePolicyMode::AllowAll => r#"<span class="badge-err">Kapalı</span>"#,
+            crate::cookies::CookiePolicyMode::StandardBlockTrackers => {
+                r#"<span class="badge-ok">Aktif</span>"#
+            }
+            crate::cookies::CookiePolicyMode::EssentialOnly => {
+                r#"<span class="badge-warn">Sıkı</span>"#
+            }
+        };
+        let autopurge_label = if settings.auto_purge_tracker_cookies {
+            "Otomatik temizlik: Açık (kapat)"
+        } else {
+            "Otomatik temizlik: Kapalı (aç)"
+        };
+
         let eff_dl_dir = self.effective_download_dir();
         let eff_dl_str = eff_dl_dir.display().to_string();
         let dl_is_custom = settings.download_dir.is_some();
@@ -3677,6 +3732,18 @@ document.addEventListener('click', function (e) {
                     <a href="about:adblock-toggle">Reklam engelleyiciyi aç / kapat</a>
                     <a href="about:adblock-install">uBlock Origin Lite kur / güncelle</a>
                     <a href="about:shield-https-toggle">HTTPS-Only aç / kapat</a>
+                </div>
+            </li>
+            <li class="section-hdr">Çerez ve İzleyici Koruması</li>
+            <li>
+                <strong>Aktif politika: {cookie_policy_label} {cookie_policy_badge}</strong>
+                <div class="pill-row">{cookie_policy_pills}</div>
+                <small>Zorunlu: {cookie_essential} · İşlevsel: {cookie_functional} · İzleyici: {cookie_tracker}</small>
+                <small>Temizlenen izleyici çerezi: {tracker_cookies_purged} · Engellenen izleyici isteği: {subresource_blocked} · Engellenen JS izleyici çerezi: {js_tracker_cookies_blocked}</small>
+                <div class="item-actions">
+                    <a href="about:toggle-cookie-autopurge">{autopurge_label}</a>
+                    <a href="about:purge-tracker-cookies">İzleyici Çerezlerini Şimdi Temizle</a>
+                    <a href="about:cookies">Çerez yönetimi ({cookie_total})</a>
                 </div>
             </li>
             <li class="section-hdr">Güvenli DNS (Cloudflare 1.1.1.1 DoH)</li>
@@ -3723,6 +3790,17 @@ document.addEventListener('click', function (e) {
             ubol_badge = ubol_badge,
             blocked_count = self.shield.total_blocked,
             https_state = https_state,
+            cookie_policy_label = Self::escape_html(settings.cookie_policy.label_tr()),
+            cookie_policy_badge = cookie_policy_badge,
+            cookie_policy_pills = cookie_policy_pills,
+            cookie_essential = cookie_counts.essential,
+            cookie_functional = cookie_counts.functional,
+            cookie_tracker = cookie_counts.tracker,
+            tracker_cookies_purged = self.tracker_cookies_purged,
+            subresource_blocked = self.shield.subresource_blocked,
+            js_tracker_cookies_blocked = self.shield.js_tracker_cookies_blocked,
+            autopurge_label = autopurge_label,
+            cookie_total = self.profile.data.cookies.len(),
             dns_label = Self::escape_html(settings.dns_provider.label_tr()),
             dns_badge = Self::escape_html(settings.dns_provider.short_badge_tr()),
             dns_desc = Self::escape_html(settings.dns_provider.description_tr()),
@@ -4628,14 +4706,19 @@ document.addEventListener('click', function (e) {
             .active_tab_id()
             .map(|id| self.shield.blocked_for_tab(id))
             .unwrap_or(0);
+        let nav_blocked = self.shield.total_blocked.saturating_sub(
+            self.shield
+                .subresource_blocked
+                .saturating_add(self.shield.js_tracker_cookies_blocked),
+        );
         let items = format!(
             r#"
             <li><strong>OxiShield Durumu: {shield_state}</strong><small>Yerleşik kural sayısı: {rule_count} (O(labels) suffix eşleşme) · Özel engellenen: {custom_count} · İzin verilen: {allow_count}</small></li>
             <li><a href="about:shield-toggle">OxiShield'ı {toggle_shield_label}</a><small>İzleyici, reklam ve phishing/malware alan adlarını engeller. (javascript:/vbscript: her zaman engellenir.)</small></li>
             <li><strong>HTTPS-Only Modu: {https_state}</strong><small>Uzak http:// isteklerini otomatik https:// adresine yükseltir (localhost, 127.0.0.1 ve [::1] muaf).</small></li>
             <li><a href="about:shield-https-toggle">HTTPS-Only modunu {toggle_https_label}</a><small>Yerel geliştirme sunucuları etkilenmez.</small></li>
-            <li><strong>Canlı Engelleme İstatistiği</strong><small>Bu oturumda toplam: {total_blocked} · Aktif sekmede: {active_blocked}</small></li>
-            <li><a href="about:security">Güvenlik ve TLS raporu</a> · <a href="about:welcome">Başlangıç sayfasına dön</a></li>
+            <li><strong>Canlı Engelleme İstatistiği</strong><small>Bu oturumda toplam: {total_blocked} · Aktif sekmede: {active_blocked}</small><small>Navigasyon engeli: {nav_blocked} · Alt-kaynak izleyici engeli: {subresource_blocked} · JS izleyici çerez engeli: {js_tracker_cookies_blocked} · WebView2 temizlenen izleyici çerezi: {tracker_cookies_purged}</small></li>
+            <li><a href="about:security">Güvenlik ve TLS raporu</a> · <a href="about:cookies">Çerez yönetimi</a> · <a href="about:welcome">Başlangıç sayfasına dön</a></li>
             "#,
             shield_state = shield_state,
             rule_count = crate::shield::PrivacyShield::builtin_rule_count(),
@@ -4646,6 +4729,10 @@ document.addEventListener('click', function (e) {
             toggle_https_label = if self.shield.https_only { "kapat" } else { "aç" },
             total_blocked = self.shield.total_blocked,
             active_blocked = active_blocked,
+            nav_blocked = nav_blocked,
+            subresource_blocked = self.shield.subresource_blocked,
+            js_tracker_cookies_blocked = self.shield.js_tracker_cookies_blocked,
+            tracker_cookies_purged = self.tracker_cookies_purged,
         );
         self.list_page_html(
             "OxiShield — Gizlilik Kalkanı",
