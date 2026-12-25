@@ -153,20 +153,26 @@ impl PrivacyShield {
     /// - `https_only` iken `http://` -> `https://` yükseltilir (`localhost`, `127.0.0.1`, `[::1]` muaf).
     pub fn evaluate_navigation(&mut self, tab_id: u32, url: &str) -> NavigationDecision {
         let trimmed = url.trim();
-        let lower_prefix: String = trimmed.chars().take(12).collect::<String>().to_ascii_lowercase();
-        if lower_prefix.starts_with("javascript:") {
-            self.record_block(tab_id);
-            return NavigationDecision::Block {
-                reason: "Tehlikeli şema (javascript:)",
-                host: "javascript:".to_string(),
-            };
-        }
-        if lower_prefix.starts_with("vbscript:") {
-            self.record_block(tab_id);
-            return NavigationDecision::Block {
-                reason: "Tehlikeli şema (vbscript:)",
-                host: "vbscript:".to_string(),
-            };
+        if let Some((raw_scheme, _)) = trimmed.split_once(':') {
+            let compact_scheme: String = raw_scheme
+                .chars()
+                .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if compact_scheme == "javascript" {
+                self.record_block(tab_id);
+                return NavigationDecision::Block {
+                    reason: "Tehlikeli şema (javascript:)",
+                    host: "javascript:".to_string(),
+                };
+            }
+            if compact_scheme == "vbscript" {
+                self.record_block(tab_id);
+                return NavigationDecision::Block {
+                    reason: "Tehlikeli şema (vbscript:)",
+                    host: "vbscript:".to_string(),
+                };
+            }
         }
 
         let Some((scheme, host)) = extract_scheme_and_host(trimmed) else {
@@ -252,20 +258,21 @@ mod tests {
     fn dangerous_schemes_blocked_even_when_shield_disabled() {
         let mut shield = PrivacyShield::new();
         shield.enabled = false;
-        assert!(matches!(
-            shield.evaluate_navigation(1, "javascript:alert(1)"),
-            NavigationDecision::Block { .. }
-        ));
-        assert!(matches!(
-            shield.evaluate_navigation(1, "  JaVaScRiPt:void(0)"),
-            NavigationDecision::Block { .. }
-        ));
-        assert!(matches!(
-            shield.evaluate_navigation(1, "vbscript:msgbox(1)"),
-            NavigationDecision::Block { .. }
-        ));
-        assert_eq!(shield.total_blocked, 3);
-        assert_eq!(shield.blocked_for_tab(1), 3);
+        for url in [
+            "javascript:alert(1)",
+            "  JaVaScRiPt:void(0)",
+            "java\tscript:alert(1)",
+            "vb\nscript:x",
+            "v b\rscript:msgbox(1)",
+            "vbscript:msgbox(1)",
+        ] {
+            assert!(
+                matches!(shield.evaluate_navigation(1, url), NavigationDecision::Block { .. }),
+                "expected block for {url:?}"
+            );
+        }
+        assert_eq!(shield.total_blocked, 6);
+        assert_eq!(shield.blocked_for_tab(1), 6);
     }
 
     #[test]

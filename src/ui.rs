@@ -111,6 +111,7 @@ impl BrowserUI {
             pending_copy_texts: Arc::new(Mutex::new(Vec::new())),
             pending_webview_focus: Arc::new(Mutex::new(false)),
             pending_find_results: Arc::new(Mutex::new(None)),
+            pending_https_upgrades: Arc::new(Mutex::new(Vec::new())),
             last_window_title: String::new(),
         };
 
@@ -156,6 +157,7 @@ struct BrowserApp {
     pending_copy_texts: Arc<Mutex<Vec<(u32, String, String)>>>,
     pending_webview_focus: Arc<Mutex<bool>>,
     pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
+    pending_https_upgrades: Arc<Mutex<Vec<(u32, String)>>>,
     last_window_title: String,
 }
 
@@ -892,6 +894,7 @@ impl ApplicationHandler for BrowserApp {
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
+        self.drain_pending_https_upgrades();
         self.drain_pending_shortcuts();
         self.drain_pending_vault_actions();
         self.drain_pending_copy_texts();
@@ -1042,6 +1045,7 @@ impl BrowserApp {
         };
 
         let browser_for_nav = self.ui.clone();
+        let upgrades_for_nav = self.pending_https_upgrades.clone();
         let browser_for_title = self.ui.clone();
         let browser_for_load = self.ui.clone();
         let browser_for_new_window = self.ui.clone();
@@ -1177,6 +1181,9 @@ impl BrowserApp {
                             browser.status_message =
                                 format!("OxiShield: HTTPS yükseltildi ({https_url})");
                             browser.mark_tab_loading(tab_id, &https_url);
+                            if let Ok(mut queue) = upgrades_for_nav.lock() {
+                                queue.push((tab_id, https_url));
+                            }
                             return false;
                         }
                         NavigationDecision::Allow => {
@@ -1682,6 +1689,20 @@ impl BrowserApp {
                 self.url_input.anchor = None;
                 self.lock_browser().blur_url_bar();
                 self.request_redraw();
+            }
+        }
+    }
+
+    fn drain_pending_https_upgrades(&mut self) {
+        let upgrades: Vec<(u32, String)> = match self.pending_https_upgrades.lock() {
+            Ok(mut queue) => queue.drain(..).collect(),
+            Err(_) => return,
+        };
+        for (tab_id, https_url) in upgrades {
+            if https_url.starts_with("https://") {
+                if let Some(webview) = self.webviews.get(&tab_id) {
+                    let _ = webview.load_url(&https_url);
+                }
             }
         }
     }
@@ -2409,7 +2430,7 @@ pub fn sanitize_filename(name: &str) -> String {
         return "download".to_string();
     }
     let truncated: String = trimmed.chars().take(180).collect();
-    let stem = truncated.split('.').next().unwrap_or("");
+    let stem = truncated.split('.').next().unwrap_or("").trim_end();
     let stem_upper = stem.to_ascii_uppercase();
     let is_windows_reserved = matches!(
         stem_upper.as_str(),
@@ -3624,6 +3645,8 @@ mod tests {
         assert_eq!(sanitize_filename("..."), "download");
         assert_eq!(sanitize_filename("CON"), "_CON");
         assert_eq!(sanitize_filename("con.txt"), "_con.txt");
+        assert_eq!(sanitize_filename("CON .txt"), "_CON .txt");
+        assert_eq!(sanitize_filename("nul .doc"), "_nul .doc");
         assert_eq!(sanitize_filename("nul.txt"), "_nul.txt");
         assert_eq!(sanitize_filename("LPT9.log"), "_LPT9.log");
         assert_eq!(sanitize_filename("file\x00\x1f\x7fname.bin"), "file___name.bin");
