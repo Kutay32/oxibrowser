@@ -1,0 +1,490 @@
+//! Güvenli favicon URL doğrulama, PNG/ICO çözümleme, sınırlı LRU önbellek ve monogram çizimi.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+
+use tiny_skia::{FilterQuality, Paint, Pixmap, PixmapPaint, Transform};
+use url::{Host, Url};
+
+use crate::render::{draw_ui_text, fill_rounded_rect};
+use crate::types::{Color, TextAlign};
+
+pub const MAX_CACHED_FAVICONS: usize = 128;
+pub const MAX_FAVICON_BYTES: usize = 64 * 1024;
+pub const MAX_FAVICON_URL_LEN: usize = 1024;
+
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const ICO_MAGIC: &[u8; 4] = b"\x00\x00\x01\x00";
+const MAX_ICON_DIM: u32 = 256;
+const TARGET_DOWNSCALE_DIM: u32 = 64;
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    let is_reserved = octets[0] >= 240;
+    !(ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || is_cgnat
+        || is_reserved)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let seg0 = ip.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+    let is_doc = seg0 == 0x2001 && ip.segments()[1] == 0x0db8;
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+        || is_doc)
+}
+
+/// Favicon indirme URL'sinin SSRF ve şema kurallarına uygun olup olmadığını denetler.
+pub fn is_safe_favicon_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_FAVICON_URL_LEN {
+        return false;
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.has_authority() {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+
+    match parsed.host() {
+        Some(Host::Ipv4(ip)) => is_public_ipv4(ip),
+        Some(Host::Ipv6(ip)) => is_public_ipv6(ip),
+        Some(Host::Domain(domain)) => {
+            let trimmed = domain.trim_end_matches('.').to_ascii_lowercase();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if trimmed == "localhost"
+                || trimmed.ends_with(".localhost")
+                || trimmed.ends_with(".local")
+            {
+                return false;
+            }
+            // Sayısal/IPv4 dizesi host olarak gelmişse tekrar kontrol et
+            if let Ok(ip4) = trimmed.parse::<Ipv4Addr>() {
+                return is_public_ipv4(ip4);
+            }
+            if let Ok(ip6) = trimmed.parse::<Ipv6Addr>() {
+                return is_public_ipv6(ip6);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn downscale_if_needed(pixmap: Pixmap) -> Option<Pixmap> {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    if w == 0 || h == 0 || w > MAX_ICON_DIM || h > MAX_ICON_DIM {
+        return None;
+    }
+    if w <= TARGET_DOWNSCALE_DIM && h <= TARGET_DOWNSCALE_DIM {
+        return Some(pixmap);
+    }
+
+    let mut dst = Pixmap::new(TARGET_DOWNSCALE_DIM, TARGET_DOWNSCALE_DIM)?;
+    let sx = TARGET_DOWNSCALE_DIM as f32 / w as f32;
+    let sy = TARGET_DOWNSCALE_DIM as f32 / h as f32;
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
+    dst.draw_pixmap(0, 0, pixmap.as_ref(), &paint, Transform::from_scale(sx, sy), None);
+    Some(dst)
+}
+
+/// Doğrudan PNG veya içine PNG gömülü ICO bayt dizisini güvenli biçimde çözer.
+pub fn decode_favicon_png_or_ico(bytes: &[u8]) -> Option<Pixmap> {
+    if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
+        return None;
+    }
+
+    if bytes.starts_with(PNG_MAGIC) {
+        let pixmap = Pixmap::decode_png(bytes).ok()?;
+        return downscale_if_needed(pixmap);
+    }
+
+    if bytes.len() >= 6 && bytes.starts_with(ICO_MAGIC) {
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        if count == 0 || count > 64 {
+            return None;
+        }
+        let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+        if dir_end > bytes.len() {
+            return None;
+        }
+
+        let mut best: Option<Pixmap> = None;
+        let mut best_area: u64 = 0;
+
+        for i in 0..count {
+            let entry_start = 6 + i * 16;
+            let size = u32::from_le_bytes([
+                bytes[entry_start + 8],
+                bytes[entry_start + 9],
+                bytes[entry_start + 10],
+                bytes[entry_start + 11],
+            ]) as usize;
+            let offset = u32::from_le_bytes([
+                bytes[entry_start + 12],
+                bytes[entry_start + 13],
+                bytes[entry_start + 14],
+                bytes[entry_start + 15],
+            ]) as usize;
+
+            let Some(end) = offset.checked_add(size) else {
+                continue;
+            };
+            if size < PNG_MAGIC.len() || end > bytes.len() {
+                continue;
+            }
+            let slice = &bytes[offset..end];
+            if !slice.starts_with(PNG_MAGIC) {
+                continue;
+            }
+            if let Ok(decoded) = Pixmap::decode_png(slice) {
+                let area = (decoded.width() as u64).saturating_mul(decoded.height() as u64);
+                if decoded.width() > 0
+                    && decoded.height() > 0
+                    && decoded.width() <= MAX_ICON_DIM
+                    && decoded.height() <= MAX_ICON_DIM
+                    && area > best_area
+                {
+                    best_area = area;
+                    best = Some(decoded);
+                }
+            }
+        }
+
+        return best.and_then(downscale_if_needed);
+    }
+
+    None
+}
+
+/// Host bazlı sınırlı LRU favicon önbelleği.
+pub struct FaviconCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, Arc<Pixmap>>,
+    capacity: usize,
+}
+
+impl Default for FaviconCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FaviconCache {
+    pub fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            capacity: MAX_CACHED_FAVICONS,
+        }
+    }
+
+    fn normalize_host(host: &str) -> String {
+        host.trim().trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    pub fn get(&mut self, host: &str) -> Option<Arc<Pixmap>> {
+        let key = Self::normalize_host(host);
+        let value = self.entries.get(&key).cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+            self.order.push_back(key);
+        }
+        Some(value)
+    }
+
+    pub fn insert(&mut self, host: &str, pixmap: Arc<Pixmap>) {
+        let key = Self::normalize_host(host);
+        if key.is_empty() || self.capacity == 0 {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        } else if self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, pixmap);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
+    }
+}
+
+fn monogram_char(host: &str) -> char {
+    let clean = host
+        .trim()
+        .to_lowercase();
+    let stripped = clean.strip_prefix("www.").unwrap_or(&clean);
+    stripped
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('O')
+}
+
+fn monogram_bg(ch: char, incognito: bool, is_dark: bool) -> Color {
+    if incognito {
+        return if is_dark {
+            Color::new(82, 72, 118, 255)
+        } else {
+            Color::new(102, 86, 152, 255)
+        };
+    }
+    const PALETTE: &[(u8, u8, u8)] = &[
+        (37, 99, 235),  // Blue
+        (13, 148, 136), // Teal
+        (217, 119, 6),  // Amber
+        (225, 29, 72),  // Rose
+        (124, 58, 237), // Purple
+        (71, 85, 105),  // Slate
+    ];
+    let idx = (ch as usize) % PALETTE.len();
+    let (r, g, b) = PALETTE[idx];
+    Color::new(r, g, b, 255)
+}
+
+/// Önbellekteki favicon'u ölçekleyerek çizer; yoksa host baş harfinden deterministik bir rozet çizer.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_favicon_or_monogram(
+    pixmap: &mut Pixmap,
+    host: &str,
+    cached: Option<&Pixmap>,
+    x: f32,
+    y: f32,
+    size: f32,
+    incognito: bool,
+    is_dark: bool,
+) {
+    if !x.is_finite() || !y.is_finite() || !size.is_finite() || size <= 0.0 {
+        return;
+    }
+
+    if let Some(icon) = cached {
+        if icon.width() > 0 && icon.height() > 0 {
+            let sx = size / icon.width() as f32;
+            let sy = size / icon.height() as f32;
+            let paint = PixmapPaint {
+                quality: FilterQuality::Bilinear,
+                ..PixmapPaint::default()
+            };
+            let transform = Transform::from_scale(sx, sy).post_translate(x, y);
+            pixmap.draw_pixmap(0, 0, icon.as_ref(), &paint, transform, None);
+            return;
+        }
+    }
+
+    let ch = monogram_char(host);
+    let bg = monogram_bg(ch, incognito, is_dark);
+    fill_rounded_rect(pixmap, x, y, size, size, size * 0.45, bg);
+
+    let mut buf = [0u8; 4];
+    let letter = ch.encode_utf8(&mut buf);
+    let font_size = (size * 0.58).max(8.0);
+    draw_ui_text(
+        pixmap,
+        letter,
+        x,
+        y + (size - font_size) * 0.35,
+        size,
+        font_size,
+        Color::WHITE,
+        TextAlign::Center,
+    );
+
+    let _ = Paint::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_png(w: u32, h: u32) -> Vec<u8> {
+        let mut p = Pixmap::new(w, h).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(20, 120, 220, 255));
+        p.encode_png().unwrap()
+    }
+
+    fn make_ico_with_png(png: &[u8], w: u8, h: u8) -> Vec<u8> {
+        let mut ico = Vec::new();
+        // ICONDIR
+        ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // type = icon
+        ico.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+        // ICONDIRENTRY (16 bytes)
+        ico.push(w);
+        ico.push(h);
+        ico.push(0); // colors
+        ico.push(0); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bit count
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes()); // offset = 6 + 16
+        ico.extend_from_slice(png);
+        ico
+    }
+
+    #[test]
+    fn ssrf_blocks_unsafe_favicon_urls() {
+        let blocked = [
+            "",
+            "http://example.com/favicon.ico",
+            "https://user:pass@example.com/favicon.ico",
+            "https://user@example.com/favicon.ico",
+            "https://localhost/favicon.ico",
+            "https://localhost./favicon.ico",
+            "https://app.localhost/favicon.ico",
+            "https://printer.local/favicon.ico",
+            "https://127.0.0.1/favicon.ico",
+            "https://127.1.2.3/favicon.ico",
+            "https://10.0.0.1/favicon.ico",
+            "https://192.168.1.1/favicon.ico",
+            "https://172.16.0.5/favicon.ico",
+            "https://172.31.255.254/favicon.ico",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://0.0.0.0/favicon.ico",
+            "https://100.64.0.1/favicon.ico",
+            "https://224.0.0.1/favicon.ico",
+            "https://255.255.255.255/favicon.ico",
+            "https://[::1]/favicon.ico",
+            "https://[::]/favicon.ico",
+            "https://[fc00::1]/favicon.ico",
+            "https://[fd12:3456::1]/favicon.ico",
+            "https://[fe80::1]/favicon.ico",
+            "https://[::ffff:127.0.0.1]/favicon.ico",
+            "https://[::ffff:169.254.169.254]/favicon.ico",
+            "https://[::ffff:10.0.0.1]/favicon.ico",
+            "https://example.com/a\nb.png",
+        ];
+        for url in blocked {
+            assert!(!is_safe_favicon_url(url), "expected blocked: {url}");
+        }
+
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_FAVICON_URL_LEN));
+        assert!(!is_safe_favicon_url(&too_long));
+    }
+
+    #[test]
+    fn ssrf_allows_public_https_urls() {
+        assert!(is_safe_favicon_url("https://github.com/favicon.ico"));
+        assert!(is_safe_favicon_url("https://www.rust-lang.org/static/images/favicon-32x32.png"));
+        assert!(is_safe_favicon_url("https://1.1.1.1/favicon.ico"));
+        assert!(is_safe_favicon_url("https://[2606:4700:4700::1111]/favicon.ico"));
+    }
+
+    #[test]
+    fn decode_png_ico_and_downscale() {
+        let png16 = make_png(16, 16);
+        let decoded = decode_favicon_png_or_ico(&png16).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (16, 16));
+
+        let ico = make_ico_with_png(&png16, 16, 16);
+        let decoded_ico = decode_favicon_png_or_ico(&ico).unwrap();
+        assert_eq!((decoded_ico.width(), decoded_ico.height()), (16, 16));
+
+        let png128 = make_png(128, 128);
+        let downscaled = decode_favicon_png_or_ico(&png128).unwrap();
+        assert_eq!((downscaled.width(), downscaled.height()), (64, 64));
+    }
+
+    #[test]
+    fn decode_rejects_corrupt_and_oversized() {
+        assert!(decode_favicon_png_or_ico(&[]).is_none());
+        assert!(decode_favicon_png_or_ico(b"not an image").is_none());
+
+        let huge = vec![0u8; MAX_FAVICON_BYTES + 1];
+        assert!(decode_favicon_png_or_ico(&huge).is_none());
+
+        // Truncated ICO
+        assert!(decode_favicon_png_or_ico(&[0, 0, 1, 0, 5, 0]).is_none());
+
+        // Overflowing ICO offset
+        let mut bad_ico = vec![0, 0, 1, 0, 1, 0];
+        bad_ico.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
+        bad_ico.extend_from_slice(&100u32.to_le_bytes());
+        bad_ico.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_favicon_png_or_ico(&bad_ico).is_none());
+
+        // Dimension > 256 rejected
+        let png300 = make_png(300, 300);
+        assert!(decode_favicon_png_or_ico(&png300).is_none());
+    }
+
+    #[test]
+    fn lru_cache_evicts_least_recently_used() {
+        let mut cache = FaviconCache::new();
+        assert!(cache.is_empty());
+        let icon = Arc::new(Pixmap::new(16, 16).unwrap());
+
+        for i in 0..MAX_CACHED_FAVICONS {
+            cache.insert(&format!("site{i}.example"), Arc::clone(&icon));
+        }
+        assert_eq!(cache.len(), MAX_CACHED_FAVICONS);
+
+        // site0'a eriş → en yeni olsun, site1 düşsün
+        assert!(cache.get("SITE0.EXAMPLE.").is_some());
+        cache.insert("new.example", Arc::clone(&icon));
+
+        assert_eq!(cache.len(), MAX_CACHED_FAVICONS);
+        assert!(cache.get("site0.example").is_some());
+        assert!(cache.get("site1.example").is_none());
+        assert!(cache.get("new.example").is_some());
+
+        cache.clear();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn draw_favicon_and_monogram_render_pixels() {
+        let mut canvas = Pixmap::new(64, 32).unwrap();
+        let mut icon = Pixmap::new(16, 16).unwrap();
+        icon.fill(tiny_skia::Color::from_rgba8(16, 185, 129, 255));
+
+        draw_favicon_or_monogram(&mut canvas, "www.github.com", None, 4.0, 8.0, 16.0, false, false);
+        assert!(canvas.pixel(12, 16).unwrap().alpha() > 0);
+
+        draw_favicon_or_monogram(&mut canvas, "gizli.example", Some(&icon), 28.0, 8.0, 16.0, true, true);
+        let px = canvas.pixel(36, 16).unwrap();
+        assert_eq!((px.red(), px.green(), px.blue()), (16, 185, 129));
+    }
+}
