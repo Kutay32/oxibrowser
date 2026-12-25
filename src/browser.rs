@@ -4556,15 +4556,17 @@ document.addEventListener('click', function (e) {
 <body>
     <div class="box">
         <h1>OxiBrowser {version}</h1>
-        <p>Lisans: MIT · Rust, winit, softbuffer, tiny-skia kabuğu ve Wry native WebView motoru.</p>
-        <p><a href="about:security">Güvenlik, TLS ve SHA-256 durumu</a> · <a href="about:welcome">Başlangıç sayfasına dön</a></p>
+        <p><strong>Lisans:</strong> MIT</p>
+        <p><strong>Motor ve Kabuk:</strong> Rust, <code>winit</code> / <code>softbuffer</code> / <code>tiny-skia</code> kabuğu ve Wry native WebView motoru.</p>
+        <p><strong>Güvenlik ve Gizlilik Yığını:</strong> <code>rustls + ring</code> TLS 1.2/1.3, <code>AES-256-GCM</code> + DPAPI/0600 yerel kasa koruması, Cloudflare <code>1.1.1.1</code> DoH Güvenli DNS, uBlock Origin Lite (MV3), OxiShield ve Tracker Guard.</p>
+        <p><a href="about:settings">Ayarlar</a> · <a href="about:cookies">Çerezler</a> · <a href="about:shield">Kalkan</a> · <a href="about:security">Güvenlik</a> · <a href="about:welcome">Başlangıç</a></p>
     </div>
     {script}
 </body>
 </html>
 "#,
             css = crate::page_styles::version_css(),
-            version = env!("CARGO_PKG_VERSION"),
+            version = Self::escape_html(env!("CARGO_PKG_VERSION")),
             script = Self::internal_nav_script()
         )
     }
@@ -5827,5 +5829,20 @@ mod tests {
         let _ = browser.plan_navigation("about:adblock-toggle");
         assert!(!browser.profile.data.settings.adblock_ubol_enabled);
         assert!(!browser.shield.enabled);
+    }
+
+    #[test]
+    fn about_version_html_displays_v020_and_links() {
+        let guard = TempProfileGuard::new("about_version_v020");
+        let browser = guard.browser();
+        let html = browser.about_version_html();
+
+        assert!(html.contains("OxiBrowser 0.2.0"));
+        assert!(html.contains("MIT"));
+        assert!(html.contains("about:settings"));
+        assert!(html.contains("about:cookies"));
+        assert!(html.contains("about:shield"));
+        assert!(html.contains("about:security"));
+        assert!(html.contains("about:welcome"));
     }
 }
