@@ -1,0 +1,347 @@
+//! Hızlı O(n) Omnibox (adres çubuğu) öneri motoru ve çizimi.
+
+use crate::browser::{Bookmark, HistoryEntry};
+use crate::render::fill_rounded_rect;
+use crate::types::{Color, TextAlign};
+use std::collections::HashSet;
+use tiny_skia::Pixmap;
+
+pub const OMNIBOX_ROW_HEIGHT: f32 = 28.0;
+pub const OMNIBOX_MAX_ITEMS: usize = 5;
+
+const INTERNAL_PAGES: &[(&str, &str)] = &[
+    ("OxiVault — Şifre Kasası", "about:vault"),
+    ("Güvenlik ve TLS", "about:security"),
+    ("OxiShield — Koruma", "about:shield"),
+    ("Yer İmleri", "about:bookmarks"),
+    ("Geçmiş", "about:history"),
+    ("İndirilenler", "about:downloads"),
+    ("Şifreler", "about:passwords"),
+    ("Cookie'ler", "about:cookies"),
+    ("Ayarlar", "about:settings"),
+    ("Profil", "about:profile"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestionKind {
+    Bookmark,
+    History,
+    InternalPage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmniboxSuggestion {
+    pub title: String,
+    pub url: String,
+    pub kind: SuggestionKind,
+    pub score: u16,
+}
+
+/// Şerit toplam mantıksal yüksekliği.
+pub fn omnibox_height(count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        count as f32 * OMNIBOX_ROW_HEIGHT + 4.0
+    }
+}
+
+fn score_candidate(title_lc: &str, url_lc: &str, query_lc: &str) -> u16 {
+    if url_lc.starts_with(query_lc) || title_lc.starts_with(query_lc) {
+        100
+    } else if url_lc.contains(query_lc) || title_lc.contains(query_lc) {
+        60
+    } else {
+        0
+    }
+}
+
+/// Tek geçişli puanlama ve URL tekilleştirme ile öneri listesi üretir.
+pub fn suggest(
+    query: &str,
+    bookmarks: &[Bookmark],
+    history: &[HistoryEntry],
+    limit: usize,
+) -> Vec<OmniboxSuggestion> {
+    let q = query.trim().to_lowercase();
+    let max_items = limit.min(OMNIBOX_MAX_ITEMS);
+    if q.is_empty() || max_items == 0 {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<OmniboxSuggestion> = Vec::new();
+
+    for bm in bookmarks {
+        let base = score_candidate(&bm.title.to_lowercase(), &bm.url.to_lowercase(), &q);
+        if base > 0 {
+            candidates.push(OmniboxSuggestion {
+                title: bm.title.clone(),
+                url: bm.url.clone(),
+                kind: SuggestionKind::Bookmark,
+                score: base.saturating_add(25),
+            });
+        }
+    }
+
+    let hist_len = history.len();
+    for (idx, entry) in history.iter().enumerate() {
+        let base = score_candidate(&entry.title.to_lowercase(), &entry.url.to_lowercase(), &q);
+        if base > 0 {
+            // Daha yeni geçmiş kayıtlarına küçük yakınlık bonusu (0..=15)
+            let recency_bonus = if hist_len <= 1 {
+                15
+            } else {
+                ((idx as f32 / (hist_len - 1) as f32) * 15.0).round() as u16
+            };
+            candidates.push(OmniboxSuggestion {
+                title: entry.title.clone(),
+                url: entry.url.clone(),
+                kind: SuggestionKind::History,
+                score: base.saturating_add(recency_bonus),
+            });
+        }
+    }
+
+    for &(title, url) in INTERNAL_PAGES {
+        let base = score_candidate(&title.to_lowercase(), url, &q);
+        if base > 0 {
+            candidates.push(OmniboxSuggestion {
+                title: title.to_string(),
+                url: url.to_string(),
+                kind: SuggestionKind::InternalPage,
+                score: base,
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.url.cmp(&b.url)));
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut results = Vec::with_capacity(max_items);
+    for item in candidates {
+        if seen.insert(item.url.clone()) {
+            results.push(item);
+            if results.len() >= max_items {
+                break;
+            }
+        }
+    }
+    results
+}
+
+/// Verilen mantıksal koordinatta hangi öneri satırına denk geldiğini döndürür.
+pub fn hit_test(
+    mx: f32,
+    my: f32,
+    bar_y: f32,
+    logical_width: f32,
+    count: usize,
+) -> Option<usize> {
+    if count == 0 || mx < 0.0 || mx >= logical_width {
+        return None;
+    }
+    let start_y = bar_y + 2.0;
+    let total_h = count as f32 * OMNIBOX_ROW_HEIGHT;
+    if my < start_y || my >= start_y + total_h {
+        return None;
+    }
+    let idx = ((my - start_y) / OMNIBOX_ROW_HEIGHT) as usize;
+    if idx < count {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Omnibox öneri şeridini `pixmap` üzerine çizer.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_omnibox(
+    pixmap: &mut Pixmap,
+    width: u32,
+    bar_y: f32,
+    suggestions: &[OmniboxSuggestion],
+    selected: Option<usize>,
+    hovered: Option<usize>,
+    scale: f32,
+    logical_width: f32,
+) {
+    if suggestions.is_empty() {
+        return;
+    }
+    let h = omnibox_height(suggestions.len());
+
+    // Arka plan & alt çizgi
+    crate::render::fill_solid_rect(
+        pixmap,
+        0.0,
+        bar_y * scale,
+        width as f32,
+        h * scale,
+        Color::new(255, 255, 255, 255),
+    );
+    crate::render::fill_solid_rect(
+        pixmap,
+        0.0,
+        (bar_y + h - 1.0) * scale,
+        width as f32,
+        1.0 * scale,
+        Color::new(218, 220, 224, 255),
+    );
+
+    for (idx, item) in suggestions.iter().enumerate() {
+        let row_y = bar_y + 2.0 + idx as f32 * OMNIBOX_ROW_HEIGHT;
+        let is_selected = selected == Some(idx);
+        let is_hovered = hovered == Some(idx);
+
+        if is_selected || is_hovered {
+            let bg = if is_selected {
+                Color::new(232, 240, 254, 255)
+            } else {
+                Color::new(241, 243, 244, 255)
+            };
+            fill_rounded_rect(
+                pixmap,
+                8.0 * scale,
+                (row_y + 1.0) * scale,
+                (logical_width - 16.0).max(40.0) * scale,
+                (OMNIBOX_ROW_HEIGHT - 2.0) * scale,
+                6.0 * scale,
+                bg,
+            );
+        }
+
+        let (badge_label, badge_color) = match item.kind {
+            SuggestionKind::Bookmark => ("★", Color::new(249, 171, 0, 255)),
+            SuggestionKind::History => ("↺", Color::new(95, 99, 104, 255)),
+            SuggestionKind::InternalPage => ("⚙", Color::new(26, 115, 232, 255)),
+        };
+        crate::render::draw_ui_text(
+            pixmap,
+            badge_label,
+            18.0 * scale,
+            (row_y + 7.0) * scale,
+            20.0 * scale,
+            12.0 * scale,
+            badge_color,
+            TextAlign::Left,
+        );
+
+        let title_x = 40.0;
+        let max_title_w = (logical_width * 0.42).clamp(120.0, 420.0);
+        let title_text = if item.title.trim().is_empty() {
+            item.url.as_str()
+        } else {
+            item.title.as_str()
+        };
+        crate::render::draw_ui_text(
+            pixmap,
+            title_text,
+            title_x * scale,
+            (row_y + 7.0) * scale,
+            max_title_w * scale,
+            12.0 * scale,
+            Color::new(32, 33, 36, 255),
+            TextAlign::Left,
+        );
+
+        let url_x = title_x + max_title_w + 16.0;
+        let url_max_w = (logical_width - url_x - 20.0).max(40.0);
+        crate::render::draw_ui_text(
+            pixmap,
+            &item.url,
+            url_x * scale,
+            (row_y + 7.0) * scale,
+            url_max_w * scale,
+            11.5 * scale,
+            Color::new(26, 115, 232, 255),
+            TextAlign::Left,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bm(title: &str, url: &str) -> Bookmark {
+        Bookmark {
+            title: title.to_string(),
+            url: url.to_string(),
+            created_at: 1,
+        }
+    }
+
+    fn hist(title: &str, url: &str, at: u64) -> HistoryEntry {
+        HistoryEntry {
+            title: title.to_string(),
+            url: url.to_string(),
+            visited_at: at,
+        }
+    }
+
+    #[test]
+    fn empty_query_returns_no_suggestions() {
+        let bookmarks = vec![bm("Rust", "https://rust-lang.org")];
+        let history = vec![hist("GitHub", "https://github.com", 10)];
+        assert!(suggest("", &bookmarks, &history, 5).is_empty());
+        assert!(suggest("   ", &bookmarks, &history, 5).is_empty());
+        assert_eq!(omnibox_height(0), 0.0);
+    }
+
+    #[test]
+    fn prefix_match_ranks_above_substring_match() {
+        let history = vec![
+            hist("Learn Rust Guide", "https://docs.example/learn-rust", 1),
+            hist("Rust Lang", "https://rust-lang.org", 2),
+        ];
+        let res = suggest("rust", &[], &history, 5);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].url, "https://rust-lang.org");
+        assert!(res[0].score > res[1].score);
+    }
+
+    #[test]
+    fn deduplicates_by_url_keeping_highest_score() {
+        let bookmarks = vec![bm("GitHub", "https://github.com")];
+        let history = vec![hist("GitHub", "https://github.com", 50)];
+        let res = suggest("github", &bookmarks, &history, 5);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].kind, SuggestionKind::Bookmark);
+        assert_eq!(res[0].score, 125);
+    }
+
+    #[test]
+    fn handles_turkish_utf8_queries_and_internal_pages() {
+        let bookmarks = vec![bm("Şifrelerim Notu", "https://not.example/sifre")];
+        let res = suggest("şifre", &bookmarks, &[], 5);
+        assert!(!res.is_empty());
+        assert_eq!(res[0].url, "https://not.example/sifre");
+
+        let internal = suggest("about:va", &[], &[], 5);
+        assert_eq!(internal.len(), 1);
+        assert_eq!(internal[0].url, "about:vault");
+        assert_eq!(internal[0].kind, SuggestionKind::InternalPage);
+    }
+
+    #[test]
+    fn hit_test_maps_rows_and_rejects_outside() {
+        let bar_y = 93.0;
+        assert_eq!(hit_test(100.0, bar_y + 3.0, bar_y, 1200.0, 3), Some(0));
+        assert_eq!(hit_test(100.0, bar_y + 2.0 + OMNIBOX_ROW_HEIGHT + 5.0, bar_y, 1200.0, 3), Some(1));
+        assert_eq!(hit_test(100.0, bar_y + 2.0 + OMNIBOX_ROW_HEIGHT * 2.0 + 5.0, bar_y, 1200.0, 3), Some(2));
+        assert_eq!(hit_test(100.0, bar_y - 1.0, bar_y, 1200.0, 3), None);
+        assert_eq!(hit_test(100.0, bar_y + omnibox_height(3) + 1.0, bar_y, 1200.0, 3), None);
+        assert_eq!(hit_test(-5.0, bar_y + 10.0, bar_y, 1200.0, 3), None);
+        assert_eq!(hit_test(100.0, bar_y + 10.0, bar_y, 1200.0, 0), None);
+    }
+
+    #[test]
+    fn limit_is_capped_at_omnibox_max_items() {
+        let history: Vec<HistoryEntry> = (0..12)
+            .map(|i| hist(&format!("Site {i}"), &format!("https://site{i}.example"), i as u64))
+            .collect();
+        let res = suggest("site", &[], &history, 50);
+        assert_eq!(res.len(), OMNIBOX_MAX_ITEMS);
+        assert_eq!(suggest("site", &[], &history, 2).len(), 2);
+    }
+}
