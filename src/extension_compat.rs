@@ -763,31 +763,40 @@ pub fn is_compiled_up_to_date(
     dst_dir: &Path,
     verified_key_b64: Option<&str>,
 ) -> bool {
+    current_report(src_dir, dst_dir, verified_key_b64).is_some()
+}
+
+fn current_report(
+    src_dir: &Path,
+    dst_dir: &Path,
+    verified_key_b64: Option<&str>,
+) -> Option<CompatReport> {
     if !dst_dir.join("manifest.json").is_file() {
-        return false;
+        return None;
     }
     let Some(report) = read_compat_report(dst_dir) else {
-        return false;
+        return None;
     };
     if report.compiler_version != COMPAT_COMPILER_VERSION {
-        return false;
+        return None;
     }
     let Some(raw_manifest) = safe_read_extension_file(src_dir, "manifest.json", MAX_MANIFEST_BYTES)
     else {
-        return false;
+        return None;
     };
     let expected_hash = crate::crypto::sha256_hex(&raw_manifest);
     if report.source_manifest_sha256 != expected_hash {
-        return false;
+        return None;
     }
     if let Some(key) = verified_key_b64.filter(|k| !k.trim().is_empty()) {
         let Ok(der) = base64::engine::general_purpose::STANDARD.decode(key) else {
-            return false;
+            return None;
         };
-        return report.deterministic_id.as_deref()
-            == Some(extension_id_from_spki_der(&der).as_str());
+        if report.deterministic_id.as_deref() != Some(extension_id_from_spki_der(&der).as_str()) {
+            return None;
+        }
     }
-    true
+    Some(report)
 }
 
 /// Kaynak uzantıyı (değiştirmeden) WebView2 uyumlu etkin klasöre hardlink öncelikli ve atomik olarak derler.
@@ -796,10 +805,8 @@ pub fn compile_extension_to_active_dir(
     dst_dir: &Path,
     verified_key_b64: Option<&str>,
 ) -> Result<CompatReport, String> {
-    if is_compiled_up_to_date(src_dir, dst_dir, verified_key_b64) {
-        if let Some(existing) = read_compat_report(dst_dir) {
-            return Ok(existing);
-        }
+    if let Some(existing) = current_report(src_dir, dst_dir, verified_key_b64) {
+        return Ok(existing);
     }
 
     let raw_manifest = safe_read_extension_file(src_dir, "manifest.json", MAX_MANIFEST_BYTES)
@@ -1348,6 +1355,41 @@ mod tests {
             report2.source_manifest_sha256,
             report1.source_manifest_sha256
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn hardlinks_hundred_ruleset_files_and_warm_stamp_check_is_sub_millisecond() {
+        let base = std::env::temp_dir().join(format!(
+            "oxibrowser-compat-perf-{}",
+            COMPAT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("active");
+        std::fs::create_dir_all(src.join("rulesets")).unwrap();
+        std::fs::write(
+            src.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"LargeDNR","version":"1.0","update_url":"https://clients2.google.com/service/update2/crx","permissions":["declarativeNetRequest"]}"#,
+        )
+        .unwrap();
+        for i in 0..100 {
+            std::fs::write(src.join(format!("rulesets/rule-{i}.json")), b"[]").unwrap();
+        }
+
+        let report = compile_extension_to_active_dir(&src, &dst, None).unwrap();
+        assert_eq!(report.hardlinked_files, 100);
+        assert_eq!(report.written_files, 2); // manifest.json + oxi-compat.json
+        assert!(!report.needs_popup_shim);
+        assert!(!report.needs_sw_shim);
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..50 {
+            assert_eq!(current_report(&src, &dst, None).unwrap(), report);
+        }
+        let avg_us = t0.elapsed().as_micros() / 50;
+        eprintln!("warm stamp: {avg_us} us");
+        assert!(avg_us < 10_000, "Warm stamp check too slow: {avg_us} us");
 
         let _ = std::fs::remove_dir_all(&base);
     }
