@@ -411,8 +411,26 @@ pub fn update_win11_nchittest_geometry(geom: NcHitGeometry) {
     *guard = geom;
 }
 
+// Win32 delivers native caption motion outside winit's CursorMoved stream.
+// Consume the latest change on the UI thread, outside the subclass callback.
+#[cfg(windows)]
+thread_local! {
+    static NATIVE_MAX_HOVER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+pub(crate) fn take_native_max_hover() -> Option<bool> {
+    NATIVE_MAX_HOVER.take()
+}
+
 #[cfg(windows)]
 mod win11_subclass {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT},
+        UI::WindowsAndMessaging::{WM_MOUSEMOVE, WM_NCMOUSEMOVE, WM_KILLFOCUS},
+    };
+    const WM_NCMOUSELEAVE: u32 = 0x02A2;
     use super::{classify_nc_hit, decode_lparam_screen_coords, nc_geom_store, NcHitResult};
 
     pub const SUBCLASS_ID: usize = 0x0F11_0001;
@@ -487,6 +505,24 @@ mod win11_subclass {
         _dw_ref_data: usize,
     ) -> isize {
         match umsg {
+            WM_NCMOUSEMOVE => {
+                let max = wparam as isize == HTMAXBUTTON;
+                if max {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE | TME_NONCLIENT,
+                        hwndTrack: HWND(hwnd),
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut track);
+                }
+                super::NATIVE_MAX_HOVER.set(Some(max));
+                DefSubclassProc(hwnd, umsg, wparam, lparam)
+            }
+            WM_NCMOUSELEAVE | WM_MOUSEMOVE | WM_KILLFOCUS => {
+                super::NATIVE_MAX_HOVER.set(Some(false));
+                DefSubclassProc(hwnd, umsg, wparam, lparam)
+            }
             WM_NCHITTEST => {
                 // Senkron Windows mesajı içinde deadlock riskini önlemek için try_lock kullanılır.
                 let hit = if let Ok(geom) = nc_geom_store().try_lock() {

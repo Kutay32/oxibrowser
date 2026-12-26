@@ -14,14 +14,34 @@ use windows::Win32::{
 };
 use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ExtensionBadge {
+    pub text: String,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum PopupHostAction {
+    OpenOptions { folder_key: String, ext_index: usize },
+    OpenSidePanel { folder_key: String, ext_index: usize },
+    SetBadge { folder_key: String, text: String },
+    SetBadgeColor { folder_key: String, color: String },
+}
+
 #[derive(Default)]
 pub(super) struct ExtensionUi {
     pub requests: Arc<Mutex<HashMap<u32, (String, String)>>>,
+    pub popup_actions: Arc<Mutex<Vec<PopupHostAction>>>,
+    pub badges: HashMap<String, ExtensionBadge>,
     // WebView2 assigns unpacked extensions a runtime ID different from the store ID.
     loaded: HashMap<String, (String, ICoreWebView2BrowserExtension)>,
     errors: HashMap<String, String>,
     pub initialized: bool,
     pub popup: Option<(WebView, Window)>,
+}
+
+fn popup_message_allowed(origin: &str, uri: &str, body: &str) -> bool {
+    body.len() <= 512 && uri.starts_with(origin)
 }
 
 fn register(
@@ -232,11 +252,59 @@ impl BrowserApp {
         self.update_store_pages(None);
     }
 
+    pub(super) fn drain_extension_popup_actions(&mut self, event_loop: &ActiveEventLoop) {
+        let actions = match self.extension_ui.popup_actions.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => return,
+        };
+        if actions.is_empty() {
+            return;
+        }
+        let mut redraw = false;
+        for action in actions {
+            match action {
+                PopupHostAction::OpenOptions { ext_index, folder_key } => {
+                    self.open_extension_page(event_loop, ext_index, true, Some((&folder_key, false)));
+                }
+                PopupHostAction::OpenSidePanel { ext_index, folder_key } => {
+                    self.open_extension_page(event_loop, ext_index, false, Some((&folder_key, true)));
+                }
+                PopupHostAction::SetBadge { folder_key, text } => {
+                    let entry = self.extension_ui.badges.entry(folder_key).or_default();
+                    if entry.text != text {
+                        entry.text = text;
+                        redraw = true;
+                    }
+                }
+                PopupHostAction::SetBadgeColor { folder_key, color } => {
+                    let entry = self.extension_ui.badges.entry(folder_key).or_default();
+                    if entry.color.as_deref() != Some(color.as_str()) {
+                        entry.color = Some(color);
+                        redraw = true;
+                    }
+                }
+            }
+        }
+        if redraw {
+            self.request_redraw();
+        }
+    }
+
     pub(super) fn open_extension(
         &mut self,
         event_loop: &ActiveEventLoop,
         index: usize,
         settings: bool,
+    ) {
+        self.open_extension_page(event_loop, index, settings, None);
+    }
+
+    fn open_extension_page(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        index: usize,
+        settings: bool,
+        request: Option<(&str, bool)>,
     ) {
         let (item, active_url, private) = {
             let b = self.lock_browser();
@@ -256,7 +324,16 @@ impl BrowserApp {
         let details = managed_extension_id_from_path(&item.path)
             .map(|id| format!("about:extensions/{id}"))
             .unwrap_or_else(|| "about:extensions".into());
-        let page = extension_page(&item.path, settings);
+        if let Some((folder, _)) = request {
+            if active_folder_name_for_item(&item.path).as_deref() != Some(folder) {
+                return;
+            }
+        }
+        let page = if matches!(request, Some((_, true))) {
+            crate::extensions::extension_side_panel(&item.path)
+        } else {
+            extension_page(&item.path, settings)
+        };
         let runtime = active_folder_name_for_item(&item.path)
             .and_then(|key| self.extension_ui.loaded.get(&key));
         let (false, Some(page), Some((id, _))) = (private, page, runtime) else {
@@ -293,10 +370,65 @@ impl BrowserApp {
         let script =
             include_str!("extension_popup.js").replace("__ACTIVE_URL__", &js_string(&active_url));
         let prefix = format!("chrome-extension://{id}/");
+        let actions_queue = self.extension_ui.popup_actions.clone();
+        let expected_origin = format!("chrome-extension://{id}/");
+        let folder_key = active_folder_name_for_item(&item.path).unwrap_or_default();
+        let ext_index = index;
         let popup = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_additional_browser_args(self.launch_hw_args.clone())
             .with_browser_extensions_enabled(true)
             .with_navigation_handler(move |target| target.starts_with(&prefix))
+            .with_ipc_handler(move |req| {
+                let uri = req.uri().to_string();
+                if !popup_message_allowed(&expected_origin, &uri, req.body()) {
+                    return;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(req.body()) else {
+                    return;
+                };
+                let action = match v.get("kind").and_then(|k| k.as_str()) {
+                    Some("ext-open-options") => PopupHostAction::OpenOptions {
+                        folder_key: folder_key.clone(),
+                        ext_index,
+                    },
+                    Some("ext-open-sidepanel") => PopupHostAction::OpenSidePanel {
+                        folder_key: folder_key.clone(),
+                        ext_index,
+                    },
+                    Some("ext-badge") => {
+                        let text = v
+                            .get("text")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(6)
+                            .collect();
+                        PopupHostAction::SetBadge {
+                            folder_key: folder_key.clone(),
+                            text,
+                        }
+                    }
+                    Some("ext-badge-color") => {
+                        let color = v
+                            .get("color")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(24)
+                            .collect();
+                        PopupHostAction::SetBadgeColor {
+                            folder_key: folder_key.clone(),
+                            color,
+                        }
+                    }
+                    _ => return,
+                };
+                if let Ok(mut q) = actions_queue.lock() {
+                    if q.len() < 32 {
+                        q.push(action);
+                    }
+                }
+            })
             .with_initialization_script(script)
             .with_url(url)
             .build(&window);
@@ -312,4 +444,13 @@ impl BrowserApp {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn popup_accepts_only_bounded_messages_from_its_extension() {
+    let origin = "chrome-extension://abc/";
+    assert!(popup_message_allowed(origin, "chrome-extension://abc/page", "ok"));
+    assert!(!popup_message_allowed(origin, "https://abc/page", "ok"));
+    assert!(!popup_message_allowed(origin, origin, &"a".repeat(513)));
 }
