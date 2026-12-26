@@ -3,7 +3,9 @@
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 pub const COMPAT_COMPILER_VERSION: u32 = 1;
 pub const COMPAT_STAMP_FILE: &str = "oxi-compat.json";
@@ -488,6 +490,161 @@ pub fn transform_manifest_for_webview2(
     Ok((out, patches, mv2_scripts, side_panel_path))
 }
 
+const COMPAT_SHIM_SOURCE: &str = include_str!("extension_compat_shim.js");
+
+const SHIM_NEEDLES: &[&[u8]] = &[
+    b"browserAction",
+    b"pageAction",
+    b"setBadgeText",
+    b"setBadgeBackgroundColor",
+    b"openOptionsPage",
+    b"sidePanel",
+];
+
+fn bytes_contain_any_needle(haystack: &[u8]) -> bool {
+    for &needle in SHIM_NEEDLES {
+        if haystack.windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Uzantı HTML sayfasına aynı kaynaklı (`script-src 'self'` uyumlu) `/_oxi_compat.js` betiğini
+/// idempotent biçimde ekler.
+pub fn inject_script_into_html(html: &str) -> String {
+    if html.contains(COMPAT_SHIM_FILE) {
+        return html.to_string();
+    }
+    let tag = format!(r#"<script src="/{COMPAT_SHIM_FILE}"></script>"#);
+    let lower = html.to_ascii_lowercase();
+    if let Some(head_pos) = lower.find("<head") {
+        if let Some(rel_close) = lower[head_pos..].find('>') {
+            let insert_at = head_pos + rel_close + 1;
+            let mut out = String::with_capacity(html.len() + tag.len());
+            out.push_str(&html[..insert_at]);
+            out.push_str(&tag);
+            out.push_str(&html[insert_at..]);
+            return out;
+        }
+    }
+    format!("{tag}{html}")
+}
+
+/// Service Worker dosyasına modül veya klasik biçime uygun idempotent shim girişi ekler.
+pub fn inject_shim_into_sw(js: &str, is_module: bool) -> String {
+    if js.contains(COMPAT_SHIM_FILE) {
+        return js.to_string();
+    }
+    let prefix = if is_module {
+        format!("import \"/{COMPAT_SHIM_FILE}\";\n")
+    } else {
+        format!("importScripts(\"/{COMPAT_SHIM_FILE}\");\n")
+    };
+    format!("{prefix}{js}")
+}
+
+fn collect_js_files_bounded(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 8 || out.len() >= MAX_SCAN_JS_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_SCAN_JS_FILES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            if matches!(
+                name_str.as_ref(),
+                "_locales"
+                    | "_metadata"
+                    | "rulesets"
+                    | "web_accessible_resources"
+                    | "css"
+                    | "img"
+                    | "icon"
+                    | "icons"
+                    | "fonts"
+            ) {
+                continue;
+            }
+            collect_js_files_bounded(root, &entry.path(), out, depth + 1);
+        } else if ft.is_file()
+            && entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("mjs"))
+        {
+            out.push(entry.path());
+        }
+    }
+}
+
+/// Uzantı klasöründeki JS dosyalarını sabit üst sınırlar içinde tarayarak
+/// `(popup_shim_gerekli, sw_shim_gerekli)` çiftini döndürür.
+pub fn scan_js_shim_needs(
+    src_dir: &Path,
+    compiled_manifest: &serde_json::Value,
+    migrated_from_mv2: bool,
+) -> (bool, bool) {
+    let mut needs_popup = migrated_from_mv2;
+    let mut needs_sw = migrated_from_mv2;
+
+    let sw_rel = compiled_manifest
+        .pointer("/background/service_worker")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_start_matches('/').replace('\\', "/"));
+
+    let mut js_files = Vec::new();
+    collect_js_files_bounded(src_dir, src_dir, &mut js_files, 0);
+
+    let mut total_read: u64 = 0;
+    for path in js_files {
+        if needs_popup && needs_sw {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PATCHABLE_FILE_BYTES
+        {
+            continue;
+        }
+        if total_read.saturating_add(meta.len()) > MAX_SCAN_TOTAL_BYTES {
+            break;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        total_read = total_read.saturating_add(bytes.len() as u64);
+        if !bytes_contain_any_needle(&bytes) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(src_dir)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
+        if rel.as_deref() == sw_rel.as_deref() && sw_rel.is_some() {
+            needs_sw = true;
+        } else {
+            needs_popup = true;
+        }
+    }
+
+    (needs_popup, needs_sw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,5 +832,68 @@ mod tests {
         assert_eq!(bad_tier, CompatTier::Incompatible);
         assert!(bad_blockers.len() >= 3);
         assert!(transform_manifest_for_webview2(&bad_mv2, None).is_err());
+    }
+    #[test]
+    fn html_and_sw_injectors_are_idempotent_and_respect_module_type() {
+        let html =
+            "<!doctype html><html><HEAD><meta charset=\"utf-8\"></HEAD><body>hi</body></html>";
+        let once = inject_script_into_html(html);
+        assert!(once.contains("<HEAD><script src=\"/_oxi_compat.js\"></script>"));
+        assert_eq!(inject_script_into_html(&once), once);
+
+        let no_head = "<div>popup</div>";
+        let once_nh = inject_script_into_html(no_head);
+        assert!(once_nh.starts_with("<script src=\"/_oxi_compat.js\"></script>"));
+        assert_eq!(inject_script_into_html(&once_nh), once_nh);
+
+        let sw_classic = "console.log('ok');";
+        let sw_c1 = inject_shim_into_sw(sw_classic, false);
+        assert!(sw_c1.starts_with("importScripts(\"/_oxi_compat.js\");\n"));
+        assert_eq!(inject_shim_into_sw(&sw_c1, false), sw_c1);
+
+        let sw_mod = "export const x = 1;";
+        let sw_m1 = inject_shim_into_sw(sw_mod, true);
+        assert!(sw_m1.starts_with("import \"/_oxi_compat.js\";\n"));
+        assert_eq!(inject_shim_into_sw(&sw_m1, true), sw_m1);
+    }
+
+    #[test]
+    fn static_scanner_skips_clean_dnr_extension_and_detects_shim_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-compat-scan-{}",
+            COMPAT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("js")).unwrap();
+        std::fs::write(
+            dir.join("js/bg.js"),
+            "chrome.declarativeNetRequest.getEnabledRulesets();",
+        )
+        .unwrap();
+        let clean_manifest = serde_json::json!({
+            "manifest_version": 3,
+            "background": { "service_worker": "js/bg.js" }
+        });
+        assert_eq!(
+            scan_js_shim_needs(&dir, &clean_manifest, false),
+            (false, false)
+        );
+
+        std::fs::write(
+            dir.join("js/popup.js"),
+            "chrome.action.setBadgeText({text:'200%'}); chrome.runtime.openOptionsPage();",
+        )
+        .unwrap();
+        assert_eq!(
+            scan_js_shim_needs(&dir, &clean_manifest, false),
+            (true, false)
+        );
+
+        std::fs::write(dir.join("js/bg.js"), "chrome.sidePanel.open({tabId:1});").unwrap();
+        assert_eq!(
+            scan_js_shim_needs(&dir, &clean_manifest, false),
+            (true, true)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
