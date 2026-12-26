@@ -36,6 +36,8 @@ pub struct CwsExtensionMetadata {
     pub sha256: String,
     pub installed_at: u64,
     pub source_url: String,
+    #[serde(default)]
+    pub public_key_b64: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,17 +342,18 @@ fn resolve_manifest_name(dir: &Path, manifest: &serde_json::Value, fallback_name
 fn read_extension_manifest(dir: &Path, fallback_name: &str) -> Result<(String, String), String> {
     let manifest_path = dir.join("manifest.json");
     let raw = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("manifest.json okunamadı: {e}"))?;
+        .map_err(|e| format!("manifest.json okunamadÄ±: {e}"))?;
     let json: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("manifest.json JSON hatası: {e}"))?;
-    let mv = json
-        .get("manifest_version")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    if mv != 3 {
-        return Err(format!(
-            "Yalnızca Manifest V3 uzantılar desteklenir (bulunan: MV{mv})"
-        ));
+        serde_json::from_str(&raw).map_err(|e| format!("manifest.json JSON hatasÄ±: {e}"))?;
+    let (tier, _warnings, blockers) =
+        crate::extension_compat::inspect_manifest_compatibility(&json);
+    if tier == crate::extension_compat::CompatTier::Incompatible {
+        let reason = if blockers.is_empty() {
+            "UzantÄ± manifesti WebView2 ile uyumsuz.".to_string()
+        } else {
+            blockers.join(" ")
+        };
+        return Err(reason);
     }
     let name = resolve_manifest_name(dir, &json, fallback_name);
     let version = json
@@ -381,25 +384,6 @@ fn find_manifest_root(staging_dir: &Path) -> Result<PathBuf, String> {
         return Ok(subdirs.remove(0));
     }
     Err("Uzantı arşivi içinde geçerli manifest.json bulunamadı".to_string())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let file_type = entry.file_type().map_err(|e| e.to_string())?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else if file_type.is_file() {
-            std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
 }
 
 struct StagingCleanup(PathBuf);
@@ -524,6 +508,8 @@ pub fn install_cws_extension_from_bytes(
         .join(format!("{CWS_DIR_PREFIX}{id}"));
     let (name, version) = extract_extension_zip_safely(zip_bytes, &dest_dir, &id)?;
 
+    let public_key_b64 =
+        crate::extension_compat::extract_verified_crx_public_key_b64(crx_bytes, &id);
     let meta = CwsExtensionMetadata {
         id: id.clone(),
         name: name.clone(),
@@ -531,6 +517,7 @@ pub fn install_cws_extension_from_bytes(
         sha256,
         installed_at: now_secs(),
         source_url: source_url.to_string(),
+        public_key_b64,
     };
     let meta_json = serde_json::to_vec_pretty(&meta)
         .map_err(|e| format!("Uzantı metadata serileştirilemedi: {e}"))?;
@@ -617,14 +604,11 @@ pub fn active_folder_name_for_item(path: &Path) -> Option<String> {
     Some(format!("user-{prefix}"))
 }
 
-fn manifests_match(src: &Path, dst: &Path) -> bool {
-    let Ok(a) = std::fs::read(src.join("manifest.json")) else {
-        return false;
-    };
-    let Ok(b) = std::fs::read(dst.join("manifest.json")) else {
-        return false;
-    };
-    a == b
+fn read_cws_public_key_b64(ext_dir: &Path) -> Option<String> {
+    let meta_path = ext_dir.join(CWS_META_FILE);
+    let bytes = std::fs::read(meta_path).ok()?;
+    let meta: CwsExtensionMetadata = serde_json::from_slice(&bytes).ok()?;
+    meta.public_key_b64
 }
 
 /// Hem uBlock Origin Lite hem kullanıcı uzantıları için `extensions-active/` dizinini senkronize eder.
@@ -655,18 +639,20 @@ pub fn sync_all_active_extensions(
             continue;
         }
         let dst = active_root.join(&active_name);
-        if !manifests_match(&item.path, &dst) {
-            let _ = std::fs::remove_dir_all(&dst);
-            if std::fs::create_dir_all(&active_root).is_err() {
-                continue;
+        let key_b64 = read_cws_public_key_b64(&item.path);
+        match crate::extension_compat::compile_extension_to_active_dir(
+            &item.path,
+            &dst,
+            key_b64.as_deref(),
+        ) {
+            Ok(_) => {
+                if dst.join("manifest.json").is_file() {
+                    keep_dirs.insert(active_name);
+                }
             }
-            if copy_dir_recursive(&item.path, &dst).is_err() {
-                let _ = std::fs::remove_dir_all(&dst);
-                continue;
+            Err(err) => {
+                log::warn!("UzantÄ± uyumluluk derleme hatasÄ± ({active_name}): {err}");
             }
-        }
-        if dst.join("manifest.json").is_file() {
-            keep_dirs.insert(active_name);
         }
     }
 
@@ -787,14 +773,27 @@ fn manifest_json(ext_dir: &Path) -> Option<serde_json::Value> {
 
 pub fn extension_page(dir: &Path, options_only: bool) -> Option<String> {
     let json = manifest_json(dir)?;
-    for key in ["/action/default_popup", "/options_ui/page", "/options_page"] {
-        if options_only && key == "/action/default_popup" {
+    for key in [
+        "/action/default_popup",
+        "/browser_action/default_popup",
+        "/side_panel/default_path",
+        "/options_ui/page",
+        "/options_page",
+    ] {
+        if options_only
+            && matches!(
+                key,
+                "/action/default_popup" | "/browser_action/default_popup" | "/side_panel/default_path"
+            )
+        {
             continue;
         }
         let Some(page) = json.pointer(key).and_then(|v| v.as_str()) else { continue };
         let page = page.strip_prefix('/').unwrap_or(page);
         let file = page.split(['?', '#']).next()?;
-        if !file.contains(['%', '\\']) && safe_join_extension_file(dir, file, MAX_UNPACKED_TOTAL_BYTES).is_some() {
+        if !file.contains(['%', '\\'])
+            && safe_join_extension_file(dir, file, MAX_UNPACKED_TOTAL_BYTES).is_some()
+        {
             return Some(page.to_owned());
         }
     }
@@ -859,6 +858,64 @@ pub fn load_extension_icon_data_url(ext_dir: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn installs_safe_mv2_compiles_to_mv3_active_bundle_and_resolves_side_panel() {
+        let g = TempDirGuard::new("mv2-compat");
+        let id = "jghecgabfgfdldnmbfkhmffcabddioke";
+        let manifest = br#"{
+            "manifest_version": 2,
+            "name": "Safe MV2 Tool",
+            "version": "1.1.0",
+            "update_url": "https://clients2.google.com/service/update2/crx",
+            "browser_action": { "default_popup": "popup.html" },
+            "background": { "scripts": ["bg.js"] },
+            "permissions": ["storage", "<all_urls>"]
+        }"#;
+        let zip = build_zip(&[
+            ("manifest.json", manifest),
+            ("popup.html", b"<!doctype html><html><head></head><body>ok</body></html>"),
+            ("bg.js", b"chrome.browserAction.setBadgeText({text:'1'});"),
+        ]);
+        let crx = wrap_crx3(&[0u8; 16], &zip);
+
+        let installed =
+            install_cws_extension_from_bytes(&g.0, id, &crx, "https://clients2.google.com/")
+                .expect("safe MV2 subset should install");
+        assert_eq!(installed.name, "Safe MV2 Tool");
+
+        let item = crate::browser::ExtensionItem {
+            name: installed.name.clone(),
+            path: installed.dir.clone(),
+            enabled: true,
+            installed_at: 1,
+        };
+        let active = sync_all_active_extensions(&g.0, false, &[item])
+            .expect("compiled active dir should be created");
+        let compiled_dir = active.join(format!("{CWS_DIR_PREFIX}{id}"));
+        let compiled_manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(compiled_dir.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compiled_manifest["manifest_version"], 3);
+        assert!(compiled_manifest.get("update_url").is_none());
+        assert_eq!(
+            compiled_manifest["background"]["service_worker"],
+            crate::extension_compat::COMPAT_MV2_SW_FILE
+        );
+        assert!(compiled_dir.join(crate::extension_compat::COMPAT_STAMP_FILE).is_file());
+
+        // Side-panel-only extension page fallback
+        let sp_dir = g.0.join("sp-ext");
+        std::fs::create_dir_all(&sp_dir).unwrap();
+        std::fs::write(
+            sp_dir.join("manifest.json"),
+            br#"{"manifest_version":3,"name":"SP","version":"1.0","side_panel":{"default_path":"panel.html"}}"#,
+        )
+        .unwrap();
+        std::fs::write(sp_dir.join("panel.html"), b"<html>panel</html>").unwrap();
+        assert_eq!(extension_page(&sp_dir, false).as_deref(), Some("panel.html"));
+    }
+
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
@@ -1052,7 +1109,7 @@ mod tests {
         assert!(!g.0.join("extensions").join("escape.txt").exists());
 
         // MV2 reddedilmeli
-        let mv2_zip = build_zip(&[("manifest.json", br#"{"manifest_version":2,"name":"Old","version":"1.0"}"#)]);
+        let mv2_zip = build_zip(&[("manifest.json", br#"{"manifest_version":2,"name":"Old","version":"1.0","permissions":["webRequest","webRequestBlocking"]}"#)]);
         assert!(extract_extension_zip_safely(&mv2_zip, &g.0.join("extensions").join("cws-mv2"), "mv2").is_err());
     }
 
