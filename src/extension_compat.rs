@@ -198,6 +198,296 @@ pub fn extract_verified_crx_public_key_b64(
     }
 }
 
+fn is_host_match_pattern(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    trimmed == "<all_urls>"
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("*://")
+        || trimmed.starts_with("ws://")
+        || trimmed.starts_with("wss://")
+        || trimmed.starts_with("file://")
+}
+
+fn manifest_has_permission(manifest: &serde_json::Value, perm: &str) -> bool {
+    for key in ["permissions", "optional_permissions"] {
+        if let Some(arr) = manifest.get(key).and_then(|v| v.as_array()) {
+            if arr.iter().any(|v| v.as_str() == Some(perm)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Manifest'i statik olarak inceleyip uyumluluk düzeyini, WebView2 uyarılarını ve
+/// derlemeyi engelleyen uyumsuz MV2 kalıplarını döndürür.
+pub fn inspect_manifest_compatibility(
+    manifest: &serde_json::Value,
+) -> (CompatTier, Vec<String>, Vec<String>) {
+    let mv = manifest
+        .get("manifest_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let mut warnings = Vec::new();
+    let mut blockers = Vec::new();
+
+    match mv {
+        3 => {}
+        2 => {
+            if manifest_has_permission(manifest, "webRequestBlocking") {
+                blockers.push(
+                    "MV2 webRequestBlocking izni WebView2/MV3 ortamında otomatik dönüştürülemez."
+                        .to_string(),
+                );
+            }
+            if manifest
+                .pointer("/background/page")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                blockers.push(
+                    "MV2 HTML arka plan sayfası (background.page) Service Worker'a otomatik çevrilemez."
+                        .to_string(),
+                );
+            }
+            if let Some(csp) = manifest
+                .get("content_security_policy")
+                .and_then(|v| v.as_str())
+            {
+                let lc = csp.to_ascii_lowercase();
+                if lc.contains("unsafe-eval") || lc.contains("http://") || lc.contains("https://") {
+                    blockers.push(
+                        "MV2 CSP politikası unsafe-eval veya uzak betik kaynağı içerdiğinden MV3 güvenlik kurallarına uymuyor."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        other => {
+            blockers.push(format!("Desteklenmeyen manifest_version: {other}"));
+        }
+    }
+
+    if manifest_has_permission(manifest, "sidePanel") || manifest.get("side_panel").is_some() {
+        warnings.push(
+            "sidePanel: WebView2 yerleşik yan paneli yoktur; OxiBrowser pencere/popup yedek modu kullanılır."
+                .to_string(),
+        );
+    }
+    if manifest_has_permission(manifest, "tabCapture") {
+        warnings.push(
+            "tabCapture: Sekme ses/görüntü yakalama WebView2 izin ve pencere odak durumuna bağlıdır."
+                .to_string(),
+        );
+    }
+    if manifest_has_permission(manifest, "identity") {
+        warnings.push(
+            "identity: Chrome OAuth oturum akışı WebView2 profilinde ek yönlendirme gerektirebilir."
+                .to_string(),
+        );
+    }
+    if manifest_has_permission(manifest, "nativeMessaging") {
+        warnings.push(
+            "nativeMessaging: Harici yerel yardımcı uygulama kayıtlı değilse çalışmaz.".to_string(),
+        );
+    }
+    if manifest.get("chrome_url_overrides").is_some() {
+        warnings.push(
+            "chrome_url_overrides: Yeni sekme geçersiz kılmaları OxiBrowser başlangıç sayfasıyla sınırlıdır."
+                .to_string(),
+        );
+    }
+
+    let tier = if !blockers.is_empty() {
+        CompatTier::Incompatible
+    } else if !warnings.is_empty() {
+        CompatTier::Partial
+    } else if mv == 2 {
+        CompatTier::Adapted
+    } else {
+        CompatTier::Native
+    };
+
+    (tier, warnings, blockers)
+}
+
+fn normalize_leading_slash(obj: &mut serde_json::Value, pointer: &str) -> bool {
+    let Some(slot) = obj.pointer_mut(pointer) else {
+        return false;
+    };
+    let Some(raw) = slot.as_str() else {
+        return false;
+    };
+    let trimmed = raw.trim().trim_start_matches("./").trim_start_matches('/');
+    if trimmed != raw && !trimmed.is_empty() {
+        *slot = serde_json::Value::String(trimmed.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+/// Manifest'i WebView2 için dönüştürür.
+/// Dönüş: `(derlenmiş_manifest, uygulanan_yamalar, mv2_arkaplan_betikleri, side_panel_yolu)`
+pub fn transform_manifest_for_webview2(
+    manifest: &serde_json::Value,
+    verified_key_b64: Option<&str>,
+) -> Result<
+    (
+        serde_json::Value,
+        Vec<String>,
+        Option<Vec<String>>,
+        Option<String>,
+    ),
+    String,
+> {
+    let (_tier, _warnings, blockers) = inspect_manifest_compatibility(manifest);
+    if !blockers.is_empty() {
+        return Err(blockers.join(" "));
+    }
+
+    let mut out = manifest.clone();
+    let Some(root) = out.as_object_mut() else {
+        return Err("manifest.json kök nesnesi geçersiz".to_string());
+    };
+    let mut patches = Vec::new();
+    let mut mv2_scripts: Option<Vec<String>> = None;
+
+    if root.remove("update_url").is_some() {
+        patches.push("strip_update_url".to_string());
+    }
+
+    if let Some(key) = verified_key_b64.filter(|k| !k.trim().is_empty()) {
+        if !root.contains_key("key") {
+            root.insert(
+                "key".to_string(),
+                serde_json::Value::String(key.to_string()),
+            );
+            patches.push("inject_deterministic_key".to_string());
+        }
+    }
+
+    let mv = root
+        .get("manifest_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if mv == 2 {
+        root.insert("manifest_version".to_string(), serde_json::json!(3));
+        patches.push("mv2_to_mv3".to_string());
+
+        if !root.contains_key("action") {
+            if let Some(ba) = root
+                .remove("browser_action")
+                .or_else(|| root.remove("page_action"))
+            {
+                root.insert("action".to_string(), ba);
+                patches.push("mv2_action_migrated".to_string());
+            }
+        } else {
+            root.remove("browser_action");
+            root.remove("page_action");
+        }
+
+        if let Some(perms_val) = root.get_mut("permissions") {
+            if let Some(arr) = perms_val.as_array() {
+                let mut api_perms = Vec::new();
+                let mut host_perms = Vec::new();
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        if is_host_match_pattern(s) {
+                            host_perms.push(serde_json::Value::String(s.to_string()));
+                        } else {
+                            api_perms.push(serde_json::Value::String(s.to_string()));
+                        }
+                    }
+                }
+                *perms_val = serde_json::Value::Array(api_perms);
+                if !host_perms.is_empty() {
+                    let existing = root
+                        .entry("host_permissions".to_string())
+                        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                    if let Some(dest) = existing.as_array_mut() {
+                        for hp in host_perms {
+                            if !dest.contains(&hp) {
+                                dest.push(hp);
+                            }
+                        }
+                    }
+                    patches.push("mv2_host_permissions_split".to_string());
+                }
+            }
+        }
+
+        if let Some(war_val) = root.get_mut("web_accessible_resources") {
+            if let Some(arr) = war_val.as_array() {
+                if !arr.is_empty() && arr.iter().all(|v| v.is_string()) {
+                    let resources = arr.clone();
+                    *war_val = serde_json::json!([{
+                        "resources": resources,
+                        "matches": ["<all_urls>"]
+                    }]);
+                    patches.push("mv2_web_accessible_resources".to_string());
+                }
+            }
+        }
+
+        if let Some(csp_str) = root
+            .get("content_security_policy")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        {
+            root.insert(
+                "content_security_policy".to_string(),
+                serde_json::json!({ "extension_pages": csp_str }),
+            );
+            patches.push("mv2_csp_object".to_string());
+        }
+
+        if let Some(scripts) = root
+            .get("background")
+            .and_then(|b| b.get("scripts"))
+            .and_then(|s| s.as_array())
+        {
+            let collected: Vec<String> = scripts
+                .iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(|s| s.trim().trim_start_matches('/').to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !collected.is_empty() {
+                root.insert(
+                    "background".to_string(),
+                    serde_json::json!({ "service_worker": COMPAT_MV2_SW_FILE }),
+                );
+                mv2_scripts = Some(collected);
+                patches.push("mv2_bg_scripts_to_sw".to_string());
+            }
+        }
+    }
+
+    for ptr in [
+        "/action/default_popup",
+        "/options_ui/page",
+        "/options_page",
+        "/side_panel/default_path",
+        "/background/service_worker",
+    ] {
+        if normalize_leading_slash(&mut out, ptr) {
+            patches.push(format!("normalize:{ptr}"));
+        }
+    }
+
+    let side_panel_path = out
+        .pointer("/side_panel/default_path")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+
+    Ok((out, patches, mv2_scripts, side_panel_path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,5 +576,104 @@ mod tests {
             &id_a
         )
         .is_none());
+    }
+    #[test]
+    fn transforms_mv3_manifest_strips_update_url_and_injects_verified_key() {
+        let raw = serde_json::json!({
+            "manifest_version": 3,
+            "name": "Volume Master",
+            "version": "2.4.0",
+            "update_url": "https://clients2.google.com/service/update2/crx",
+            "action": { "default_popup": "/html/popup.html" },
+            "side_panel": { "default_path": "/side.html" },
+            "permissions": ["activeTab", "tabCapture", "sidePanel", "storage"]
+        });
+
+        let (tier, warnings, blockers) = inspect_manifest_compatibility(&raw);
+        assert_eq!(tier, CompatTier::Partial);
+        assert!(blockers.is_empty());
+        assert!(warnings.iter().any(|w| w.contains("sidePanel")));
+        assert!(warnings.iter().any(|w| w.contains("tabCapture")));
+
+        let (compiled, patches, mv2_scripts, side_panel) =
+            transform_manifest_for_webview2(&raw, Some("BASE64_KEY_DATA")).unwrap();
+        assert!(compiled.get("update_url").is_none());
+        assert_eq!(
+            compiled.get("key").and_then(|v| v.as_str()),
+            Some("BASE64_KEY_DATA")
+        );
+        assert_eq!(
+            compiled
+                .pointer("/action/default_popup")
+                .and_then(|v| v.as_str()),
+            Some("html/popup.html")
+        );
+        assert_eq!(side_panel.as_deref(), Some("side.html"));
+        assert!(mv2_scripts.is_none());
+        assert!(patches.iter().any(|p| p == "strip_update_url"));
+        assert!(patches.iter().any(|p| p == "inject_deterministic_key"));
+    }
+
+    #[test]
+    fn compiles_safe_mv2_subset_to_mv3_and_blocks_incompatible_mv2() {
+        let safe_mv2 = serde_json::json!({
+            "manifest_version": 2,
+            "name": "Simple Helper",
+            "version": "1.2.0",
+            "browser_action": { "default_popup": "popup.html", "default_title": "Help" },
+            "background": { "scripts": ["bg1.js", "bg2.js"], "persistent": false },
+            "permissions": ["storage", "tabs", "https://*.example.com/*", "<all_urls>"],
+            "web_accessible_resources": ["img/logo.png", "inject.css"],
+            "content_security_policy": "script-src 'self'; object-src 'self'"
+        });
+
+        let (tier, _warnings, blockers) = inspect_manifest_compatibility(&safe_mv2);
+        assert_eq!(tier, CompatTier::Adapted);
+        assert!(blockers.is_empty());
+
+        let (compiled, patches, mv2_scripts, _) =
+            transform_manifest_for_webview2(&safe_mv2, None).unwrap();
+        assert_eq!(compiled["manifest_version"], 3);
+        assert!(compiled.get("browser_action").is_none());
+        assert_eq!(compiled["action"]["default_popup"], "popup.html");
+        assert_eq!(compiled["background"]["service_worker"], COMPAT_MV2_SW_FILE);
+        assert_eq!(
+            mv2_scripts.unwrap(),
+            vec!["bg1.js".to_string(), "bg2.js".to_string()]
+        );
+        assert_eq!(
+            compiled["permissions"],
+            serde_json::json!(["storage", "tabs"])
+        );
+        assert_eq!(
+            compiled["host_permissions"],
+            serde_json::json!(["https://*.example.com/*", "<all_urls>"])
+        );
+        assert_eq!(
+            compiled["web_accessible_resources"],
+            serde_json::json!([{
+                "resources": ["img/logo.png", "inject.css"],
+                "matches": ["<all_urls>"]
+            }])
+        );
+        assert_eq!(
+            compiled["content_security_policy"]["extension_pages"],
+            "script-src 'self'; object-src 'self'"
+        );
+        assert!(patches.iter().any(|p| p == "mv2_to_mv3"));
+
+        // Hard-incompatible MV2: webRequestBlocking, background.page, unsafe-eval
+        let bad_mv2 = serde_json::json!({
+            "manifest_version": 2,
+            "name": "Legacy Blocker",
+            "version": "1.0.0",
+            "background": { "page": "bg.html" },
+            "permissions": ["webRequest", "webRequestBlocking", "<all_urls>"],
+            "content_security_policy": "script-src 'self' 'unsafe-eval'; object-src 'self'"
+        });
+        let (bad_tier, _, bad_blockers) = inspect_manifest_compatibility(&bad_mv2);
+        assert_eq!(bad_tier, CompatTier::Incompatible);
+        assert!(bad_blockers.len() >= 3);
+        assert!(transform_manifest_for_webview2(&bad_mv2, None).is_err());
     }
 }
