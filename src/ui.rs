@@ -36,6 +36,10 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes};
 use wry::dpi::{LogicalPosition as WryLogicalPosition, LogicalSize as WryLogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect as WryRect, WebView, WebViewBuilder};
 
+#[cfg(windows)]
+#[path = "extension_ui.rs"]
+mod extension_ui;
+
 const TAB_STRIP_HEIGHT: f32 = 40.0;
 const TOOLBAR_HEIGHT: f32 = 46.0;
 const CHROME_HEIGHT: f32 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + 1.0;
@@ -45,6 +49,48 @@ const RESIZE_BORDER: f32 = 6.0;
 const SCROLLBAR_WIDTH: f32 = 8.0;
 const SCROLL_EASE_SECONDS: f32 = 0.10;
 const MAX_VAULT_COPY_BYTES: usize = 8192;
+const MAX_TOOLBAR_EXTENSIONS: usize = 8;
+const EXT_ICON_SLOT_W: f32 = 30.0;
+const EXT_ICON_BTN_SIZE: f32 = 28.0;
+const EXT_ICON_DRAW_SIZE: f32 = 18.0;
+
+fn visible_toolbar_ext_count(logical_width: f32, total: usize) -> usize {
+    let avail = (logical_width - 126.0 - (194.0 + 140.0)).max(0.0);
+    let max_fit = if avail < EXT_ICON_SLOT_W + 6.0 {
+        0
+    } else {
+        ((avail - 6.0) / EXT_ICON_SLOT_W).floor() as usize
+    };
+    total.min(MAX_TOOLBAR_EXTENSIONS).min(max_fit)
+}
+
+fn toolbar_extensions_reserved_width(logical_width: f32, total: usize) -> f32 {
+    let visible = visible_toolbar_ext_count(logical_width, total);
+    if visible == 0 {
+        0.0
+    } else {
+        visible as f32 * EXT_ICON_SLOT_W + 6.0
+    }
+}
+
+fn url_bar_right_edge(logical_width: f32, ext_count: usize) -> f32 {
+    let reserved = toolbar_extensions_reserved_width(logical_width, ext_count);
+    (logical_width - 126.0 - reserved).max(194.0 + 100.0)
+}
+
+fn extension_btn_rect(logical_width: f32, visible_count: usize, idx: usize) -> (f32, f32, f32, f32) {
+    let right_anchor = logical_width - 120.0;
+    let x = right_anchor - (visible_count - idx) as f32 * EXT_ICON_SLOT_W;
+    (x, TAB_STRIP_HEIGHT + 9.0, EXT_ICON_BTN_SIZE, EXT_ICON_BTN_SIZE)
+}
+
+fn extension_hit(width: f32, count: usize, mx: f32, my: f32) -> Option<usize> {
+    let visible = visible_toolbar_ext_count(width, count);
+    (0..visible).find(|&i| {
+        let (x, y, w, h) = extension_btn_rect(width, visible, i);
+        (x..x + w).contains(&mx) && (y..y + h).contains(&my)
+    })
+}
 
 // Chrome hit region IDs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,6 +105,7 @@ enum ChromeHit {
     Bookmark,
     NewTab,
     CloseTab(usize),
+    Extension(usize),
     Vault,
     Profile,
     Menu,
@@ -176,6 +223,8 @@ impl BrowserUI {
             launch_hw_args,
             web_context,
             active_extensions_dir,
+            #[cfg(windows)]
+            extension_ui: extension_ui::ExtensionUi::default(),
             ubol_install_running,
             pending_ubol_result,
             cws_installs_in_flight: HashSet::new(),
@@ -246,6 +295,7 @@ impl BrowserUI {
             pending_favicon_results: Arc::new(Mutex::new(Vec::new())),
             pending_favicon_hosts: HashSet::new(),
             favicon_cache: FaviconCache::new(),
+            ext_icon_cache: HashMap::new(),
             pending_media_audio: Arc::new(Mutex::new(Vec::new())),
             last_applied_dark_mode: None,
             tab_groups: TabGroupRegistry::default(),
@@ -309,6 +359,8 @@ struct BrowserApp {
     launch_hw_args: String,
     web_context: wry::WebContext,
     active_extensions_dir: Option<PathBuf>,
+    #[cfg(windows)]
+    extension_ui: extension_ui::ExtensionUi,
     ubol_install_running: bool,
     pending_ubol_result: Arc<Mutex<Option<Result<crate::adblock::UbolMetadata, String>>>>,
     cws_installs_in_flight: HashSet<String>,
@@ -380,6 +432,7 @@ struct BrowserApp {
     pending_favicon_results: Arc<Mutex<Vec<(u32, String, Option<Arc<Pixmap>>)>>>,
     pending_favicon_hosts: HashSet<String>,
     favicon_cache: FaviconCache,
+    ext_icon_cache: HashMap<PathBuf, Option<Arc<Pixmap>>>,
     pending_media_audio: Arc<Mutex<Vec<(u32, bool)>>>,
     last_applied_dark_mode: Option<bool>,
     tab_groups: TabGroupRegistry,
@@ -555,6 +608,12 @@ struct BrowserIpcMessage {
 }
 
 #[derive(Clone)]
+struct ToolbarExtensionInfo {
+    name: String,
+    path: PathBuf,
+}
+
+#[derive(Clone)]
 struct ChromeSnapshot {
     title: String,
     url: String,
@@ -578,6 +637,7 @@ struct ChromeSnapshot {
     vault_state: crate::vault_locker::VaultLockState,
     bookmarks_bar_open: bool,
     bookmarks: Vec<crate::browser::Bookmark>,
+    toolbar_extensions: Vec<ToolbarExtensionInfo>,
     is_maximized: bool,
     theme_mode: crate::theme::ThemeMode,
     vertical_tabs: bool,
@@ -766,6 +826,15 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
         window_id: winit::window::WindowId,
         event: WindowEvent,
     ) {
+        #[cfg(windows)]
+        if let Some((_, popup)) = &self.extension_ui.popup {
+            if popup.id() == window_id {
+                if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+                    self.extension_ui.popup = None;
+                }
+                return;
+            }
+        }
         if self.menu_window.as_ref().map(|w| w.id()) == Some(window_id) {
             self.handle_menu_window_event(event_loop, event);
             return;
@@ -881,7 +950,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 }
 
                 // Update tab hover & snapshot bookmarks
-                let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags) = {
+                let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, ext_count) = {
                     let browser = self.lock_browser();
                     (
                         browser.tabs.len(),
@@ -904,6 +973,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                         browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
                         browser.active_tab_id(),
                         browser.tabs.iter().map(|t| t.audible || t.muted).collect::<Vec<_>>(),
+                        browser.profile.data.extensions.iter().filter(|e| e.enabled).take(MAX_TOOLBAR_EXTENSIONS).count(),
                     )
                 };
                 let layout = ChromeLayerLayout::compute(
@@ -1021,6 +1091,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                     active_idx,
                     self.find_bar.open,
                     layout.find_bar_y,
+                    ext_count,
                 );
                 if vertical_tabs && matches!(hit, Some(ChromeHit::NewTab | ChromeHit::CloseTab(_))) {
                     hit = None;
@@ -1168,6 +1239,22 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 self.smooth_scroll_by(-scroll_delta);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                #[cfg(windows)]
+                if state == ElementState::Pressed {
+                    self.extension_ui.popup = None;
+                }
+                #[cfg(windows)]
+                if button == MouseButton::Right && state == ElementState::Pressed {
+                    let scale = self.scale_factor as f32;
+                    let Some(window) = self.window.as_ref() else { return };
+                    let width = window.inner_size().width as f32 / scale;
+                    let count = self.lock_browser().profile.data.extensions.iter().filter(|e| e.enabled).count();
+                    let pos = self.cursor_pos.to_logical::<f32>(self.scale_factor);
+                    if let Some(i) = extension_hit(width, count, pos.x, pos.y) {
+                        self.open_extension(event_loop, i, true);
+                    }
+                    return;
+                }
                 // Orta-tık ile sekme kapatma (yatay ve dikey kenar çubuğu)
                 if button == MouseButton::Middle && state == ElementState::Pressed {
                     let scale = self.scale_factor as f32;
@@ -1244,7 +1331,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                         }
                         return;
                     }
-                    let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags) = {
+                    let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, ext_count) = {
                         let browser = self.lock_browser();
                         (
                             browser.tabs.len(),
@@ -1267,6 +1354,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                             browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
                             browser.active_tab_id(),
                             browser.tabs.iter().map(|t| t.audible || t.muted).collect::<Vec<_>>(),
+                            browser.profile.data.extensions.iter().filter(|e| e.enabled).take(MAX_TOOLBAR_EXTENSIONS).count(),
                         )
                     };
                     let layout = ChromeLayerLayout::compute(
@@ -1368,6 +1456,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                             active_idx,
                             self.find_bar.open,
                             layout.find_bar_y,
+                            ext_count,
                         )
                     });
                     if vertical_tabs && matches!(hit, Some(ChromeHit::NewTab | ChromeHit::CloseTab(_))) {
@@ -1459,6 +1548,12 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                             if let Some(id) = target_id {
                                 self.close_tab(id);
                             }
+                        }
+                        Some(ChromeHit::Extension(index)) => {
+                            #[cfg(windows)]
+                            self.open_extension(event_loop, index, false);
+                            #[cfg(not(windows))]
+                            self.create_tab("about:extensions");
                         }
                         Some(ChromeHit::Vault) => {
                             self.navigate_active("about:vault");
@@ -2090,7 +2185,16 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
         self.drain_pending_copy_texts();
         self.drain_pending_favicon_events();
         self.drain_pending_media_audio();
+        #[cfg(windows)]
+        self.drain_store_requests();
         self.poll_ubol_background_tasks();
+        if self.cws_installs_in_flight.is_empty() {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+        } else {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_millis(100),
+            ));
+        }
         let write_failed = self.lock_browser().profile.last_write_error().is_some();
         if write_failed && !self.profile_error_shown {
             self.show_profile_error();
@@ -2240,7 +2344,7 @@ impl BrowserApp {
         let toolbar_y = TAB_STRIP_HEIGHT as f64;
         let lw = logical_width as f64;
         let url_x = 194.0_f64;
-        let url_right = (lw - 126.0).max(url_x + 100.0);
+        let url_right = url_bar_right_edge(logical_width, chrome.toolbar_extensions.len()) as f64;
         let (slots, plus_x) =
             tab_drag::compute_tab_slots(chrome.tabs.len(), logical_width, CAPTION_AREA_WIDTH + 44.0);
         let mut tabs = Vec::new();
@@ -2558,7 +2662,16 @@ impl BrowserApp {
             if count_changed {
                 if let Some(ref w) = self.omnibox_window {
                     let h = omnibox::omnibox_height(self.omnibox_suggestions.len());
-                    let width_logical = (self.window_width - 194.0 - 126.0).max(200.0);
+                    let ext_count = self
+                        .lock_browser()
+                        .profile
+                        .data
+                        .extensions
+                        .iter()
+                        .filter(|e| e.enabled)
+                        .take(MAX_TOOLBAR_EXTENSIONS)
+                        .count();
+                    let width_logical = (url_bar_right_edge(self.window_width, ext_count) - 194.0).max(200.0);
                     let _ = w.request_inner_size(LogicalSize::new(width_logical, h));
                 }
             }
@@ -2583,7 +2696,16 @@ impl BrowserApp {
             .unwrap_or(PhysicalPosition::new(100, 50));
         let main_size = main_window.inner_size();
         let logical_w = main_size.width as f64 / scale;
-        let popup_w = (logical_w - 194.0 - 126.0).max(200.0);
+        let ext_count = self
+            .lock_browser()
+            .profile
+            .data
+            .extensions
+            .iter()
+            .filter(|e| e.enabled)
+            .take(MAX_TOOLBAR_EXTENSIONS)
+            .count();
+        let popup_w = (url_bar_right_edge(logical_w as f32, ext_count) - 194.0).max(200.0) as f64;
         let popup_h = omnibox::omnibox_height(self.omnibox_suggestions.len()) as f64;
         let mut x = main_pos.x + (194.0 * scale).round() as i32;
         let mut y = main_pos.y + ((TAB_STRIP_HEIGHT + 40.0) as f64 * scale).round() as i32;
@@ -3690,6 +3812,8 @@ impl BrowserApp {
     }
 
     fn sync_webviews(&mut self) {
+        #[cfg(windows)]
+        { self.extension_ui.popup = None; }
         let groups = self.lock_browser().tab_groups.clone();
         self.tab_groups = groups;
         let Some(window) = self.window.clone() else {
@@ -3931,7 +4055,8 @@ impl BrowserApp {
 
         let bounds = self.current_webview_bounds();
         let launch_args = self.launch_hw_args.clone();
-        let active_ext_dir = self.active_extensions_dir.clone();
+        #[cfg(windows)]
+        let store_requests = self.extension_ui.requests.clone();
 
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.web_context)
             .with_bounds(bounds)
@@ -3948,6 +4073,14 @@ impl BrowserApp {
                     return;
                 };
                 match message.kind.as_str() {
+                    #[cfg(windows)]
+                    "cws-query" | "cws-install" | "cws-manage" => {
+                        if let Some(id) = crate::extensions::store_listing_id(&source_url) {
+                            if let Ok(mut queue) = store_requests.lock() {
+                                queue.insert(tab_id, (id, message.kind));
+                            }
+                        }
+                    }
                     "password-submit" => {
                         if let (Some(username), Some(password)) =
                             (message.username, message.password)
@@ -4221,11 +4354,9 @@ impl BrowserApp {
                 if let Some(ext_id) =
                     crate::extensions::extract_cws_extension_id_from_download_url(&url)
                 {
-                    if !incognito {
-                        if let Ok(mut browser) = browser_for_download_started.lock() {
-                            browser.queue_cws_extension_install(ext_id);
-                        }
-                    }
+                    // Only the store listing and the internal installer may initiate installs.
+                    // A redirected download from an unrelated site is not user consent.
+                    log::debug!("WebView CRX indirmesi durduruldu: {ext_id}");
                     return false;
                 }
                 let downloads_dir = browser_for_download_started
@@ -4246,6 +4377,9 @@ impl BrowserApp {
                 true
             })
             .with_download_completed_handler(move |url, path, success| {
+                if crate::extensions::extract_cws_extension_id_from_download_url(&url).is_some() {
+                    return;
+                }
                 if let Ok(mut browser) = browser_for_download_finished.lock() {
                     browser.record_download_finished_for_tab(tab_id, url, path, success);
                 }
@@ -4262,14 +4396,15 @@ impl BrowserApp {
             builder = builder
                 .with_additional_browser_args(launch_args)
                 .with_browser_extensions_enabled(true);
-            if let Some(ext_dir) = active_ext_dir {
-                builder = builder.with_extensions_path(ext_dir);
-            }
         }
 
         let view = builder
             .build_as_child(window.as_ref())
             .map_err(|err| err.to_string())?;
+        #[cfg(windows)]
+        if !incognito && !self.extension_ui.initialized {
+            self.extension_ui.sync(&view, self.active_extensions_dir.as_deref());
+        }
         #[cfg(windows)]
         crate::site_security::install_permission_handler(&view, Arc::downgrade(&self.ui), incognito)
             .map_err(|err| format!("WebView2 izin işleyicisi kurulamadı: {err}"))?;
@@ -4407,6 +4542,8 @@ impl BrowserApp {
         };
         if let Some(dir) = synced_ext_dir {
             self.active_extensions_dir = dir;
+            #[cfg(windows)]
+            self.sync_runtime_extensions();
         }
 
         self.sync_webviews();
@@ -4867,6 +5004,8 @@ impl BrowserApp {
 
     fn drain_pending_webview_focus(&mut self) {
         let Some(id) = self.pending_webview_focus.lock().ok().and_then(|mut f| f.take()) else { return; };
+        #[cfg(windows)]
+        { self.extension_ui.popup = None; }
         if !self.webviews.contains_key(&id) { return; }
         let active = self.lock_browser().active_tab_id();
         if active != Some(id) {
@@ -5352,6 +5491,8 @@ impl BrowserApp {
             };
             if let Some(dir) = new_active_dir {
                 self.active_extensions_dir = dir;
+                #[cfg(windows)]
+                self.sync_runtime_extensions();
             }
             if let Some((Some(tab_id), target)) = refresh_target {
                 if let Some(wv) = self.webviews.get(&tab_id) {
@@ -5369,11 +5510,13 @@ impl BrowserApp {
             if !self.cws_installs_in_flight.insert(ext_id.clone()) {
                 continue;
             }
+            #[cfg(windows)]
+            self.update_store_pages(None);
             self.request_redraw();
             let p_dir = cws_profile_dir.clone();
             let slot = self.pending_cws_install_results.clone();
             let ext_id_for_thread = ext_id.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("oxibrowser-cws-install".to_string())
                 .spawn(move || {
                     let res =
@@ -5381,7 +5524,10 @@ impl BrowserApp {
                     if let Ok(mut guard) = slot.lock() {
                         guard.push((ext_id_for_thread, res));
                     }
-                });
+                })
+            {
+                self.pending_cws_install_results.lock().unwrap().push((ext_id, Err(err.to_string())));
+            }
         }
 
         let cws_results: Vec<(String, Result<crate::extensions::InstalledExtension, String>)> =
@@ -5391,11 +5537,15 @@ impl BrowserApp {
             };
         for (ext_id, res) in cws_results {
             self.cws_installs_in_flight.remove(&ext_id);
-            let (new_active_dir, refresh_target) = {
+            #[cfg(windows)]
+            if let Err(err) = &res {
+                self.update_store_pages(Some((&ext_id, err)));
+            }
+            let new_active_dir = {
                 let mut browser = self.lock_browser();
                 let profile_dir = browser.profile_dir();
                 let ubol_enabled = browser.profile.data.settings.adblock_ubol_enabled;
-                let updated_dir = match res {
+                match res {
                     Ok(ext) => {
                         browser.record_extension_installed(ext.name, ext.dir, &ext.version);
                         Some(crate::extensions::sync_all_active_extensions(
@@ -5408,24 +5558,22 @@ impl BrowserApp {
                         browser.status_message = format!("Uzantı kurulamadı ({ext_id}): {err}");
                         None
                     }
-                };
-                let active_url = browser.active_tab().map(|t| t.url.clone());
-                let tgt = if active_url.as_deref() == Some("about:extensions") {
-                    Some((
-                        browser.active_tab_id(),
-                        browser.navigation_target_for_url("about:extensions"),
-                    ))
-                } else {
-                    None
-                };
-                (updated_dir, tgt)
+                }
             };
             if let Some(dir) = new_active_dir {
                 self.active_extensions_dir = dir;
+                #[cfg(windows)]
+                self.sync_runtime_extensions();
             }
-            if let Some((Some(tab_id), target)) = refresh_target {
-                if let Some(wv) = self.webviews.get(&tab_id) {
-                    apply_navigation_target(wv, target);
+            let targets = {
+                let browser = self.lock_browser();
+                browser.tabs.iter().filter(|tab| tab.url == "about:extensions")
+                    .map(|tab| (tab.id, browser.navigation_target_for_url(&tab.url)))
+                    .collect::<Vec<_>>()
+            };
+            for (tab_id, target) in targets {
+                if let Some(view) = self.webviews.get(&tab_id) {
+                    apply_navigation_target(view, target);
                 }
             }
             self.request_redraw();
@@ -5636,6 +5784,22 @@ impl BrowserApp {
             })
             .collect();
 
+        let ext_icons: Vec<Option<Arc<Pixmap>>> = chrome
+            .toolbar_extensions
+            .iter()
+            .map(|ext| {
+                self.ext_icon_cache
+                    .entry(ext.path.clone())
+                    .or_insert_with(|| crate::extensions::load_extension_icon_pixmap(&ext.path))
+                    .clone()
+            })
+            .collect();
+        if self.ext_icon_cache.len() > chrome.toolbar_extensions.len().saturating_add(16) {
+            let keep: HashSet<&PathBuf> =
+                chrome.toolbar_extensions.iter().map(|e| &e.path).collect();
+            self.ext_icon_cache.retain(|k, _| keep.contains(k));
+        }
+
         let has_active_webview = self.active_webview().is_some();
         let active_tab_id = self.lock_browser().active_tab_id();
         let has_page_pixmap = page_pixmap.is_some();
@@ -5724,6 +5888,7 @@ impl BrowserApp {
                 width,
                 &chrome,
                 &tab_favicons,
+                &ext_icons,
                 &self.tab_groups,
                 self.hovered_tab_index,
                 self.hovered_close_tab,
@@ -5961,6 +6126,18 @@ impl ChromeSnapshot {
             } else {
                 Vec::new()
             },
+            toolbar_extensions: browser
+                .profile
+                .data
+                .extensions
+                .iter()
+                .filter(|e| e.enabled)
+                .take(MAX_TOOLBAR_EXTENSIONS)
+                .map(|e| ToolbarExtensionInfo {
+                    name: e.name.clone(),
+                    path: e.path.clone(),
+                })
+                .collect(),
             is_maximized: false,
             theme_mode: browser.profile.data.settings.theme_mode,
             vertical_tabs: browser.profile.data.settings.vertical_tabs,
@@ -6356,6 +6533,8 @@ pub fn build_tab_init_script(
         password_capture_script().to_string(),
         shortcut_forwarder_script().to_string(),
     ];
+    #[cfg(windows)]
+    parts.push(include_str!("extension_store.js").to_owned());
     if adblock_enabled {
         parts.push(crate::adblock::cosmetic_adblock_script().to_string());
     }
@@ -6722,6 +6901,7 @@ fn draw_chrome_shell(
     width: u32,
     chrome: &ChromeSnapshot,
     tab_favicons: &[Option<Arc<Pixmap>>],
+    ext_icons: &[Option<Arc<Pixmap>>],
     tab_groups: &TabGroupRegistry,
     hovered_tab_index: Option<usize>,
     hovered_close_tab: Option<usize>,
@@ -6754,7 +6934,7 @@ fn draw_chrome_shell(
         logical_width,
         palette,
     );
-    draw_toolbar(pixmap, width, chrome, hovered_toolbar_btn, scale, logical_width, palette);
+    draw_toolbar(pixmap, width, chrome, ext_icons, hovered_toolbar_btn, scale, logical_width, palette);
     crate::render::fill_solid_rect(
         pixmap,
         0.0,
@@ -7372,10 +7552,12 @@ fn draw_split_divider(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_toolbar(
     pixmap: &mut Pixmap,
     width: f32,
     chrome: &ChromeSnapshot,
+    ext_icons: &[Option<Arc<Pixmap>>],
     hovered_toolbar_btn: Option<ChromeHit>,
     scale: f32,
     logical_width: f32,
@@ -7429,7 +7611,8 @@ fn draw_toolbar(
 
     // URL bar (Chrome Refresh pill)
     let address_x = 194.0 * scale;
-    let address_w = (logical_width - 194.0 - 126.0).max(140.0) * scale;
+    let url_right_logical = url_bar_right_edge(logical_width, chrome.toolbar_extensions.len());
+    let address_w = (url_right_logical - 194.0).max(140.0) * scale;
     let url_y = y + 7.0 * scale;
     let url_h = 32.0 * scale;
     let url_r = 16.0 * scale;
@@ -7605,6 +7788,62 @@ fn draw_toolbar(
         18.0 * scale,
         star_color,
     );
+
+    // Installed & enabled extension logos (left of Vault button)
+    let visible_exts = visible_toolbar_ext_count(logical_width, chrome.toolbar_extensions.len());
+    for idx in 0..visible_exts {
+        let (bx, by, bw, bh) = extension_btn_rect(logical_width, visible_exts, idx);
+        let btn_x = bx * scale;
+        let btn_y_ext = by * scale;
+        let btn_w = bw * scale;
+        let btn_h = bh * scale;
+        if hovered_toolbar_btn == Some(ChromeHit::Extension(idx)) {
+            fill_rounded_rect(
+                pixmap,
+                btn_x,
+                btn_y_ext,
+                btn_w,
+                btn_h,
+                (bw * 0.5) * scale,
+                palette.popup_hover_bg,
+            );
+        }
+        let draw_size = EXT_ICON_DRAW_SIZE * scale;
+        let icon_x = btn_x + (btn_w - draw_size) * 0.5;
+        let icon_y = btn_y_ext + (btn_h - draw_size) * 0.5;
+        if let Some(Some(icon_pm)) = ext_icons.get(idx) {
+            let sx = draw_size / icon_pm.width().max(1) as f32;
+            let sy = draw_size / icon_pm.height().max(1) as f32;
+            let paint = tiny_skia::PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bilinear,
+                ..tiny_skia::PixmapPaint::default()
+            };
+            pixmap.draw_pixmap(
+                0,
+                0,
+                icon_pm.as_ref().as_ref(),
+                &paint,
+                tiny_skia::Transform::from_scale(sx, sy).post_translate(icon_x, icon_y),
+                None,
+            );
+        } else {
+            let ext_name = chrome
+                .toolbar_extensions
+                .get(idx)
+                .map(|e| e.name.as_str())
+                .unwrap_or("E");
+            favicon_cache::draw_favicon_or_monogram(
+                pixmap,
+                ext_name,
+                None,
+                icon_x,
+                icon_y,
+                draw_size,
+                chrome.incognito,
+                palette.is_dark,
+            );
+        }
+    }
 
     // Vault button (OxiVault key icon)
     let vault_x = width - 114.0 * scale;
@@ -7921,7 +8160,7 @@ fn is_tab_strip_drag_zone(
         return false;
     }
     !matches!(
-        hit_test_at(mx, my, logical_w, tab_count, active_tab, false, CHROME_HEIGHT),
+        hit_test_at(mx, my, logical_w, tab_count, active_tab, false, CHROME_HEIGHT, 0),
         Some(
             ChromeHit::NewTab
                 | ChromeHit::CloseTab(_)
@@ -7940,6 +8179,7 @@ fn hit_test_tab(mx: f32, my: f32, tab_count: usize, _active_tab: usize, logical_
 }
 
 /// Hit test for chrome UI elements (logical coordinates, layered Find Bar Y)
+#[allow(clippy::too_many_arguments)]
 fn hit_test_at(
     mx: f32,
     my: f32,
@@ -7948,6 +8188,7 @@ fn hit_test_at(
     _active_tab: usize,
     find_bar_open: bool,
     find_bar_y: f32,
+    ext_count: usize,
 ) -> Option<ChromeHit> {
     // Native Windows 11 caption controls (46x40 logical px each, flush to right edge)
     if my >= 0.0 && my < TAB_STRIP_HEIGHT {
@@ -7997,9 +8238,9 @@ fn hit_test_at(
         return Some(ChromeHit::FindToggle);
     }
 
-    // URL bar: x=194..width-126, y=toolbar_y+7..toolbar_y+39
+    // URL bar: x=194..url_right, y=toolbar_y+7..toolbar_y+39
     let url_x = 194.0;
-    let url_right = (logical_width - 126.0).max(url_x + 100.0);
+    let url_right = url_bar_right_edge(logical_width, ext_count);
     // Search action icon inside URL bar, left of bookmark star
     if mx >= url_right - 68.0
         && mx < url_right - 42.0
@@ -8018,6 +8259,11 @@ fn hit_test_at(
     }
     if mx >= url_x && mx < url_right && my >= toolbar_y + 7.0 && my < toolbar_y + 39.0 {
         return Some(ChromeHit::UrlBar);
+    }
+
+    // Extension logo buttons (left of Vault button)
+    if let Some(idx) = extension_hit(logical_width, ext_count, mx, my) {
+        return Some(ChromeHit::Extension(idx));
     }
 
     // Vault: x=width-114..width-86
@@ -8066,6 +8312,35 @@ fn hit_test_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hit_test_matches_toolbar_extensions_and_shifts_url_bar() {
+        let w = 1200.0;
+        let url_right = url_bar_right_edge(w, 2);
+        assert_eq!(url_right, w - 126.0 - 66.0);
+
+        let (e0x, e0y, e0w, e0h) = extension_btn_rect(w, 2, 0);
+        let (e1x, e1y, e1w, e1h) = extension_btn_rect(w, 2, 1);
+        assert_eq!(
+            hit_test_at(e0x + e0w * 0.5, e0y + e0h * 0.5, w, 1, 0, false, CHROME_HEIGHT, 2),
+            Some(ChromeHit::Extension(0))
+        );
+        assert_eq!(
+            hit_test_at(e1x + e1w * 0.5, e1y + e1h * 0.5, w, 1, 0, false, CHROME_HEIGHT, 2),
+            Some(ChromeHit::Extension(1))
+        );
+        assert_eq!(
+            hit_test_at(url_right - 20.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false, CHROME_HEIGHT, 2),
+            Some(ChromeHit::Bookmark)
+        );
+        assert_eq!(
+            hit_test_at(w - 100.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false, CHROME_HEIGHT, 2),
+            Some(ChromeHit::Vault)
+        );
+        // Very narrow window hides overflow extensions so URL bar stays usable
+        assert_eq!(visible_toolbar_ext_count(530.0, 5), 2);
+        assert_eq!(visible_toolbar_ext_count(420.0, 5), 0);
+    }
 
     #[test]
     fn hit_test_matches_toolbar_controls() {
@@ -8439,7 +8714,7 @@ mod tests {
         active_tab: usize,
         find_bar_open: bool,
     ) -> Option<ChromeHit> {
-        hit_test_at(mx, my, logical_width, tab_count, active_tab, find_bar_open, CHROME_HEIGHT)
+        hit_test_at(mx, my, logical_width, tab_count, active_tab, find_bar_open, CHROME_HEIGHT, 0)
     }
 
     #[test]

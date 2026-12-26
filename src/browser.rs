@@ -3327,6 +3327,9 @@ impl Browser {
                 if self.profile.last_write_error().is_some() { "Kaydedilemedi" } else { "Kaydedildi" }
             )),
             "about:extensions" => self.extensions_html(),
+            _ if url.starts_with("about:extensions/") => {
+                self.extension_details_html(&url["about:extensions/".len()..])
+            }
             "about:devtools" => self.devtools_html(),
             "about:welcome" => self.welcome_html(),
             "about:account" | "about:profile" => self.account_html(),
@@ -4669,10 +4672,33 @@ document.addEventListener('click', function (e) {
         self.list_page_html("Sync", "Yerel JSON yedeği · Yer imleri, geçmiş ve normal sekmeler içe aktarılabilir. İndirme kayıtları yalnız dışa aktarılır. Parolalar taşınmaz.", &items)
     }
 
+    fn extension_details_html(&self, id: &str) -> String {
+        let Some((idx, ext)) = self.profile.data.extensions.iter().enumerate().find(|(_, ext)| {
+            crate::extensions::managed_extension_id_from_path(&ext.path).as_deref() == Some(id)
+        }) else {
+            return self.error_page_html("Uzantı bulunamadı", id, "Bu uzantı artık kurulu değil.");
+        };
+        let toggle = if ext.enabled { "Devre dışı bırak" } else { "Etkinleştir" };
+        let mut items = String::new();
+        if let Some((key, name)) = crate::extensions::extension_search_engine(&ext.path) {
+            items.push_str(&format!(
+                r#"<li><strong>Adres çubuğunda arama</strong><small>Geçerli arama motoru: {}</small>
+                <a href="about:set-search-{key}">{name} varsayılan arama motorum olsun</a></li>"#,
+                self.search_engine_label()
+            ));
+        }
+        items.push_str(&format!(
+            r#"<li><a href="about:action/ext-toggle/{idx}">{toggle}</a>
+            <a href="about:action/ext-remove/{idx}">Kaldır</a></li>
+            <li><a href="about:extensions">Tüm uzantıları yönet</a></li>"#
+        ));
+        self.list_page_html(&ext.name, "Uzantı ayarları", &items)
+    }
+
     fn extensions_html(&self) -> String {
         let mut items = String::new();
         items.push_str(&format!(
-            r#"<li><a href="{store}">Chrome Web Store'u aç</a><small>Windows (WebView2): Chrome Web Store'da "Chrome'a ekle" dediğinizde CRX3 paketi otomatik olarak resmi Google sunucusundan indirilir, açılır ve yeni sekmelerde yüklenir. macOS/Linux WKWebView doğrudan kurulumu desteklemez.</small></li>"#,
+            r#"<li><a href="{store}">Chrome Web Mağazası’nı aç</a><small>Windows’ta mağaza sayfasından “OxiBrowser’a ekle”yi seçin. Uzantıyı açmak için araç çubuğundaki simgesine tıklayın. Ayarları için sağ tıklayın.</small></li>"#,
             store = Self::escape_html(&self.profile.data.settings.extension_store_url)
         ));
         items.push_str(
@@ -4690,8 +4716,16 @@ document.addEventListener('click', function (e) {
             } else {
                 ("badge-warn", "Kapalı", "Etkinleştir")
             };
+            let icon_html = crate::extensions::load_extension_icon_data_url(&extension.path)
+                .map(|src| {
+                    format!(
+                        r#"<img src="{src}" alt="" width="20" height="20" style="width:20px;height:20px;border-radius:4px;flex-shrink:0;vertical-align:middle;">"#
+                    )
+                })
+                .unwrap_or_default();
             items.push_str(&format!(
-                r#"<li><strong>{name} <span class="{badge_cls}">{state_label}</span></strong><small>{path}</small><div class="item-actions"><a href="about:action/ext-toggle/{idx}">{toggle_label}</a><a href="about:action/ext-remove/{idx}">Kaldır</a></div></li>"#,
+                r#"<li><strong style="display:inline-flex;align-items:center;gap:8px;">{icon_html}<span>{name}</span> <span class="{badge_cls}">{state_label}</span></strong><small>{path}</small><div class="item-actions"><a href="about:action/ext-toggle/{idx}">{toggle_label}</a><a href="about:action/ext-remove/{idx}">Kaldır</a></div></li>"#,
+                icon_html = icon_html,
                 name = Self::escape_html(&extension.name),
                 badge_cls = badge_cls,
                 state_label = state_label,
@@ -7397,6 +7431,23 @@ mod tests {
         assert!(reloaded.data.settings.vertical_tabs);
         assert_eq!(reloaded.data.settings.theme_mode, crate::theme::ThemeMode::System);
         drop(guard);
+    }
+
+    #[test]
+    fn extension_toolbar_details_offer_search_choice_only_for_selected_provider() {
+        let guard = TempProfileGuard::new("ext-details");
+        let mut browser = Browser::with_profile(ProfileStore::load_from_path(guard.path.clone()));
+        let id = "jhagicoeeifaamcacdeifbjacnbgbeip";
+        let dir = browser.profile_dir().join("extensions").join(format!("cws-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"manifest_version":3,
+            "chrome_settings_overrides":{"search_provider":{"search_url":"https://duckduckgo.com/?q={searchTerms}"}}}"#).unwrap();
+        browser.record_extension_installed("DuckDuckGo Search".into(), dir, "1");
+        let html = browser.about_page_html(&format!("about:extensions/{id}"));
+        assert!(html.contains("DuckDuckGo Search"));
+        assert!(html.contains("about:set-search-duckduckgo"));
+        assert!(html.contains("about:action/ext-toggle/0"));
+        assert!(!browser.about_page_html("about:extensions/missing").contains("ext-toggle/0"));
     }
 
     #[test]
