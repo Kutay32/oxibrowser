@@ -3,6 +3,7 @@
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -13,18 +14,12 @@ pub const COMPAT_SHIM_FILE: &str = "_oxi_compat.js";
 pub const COMPAT_MV2_SW_FILE: &str = "_oxi_mv2_sw.js";
 
 const MAX_CRX_HEADER_BYTES: usize = 1024 * 1024;
-#[allow(dead_code)]
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
-#[allow(dead_code)]
 const MAX_PATCHABLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
-#[allow(dead_code)]
 const MAX_SCAN_JS_FILES: usize = 64;
-#[allow(dead_code)]
 const MAX_SCAN_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
-#[allow(dead_code)]
 const MAX_STAMP_BYTES: u64 = 64 * 1024;
 
-#[allow(dead_code)]
 static COMPAT_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -361,7 +356,7 @@ pub fn transform_manifest_for_webview2(
     }
 
     if let Some(key) = verified_key_b64.filter(|k| !k.trim().is_empty()) {
-        if !root.contains_key("key") {
+        if root.get("key").and_then(|v| v.as_str()) != Some(key) {
             root.insert(
                 "key".to_string(),
                 serde_json::Value::String(key.to_string()),
@@ -645,6 +640,377 @@ pub fn scan_js_shim_needs(
     (needs_popup, needs_sw)
 }
 
+// Never truncate an existing file, even through a case-insensitive hardlink alias.
+fn write_new(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::File::create_new(path)?.write_all(bytes.as_ref())
+}
+
+struct CompatStagingGuard(PathBuf);
+impl Drop for CompatStagingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn normalized_rel_key(rel: &str) -> Option<String> {
+    let clean = rel.split(['?', '#']).next()?.trim().replace('\\', "/");
+    let clean = clean.trim_start_matches("./").trim_start_matches('/');
+    if clean.is_empty()
+        || clean.contains(':')
+        || clean.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || clean.split('/').any(|seg| seg == "..")
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+fn safe_read_extension_file(root: &Path, rel: &str, limit: u64) -> Option<Vec<u8>> {
+    let key = normalized_rel_key(rel)?;
+    let mut path = root.to_path_buf();
+    for seg in key.split('/') {
+        if !seg.is_empty() && seg != "." {
+            path.push(seg);
+        }
+    }
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_file = std::fs::canonicalize(&path).ok()?;
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+    std::fs::read(&canon_file).ok()
+}
+
+fn materialize_tree_hardlink_first(
+    src_root: &Path,
+    cur_src: &Path,
+    dst_root: &Path,
+    skip_rel_paths: &HashSet<String>,
+    hardlinked: &mut usize,
+    written: &mut usize,
+) -> Result<(), String> {
+    let rel_dir = cur_src.strip_prefix(src_root).map_err(|e| e.to_string())?;
+    let target_dir = dst_root.join(rel_dir);
+    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+
+    for entry in std::fs::read_dir(cur_src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let rel = from
+            .strip_prefix(src_root)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if ft.is_dir() {
+            materialize_tree_hardlink_first(
+                src_root,
+                &from,
+                dst_root,
+                skip_rel_paths,
+                hardlinked,
+                written,
+            )?;
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        if rel == "_metadata/computed_hashes.json"
+            || rel == "_metadata/verified_contents.json"
+            || skip_rel_paths.contains(&rel)
+            || (cfg!(windows)
+                && skip_rel_paths
+                    .iter()
+                    .any(|key| key.eq_ignore_ascii_case(&rel)))
+        {
+            continue;
+        }
+        let to = target_dir.join(entry.file_name());
+        if std::fs::hard_link(&from, &to).is_ok() {
+            *hardlinked += 1;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+            *written += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Derlenmiş uzantı klasöründeki `oxi-compat.json` raporunu okur.
+pub fn read_compat_report(active_dir: &Path) -> Option<CompatReport> {
+    let path = active_dir.join(COMPAT_STAMP_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STAMP_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Derlenmiş paketin güncel olup olmadığını O(1) damga kontrolüyle sınar.
+pub fn is_compiled_up_to_date(
+    src_dir: &Path,
+    dst_dir: &Path,
+    verified_key_b64: Option<&str>,
+) -> bool {
+    if !dst_dir.join("manifest.json").is_file() {
+        return false;
+    }
+    let Some(report) = read_compat_report(dst_dir) else {
+        return false;
+    };
+    if report.compiler_version != COMPAT_COMPILER_VERSION {
+        return false;
+    }
+    let Some(raw_manifest) = safe_read_extension_file(src_dir, "manifest.json", MAX_MANIFEST_BYTES)
+    else {
+        return false;
+    };
+    let expected_hash = crate::crypto::sha256_hex(&raw_manifest);
+    if report.source_manifest_sha256 != expected_hash {
+        return false;
+    }
+    if let Some(key) = verified_key_b64.filter(|k| !k.trim().is_empty()) {
+        let Ok(der) = base64::engine::general_purpose::STANDARD.decode(key) else {
+            return false;
+        };
+        return report.deterministic_id.as_deref()
+            == Some(extension_id_from_spki_der(&der).as_str());
+    }
+    true
+}
+
+/// Kaynak uzantıyı (değiştirmeden) WebView2 uyumlu etkin klasöre hardlink öncelikli ve atomik olarak derler.
+pub fn compile_extension_to_active_dir(
+    src_dir: &Path,
+    dst_dir: &Path,
+    verified_key_b64: Option<&str>,
+) -> Result<CompatReport, String> {
+    if is_compiled_up_to_date(src_dir, dst_dir, verified_key_b64) {
+        if let Some(existing) = read_compat_report(dst_dir) {
+            return Ok(existing);
+        }
+    }
+
+    let raw_manifest = safe_read_extension_file(src_dir, "manifest.json", MAX_MANIFEST_BYTES)
+        .ok_or_else(|| "Kaynak manifest.json okunamadı".to_string())?;
+    let source_manifest_sha256 = crate::crypto::sha256_hex(&raw_manifest);
+    let manifest_json: serde_json::Value = serde_json::from_slice(&raw_manifest)
+        .map_err(|e| format!("manifest.json JSON hatası: {e}"))?;
+
+    let original_mv = manifest_json
+        .get("manifest_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let (base_tier, warnings, blocking_reasons) = inspect_manifest_compatibility(&manifest_json);
+    let (compiled_manifest, mut applied_patches, mv2_scripts, side_panel_path) =
+        transform_manifest_for_webview2(&manifest_json, verified_key_b64)?;
+
+    let deterministic_id = compiled_manifest
+        .get("key")
+        .and_then(|v| v.as_str())
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .map(|der| extension_id_from_spki_der(&der));
+
+    let (needs_popup_shim, needs_sw_shim) =
+        scan_js_shim_needs(src_dir, &compiled_manifest, original_mv == 2);
+
+    // Prepare list of files we will write freshly so hardlinking never aliases a patched file
+    let mut skip_rel_paths: HashSet<String> = HashSet::new();
+    skip_rel_paths.insert("manifest.json".to_string());
+    skip_rel_paths.insert(COMPAT_STAMP_FILE.to_string());
+
+    let mut html_targets = Vec::new();
+    if needs_popup_shim {
+        skip_rel_paths.insert(COMPAT_SHIM_FILE.to_string());
+        for ptr in [
+            "/action/default_popup",
+            "/options_ui/page",
+            "/options_page",
+            "/side_panel/default_path",
+        ] {
+            if let Some(rel) = compiled_manifest
+                .pointer(ptr)
+                .and_then(|v| v.as_str())
+                .and_then(normalized_rel_key)
+            {
+                if !html_targets.contains(&rel) {
+                    skip_rel_paths.insert(rel.clone());
+                    html_targets.push(rel);
+                }
+            }
+        }
+    }
+
+    let sw_target = if needs_sw_shim && mv2_scripts.is_none() {
+        skip_rel_paths.insert(COMPAT_SHIM_FILE.to_string());
+        compiled_manifest
+            .pointer("/background/service_worker")
+            .and_then(|v| v.as_str())
+            .and_then(normalized_rel_key)
+            .inspect(|rel| {
+                skip_rel_paths.insert(rel.clone());
+            })
+    } else {
+        None
+    };
+
+    if mv2_scripts.is_some() {
+        skip_rel_paths.insert(COMPAT_MV2_SW_FILE.to_string());
+        if needs_sw_shim {
+            skip_rel_paths.insert(COMPAT_SHIM_FILE.to_string());
+        }
+    }
+
+    let parent = dst_dir
+        .parent()
+        .ok_or_else(|| "Hedef etkin uzantı dizininin üst dizini bulunamadı".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+
+    let seq = COMPAT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = parent.join(format!(".compat-staging-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let _cleanup = CompatStagingGuard(staging.clone());
+
+    let mut hardlinked_files = 0usize;
+    let mut written_files = 0usize;
+
+    materialize_tree_hardlink_first(
+        src_dir,
+        src_dir,
+        &staging,
+        &skip_rel_paths,
+        &mut hardlinked_files,
+        &mut written_files,
+    )?;
+
+    // Write shared shim once if either popup or SW needs it
+    if needs_popup_shim || needs_sw_shim {
+        write_new(staging.join(COMPAT_SHIM_FILE), COMPAT_SHIM_SOURCE).map_err(|e| e.to_string())?;
+        written_files += 1;
+        applied_patches.push("emit_compat_shim".to_string());
+    }
+
+    // Emit MV2 generated SW wrapper if needed
+    if let Some(scripts) = mv2_scripts {
+        let mut sw_buf = String::new();
+        if needs_sw_shim {
+            sw_buf.push_str(&format!("importScripts(\"/{COMPAT_SHIM_FILE}\");\n"));
+        }
+        for s in scripts {
+            if let Some(clean) = normalized_rel_key(&s) {
+                let encoded =
+                    serde_json::to_string(&format!("/{clean}")).map_err(|e| e.to_string())?;
+                sw_buf.push_str(&format!("importScripts({encoded});\n"));
+            }
+        }
+        write_new(staging.join(COMPAT_MV2_SW_FILE), sw_buf).map_err(|e| e.to_string())?;
+        written_files += 1;
+    }
+
+    // Patch HTML pages cleanly
+    for rel in html_targets {
+        if let Some(bytes) = safe_read_extension_file(src_dir, &rel, MAX_PATCHABLE_FILE_BYTES) {
+            let dest_path = staging.join(&rel);
+            if let Some(p) = dest_path.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            if let Ok(text) = String::from_utf8(bytes.clone()) {
+                let patched = inject_script_into_html(&text);
+                write_new(&dest_path, patched).map_err(|e| e.to_string())?;
+                applied_patches.push(format!("patch_html:{rel}"));
+            } else {
+                write_new(&dest_path, bytes).map_err(|e| e.to_string())?;
+            }
+            written_files += 1;
+        }
+    }
+
+    // Patch MV3 service worker cleanly
+    if let Some(rel) = sw_target {
+        if let Some(bytes) = safe_read_extension_file(src_dir, &rel, MAX_PATCHABLE_FILE_BYTES) {
+            let dest_path = staging.join(&rel);
+            if let Some(p) = dest_path.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            let is_module = compiled_manifest
+                .pointer("/background/type")
+                .and_then(|v| v.as_str())
+                == Some("module");
+            if let Ok(text) = String::from_utf8(bytes.clone()) {
+                let patched = inject_shim_into_sw(&text, is_module);
+                write_new(&dest_path, patched).map_err(|e| e.to_string())?;
+                applied_patches.push(format!("patch_sw:{rel}"));
+            } else {
+                write_new(&dest_path, bytes).map_err(|e| e.to_string())?;
+            }
+            written_files += 1;
+        }
+    }
+
+    // Write compiled manifest.json
+    let compiled_bytes = serde_json::to_vec_pretty(&compiled_manifest)
+        .map_err(|e| format!("Derlenmiş manifest serileştirilemedi: {e}"))?;
+    write_new(staging.join("manifest.json"), &compiled_bytes).map_err(|e| e.to_string())?;
+    written_files += 1;
+
+    let tier = match base_tier {
+        CompatTier::Native if !applied_patches.is_empty() => CompatTier::Adapted,
+        other => other,
+    };
+
+    // Account for oxi-compat.json itself before serializing so on-disk and returned counts match
+    written_files += 1;
+
+    let report = CompatReport {
+        compiler_version: COMPAT_COMPILER_VERSION,
+        source_manifest_sha256,
+        original_mv,
+        compiled_mv: 3,
+        deterministic_id,
+        tier,
+        applied_patches,
+        warnings,
+        blocking_reasons,
+        side_panel_path,
+        needs_popup_shim,
+        needs_sw_shim,
+        hardlinked_files,
+        written_files,
+    };
+
+    let stamp_bytes = serde_json::to_vec_pretty(&report)
+        .map_err(|e| format!("Uyumluluk raporu serileştirilemedi: {e}"))?;
+    write_new(staging.join(COMPAT_STAMP_FILE), &stamp_bytes).map_err(|e| e.to_string())?;
+
+    // Atomic directory swap with rollback protection
+    let backup = parent.join(format!(".compat-old-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup);
+    if dst_dir.exists() {
+        std::fs::rename(dst_dir, &backup)
+            .map_err(|e| format!("Eski etkin uzantı dizini taşınamadı: {e}"))?;
+    }
+    if let Err(err) = std::fs::rename(&staging, dst_dir) {
+        if backup.exists() && !dst_dir.exists() {
+            let _ = std::fs::rename(&backup, dst_dir);
+        }
+        return Err(format!("Derlenmiş uzantı yerleştirilemedi: {err}"));
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,5 +1261,94 @@ mod tests {
             (true, true)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn compiles_bundle_with_hardlinks_atomic_swap_stamp_cache_and_source_immutability() {
+        let base = std::env::temp_dir().join(format!(
+            "oxibrowser-compat-compile-{}",
+            COMPAT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("active");
+        std::fs::create_dir_all(src.join("html")).unwrap();
+        std::fs::create_dir_all(src.join("js")).unwrap();
+        std::fs::create_dir_all(src.join("_metadata")).unwrap();
+        std::fs::create_dir_all(src.join("assets")).unwrap();
+
+        let orig_manifest = r#"{
+            "manifest_version": 3,
+            "name": "Demo Booster",
+            "version": "1.0.0",
+            "update_url": "https://clients2.google.com/service/update2/crx",
+            "action": { "default_popup": "html/popup.html" },
+            "background": { "service_worker": "js/sw.js" },
+            "permissions": ["storage", "activeTab"]
+        }"#;
+        let orig_popup = "<!doctype html><html><head><title>Demo</title></head><body><script src=\"../js/popup.js\"></script></body></html>";
+        let orig_sw = "chrome.action.setBadgeText({text: '100%'});";
+        let orig_popup_js = "chrome.runtime.openOptionsPage();";
+
+        std::fs::write(src.join("manifest.json"), orig_manifest).unwrap();
+        std::fs::write(src.join("html/popup.html"), orig_popup).unwrap();
+        std::fs::write(src.join("js/sw.js"), orig_sw).unwrap();
+        std::fs::write(src.join("js/popup.js"), orig_popup_js).unwrap();
+        std::fs::write(src.join("assets/static.txt"), "unchanged-asset").unwrap();
+        std::fs::write(src.join("_metadata/computed_hashes.json"), "{}").unwrap();
+        std::fs::write(src.join("_metadata/verified_contents.json"), "{}").unwrap();
+
+        let spki = b"DEMO-SPKI-DER-KEY-BYTES-1234567890";
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode(spki);
+        let expected_id = extension_id_from_spki_der(spki);
+
+        let report1 = compile_extension_to_active_dir(&src, &dst, Some(&key_b64)).unwrap();
+        assert_eq!(
+            report1.deterministic_id.as_deref(),
+            Some(expected_id.as_str())
+        );
+        assert!(report1.needs_popup_shim);
+        assert!(report1.needs_sw_shim);
+        assert!(report1.hardlinked_files >= 2);
+        assert!(dst.join(COMPAT_SHIM_FILE).is_file());
+        assert!(dst.join(COMPAT_STAMP_FILE).is_file());
+        assert!(!dst.join("_metadata/computed_hashes.json").exists());
+        assert!(!dst.join("_metadata/verified_contents.json").exists());
+
+        // Compiled files patched
+        let compiled_manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dst.join("manifest.json")).unwrap()).unwrap();
+        assert!(compiled_manifest.get("update_url").is_none());
+        assert_eq!(compiled_manifest["key"], key_b64);
+        assert!(std::fs::read_to_string(dst.join("html/popup.html"))
+            .unwrap()
+            .contains(COMPAT_SHIM_FILE));
+        assert!(std::fs::read_to_string(dst.join("js/sw.js"))
+            .unwrap()
+            .contains(COMPAT_SHIM_FILE));
+
+        // IMMUTABILITY INVARIANT: Raw source directory must remain byte-for-byte untouched!
+        assert_eq!(
+            std::fs::read_to_string(src.join("manifest.json")).unwrap(),
+            orig_manifest
+        );
+        assert_eq!(
+            std::fs::read_to_string(src.join("html/popup.html")).unwrap(),
+            orig_popup
+        );
+        assert_eq!(
+            std::fs::read_to_string(src.join("js/sw.js")).unwrap(),
+            orig_sw
+        );
+        assert!(src.join("_metadata/computed_hashes.json").is_file());
+
+        // Fast-path O(1) stamp check returns true and skips recompilation
+        assert!(is_compiled_up_to_date(&src, &dst, Some(&key_b64)));
+        let report2 = compile_extension_to_active_dir(&src, &dst, Some(&key_b64)).unwrap();
+        assert_eq!(
+            report2.source_manifest_sha256,
+            report1.source_manifest_sha256
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
