@@ -771,6 +771,18 @@ fn manifest_json(ext_dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+pub fn extension_side_panel(dir: &Path) -> Option<String> {
+    let json = manifest_json(dir)?;
+    let page = json.pointer("/side_panel/default_path")?.as_str()?;
+    let page = page.strip_prefix('/').unwrap_or(page);
+    let file = page.split(['?', '#']).next()?;
+    if file.contains(['%', '\\']) {
+        return None;
+    }
+    safe_join_extension_file(dir, file, MAX_UNPACKED_TOTAL_BYTES)?;
+    Some(page.to_owned())
+}
+
 pub fn extension_page(dir: &Path, options_only: bool) -> Option<String> {
     let json = manifest_json(dir)?;
     for key in [
