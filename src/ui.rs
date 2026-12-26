@@ -860,7 +860,9 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             WindowEvent::Focused(false) => {
                 self.mouse_down = false;
                 self.tab_drag = None;
+                self.clear_chrome_hover();
             }
+            WindowEvent::CursorLeft { .. } => self.clear_chrome_hover(),
             WindowEvent::Moved(_) => {
                 if self.menu_open {
                     self.close_menu_popup(false);
@@ -909,7 +911,23 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             WindowEvent::RedrawRequested => {
                 self.render();
             }
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::CursorMoved { .. } | WindowEvent::CursorEntered { .. } => {
+                // winit may suppress CursorMoved when re-entering at the previous pixel.
+                let position = match event {
+                    WindowEvent::CursorMoved { position, .. } => position,
+                    #[cfg(windows)]
+                    WindowEvent::CursorEntered { .. } => {
+                        let Some(origin) = self.window.as_ref().and_then(|w| w.inner_position().ok()) else {
+                            return;
+                        };
+                        let mut pt = windows::Win32::Foundation::POINT::default();
+                        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_err() {
+                            return;
+                        }
+                        PhysicalPosition::new(f64::from(pt.x - origin.x), f64::from(pt.y - origin.y))
+                    }
+                    _ => return,
+                };
                 let prev_hovered_tab = self.hovered_tab_index;
                 let prev_hovered_close = self.hovered_close_tab;
                 let prev_hovered_new = self.hovered_new_tab;
@@ -2145,6 +2163,15 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if let Some(max) = crate::win_focus::take_native_max_hover() {
+            if max && self.hovered_toolbar_btn != Some(ChromeHit::WinMaximize) {
+                self.clear_chrome_hover();
+                self.hovered_toolbar_btn = Some(ChromeHit::WinMaximize);
+            } else if !max && self.hovered_toolbar_btn == Some(ChromeHit::WinMaximize) {
+                self.clear_chrome_hover();
+            }
+        }
         if self.menu_needs_open {
             self.menu_needs_open = false;
             self.open_menu_popup(event_loop);
@@ -2271,6 +2298,20 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
 }
 
 impl BrowserApp {
+    fn clear_chrome_hover(&mut self) {
+        self.hovered_toolbar_btn = None;
+        self.hovered_tab_index = None;
+        self.hovered_close_tab = None;
+        self.hovered_new_tab = false;
+        self.hovered_mute_tab = None;
+        self.hovered_vertical_tab = None;
+        self.hovered_vertical_close = None;
+        self.hovered_bookmark_url = None;
+        self.hovered_autofill_btn = None;
+        self.close_hover_alpha = 0.0;
+        self.needs_redraw = true;
+    }
+
     fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
         let result = {
             let mut browser = self.lock_browser();
@@ -2423,12 +2464,7 @@ impl BrowserApp {
             (browser.tabs.len(), browser.profile.data.settings.vertical_tabs)
         };
         let cap_start_x = logical_w - CAPTION_AREA_WIDTH;
-        let max_btn = crate::win_focus::NcRect {
-            x: ((cap_start_x + CAPTION_BTN_WIDTH) * scale).round() as i32,
-            y: 0,
-            w: (CAPTION_BTN_WIDTH * scale).round() as i32,
-            h: (TAB_STRIP_HEIGHT * scale).round() as i32,
-        };
+        let max_btn = native_max_rect(size.width, scale);
         let mut caption_rects = Vec::new();
         if vertical_tabs {
             let drag_w = (cap_start_x - 8.0).max(0.0);
@@ -8178,6 +8214,18 @@ fn hit_test_tab(mx: f32, my: f32, tab_count: usize, _active_tab: usize, logical_
     tab_drag::hit_test_tab_slots(mx, my, &slots)
 }
 
+#[cfg(any(windows, test))]
+fn native_max_rect(width: u32, scale: f32) -> crate::win_focus::NcRect {
+    // Round both half-open edges independently at fractional DPI.
+    let edge = |n: f32| (width as f32 - n * CAPTION_BTN_WIDTH * scale).ceil() as i32;
+    crate::win_focus::NcRect {
+        x: edge(2.0),
+        y: 0,
+        w: edge(1.0) - edge(2.0),
+        h: (TAB_STRIP_HEIGHT * scale).ceil() as i32,
+    }
+}
+
 /// Hit test for chrome UI elements (logical coordinates, layered Find Bar Y)
 #[allow(clippy::too_many_arguments)]
 fn hit_test_at(
@@ -8192,15 +8240,17 @@ fn hit_test_at(
 ) -> Option<ChromeHit> {
     // Native Windows 11 caption controls (46x40 logical px each, flush to right edge)
     if my >= 0.0 && my < TAB_STRIP_HEIGHT {
-        let cap_start_x = logical_width - CAPTION_AREA_WIDTH;
-        if mx >= cap_start_x && mx < cap_start_x + CAPTION_BTN_WIDTH {
-            return Some(ChromeHit::WinMinimize);
-        }
-        if mx >= cap_start_x + CAPTION_BTN_WIDTH && mx < cap_start_x + CAPTION_BTN_WIDTH * 2.0 {
-            return Some(ChromeHit::WinMaximize);
-        }
-        if mx >= cap_start_x + CAPTION_BTN_WIDTH * 2.0 && mx < logical_width {
-            return Some(ChromeHit::WinClose);
+        // Physical width and cursor x are divided independently at fractional DPI.
+        let distance = logical_width - mx;
+        let tolerance = logical_width * f32::EPSILON;
+        if distance > 0.0 && distance <= CAPTION_AREA_WIDTH + tolerance {
+            return Some(if distance <= CAPTION_BTN_WIDTH + tolerance {
+                ChromeHit::WinClose
+            } else if distance <= 2.0 * CAPTION_BTN_WIDTH + tolerance {
+                ChromeHit::WinMaximize
+            } else {
+                ChromeHit::WinMinimize
+            });
         }
     }
 
@@ -8312,6 +8362,40 @@ fn hit_test_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_max_matches_caption_at_fractional_dpi() {
+        for width in [640, 1199, 1200, 1921, 3840] {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
+                let r = native_max_rect(width, scale);
+                for x in r.x - 2..=r.x + r.w + 2 {
+                    for y in [0, r.h - 1, r.h] {
+                        let hit = hit_test(x as f32 / scale, y as f32 / scale, width as f32 / scale, 1, 0, false);
+                        assert_eq!(r.contains(x, y), hit == Some(ChromeHit::WinMaximize),
+                            "width={width} scale={scale} x={x} y={y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_capacity_and_hits_at_every_width() {
+        for width in 320..=2048 {
+            let w = width as f32;
+            for total in [0, 1, 2, 7, 8, 9, usize::MAX] {
+                let n = visible_toolbar_ext_count(w, total);
+                assert!(n <= total.min(MAX_TOOLBAR_EXTENSIONS));
+                for i in 0..n {
+                    let (x, y, bw, bh) = extension_btn_rect(w, n, i);
+                    assert!(x >= url_bar_right_edge(w, total) && x + bw <= w - 120.0);
+                    assert_eq!(extension_hit(w, total, x, y), Some(i));
+                    assert_eq!(extension_hit(w, total, x + bw, y), None);
+                    assert_eq!(extension_hit(w, total, x, y + bh), None);
+                }
+            }
+        }
+    }
 
     #[test]
     fn hit_test_matches_toolbar_extensions_and_shifts_url_bar() {

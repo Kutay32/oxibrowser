@@ -1092,6 +1092,26 @@ mod tests {
     }
 
     #[test]
+    fn icon_and_manifest_byte_limits_are_inclusive() {
+        let g = TempDirGuard::new("icon-limits");
+        let mut manifest = br#"{"icons":{"32":"logo.png"}}"#.to_vec();
+        let icon = g.0.join("logo.png");
+        let path = g.0.join("manifest.json");
+        manifest.resize(MAX_EXT_MANIFEST_BYTES as usize, b' ');
+        std::fs::write(&path, &manifest).unwrap();
+        std::fs::write(&icon, vec![0u8; MAX_EXT_ICON_BYTES as usize]).unwrap();
+        assert!(resolve_extension_icon_path(&g.0).is_some());
+        assert!(load_extension_icon_pixmap(&g.0).is_none());
+        assert!(load_extension_icon_data_url(&g.0).is_none());
+        std::fs::write(&icon, vec![0u8; MAX_EXT_ICON_BYTES as usize + 1]).unwrap();
+        assert!(resolve_extension_icon_path(&g.0).is_none());
+        std::fs::write(&icon, b"small").unwrap();
+        manifest.push(b' ');
+        std::fs::write(path, manifest).unwrap();
+        assert!(resolve_extension_icon_path(&g.0).is_none());
+    }
+
+    #[test]
     fn resolves_and_loads_extension_icon_safely() {
         let g = TempDirGuard::new("icon");
         let icon_dir = g.0.join("img");
