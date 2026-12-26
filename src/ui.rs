@@ -8217,7 +8217,6 @@ fn hit_test_tab(mx: f32, my: f32, tab_count: usize, _active_tab: usize, logical_
     tab_drag::hit_test_tab_slots(mx, my, &slots)
 }
 
-#[cfg(any(windows, test))]
 fn native_max_rect(width: u32, scale: f32) -> crate::win_focus::NcRect {
     // Round both half-open edges independently at fractional DPI.
     let edge = |n: f32| (width as f32 - n * CAPTION_BTN_WIDTH * scale).ceil() as i32;
