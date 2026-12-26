@@ -2213,7 +2213,10 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
         self.drain_pending_favicon_events();
         self.drain_pending_media_audio();
         #[cfg(windows)]
-        self.drain_store_requests();
+        {
+            self.drain_store_requests();
+            self.drain_extension_popup_actions(event_loop);
+        }
         self.poll_ubol_background_tasks();
         if self.cws_installs_in_flight.is_empty() {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
