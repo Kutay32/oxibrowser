@@ -237,12 +237,6 @@ fn apply_rules_to_element(
     style
 }
 
-/// Rule + specificity wrapper
-struct RuleWithSpec<'a> {
-    rule: &'a css::Rule,
-    spec: (u32, u32, u32),
-}
-
 /// Inline style attribute'unu uygula
 fn apply_inline_style(el: &ElementData, style: &mut ComputedStyle) {
     if let Some(inline_css) = el.attributes.get("style") {
@@ -654,5 +648,126 @@ fn set_border_color(style: &mut ComputedStyle, property: &str, color: Color) {
             style.border_bottom_color = color;
             style.border_left_color = color;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_defaults_set_heading_body_link_and_hidden_tags() {
+        let mut doc = Node::document();
+        let mut body = Node::element("body");
+        let h1 = Node::element("h1");
+        let p = Node::element("p");
+        let a = Node::element("a");
+        let script = Node::element("script");
+        let h1_id = h1.id;
+        let p_id = p.id;
+        let a_id = a.id;
+        let script_id = script.id;
+        let body_id = body.id;
+
+        body.append_child_owned(h1);
+        body.append_child_owned(p);
+        body.append_child_owned(a);
+        body.append_child_owned(script);
+        doc.append_child_owned(body);
+
+        let styles = apply_stylesheet(&doc, &css::Stylesheet::empty());
+
+        assert_eq!(styles[&body_id].margin_top, CssValue::Pixels(8.0));
+        assert_eq!(styles[&h1_id].font_size, CssValue::Pixels(32.0));
+        assert_eq!(styles[&h1_id].font_weight, FontWeight::Bold);
+        assert_eq!(styles[&p_id].margin_top, CssValue::Pixels(16.0));
+        assert_eq!(styles[&a_id].display, DisplayType::Inline);
+        assert_eq!(styles[&a_id].color, Color::BLUE);
+        assert_eq!(styles[&script_id].display, DisplayType::None);
+    }
+
+    #[test]
+    fn specificity_and_inline_styles_override_lower_priority_rules() {
+        let mut doc = Node::document();
+        let mut el = Node::element("p");
+        el.as_element_mut()
+            .unwrap()
+            .attributes
+            .insert("class".to_string(), "lead".to_string());
+        el.as_element_mut()
+            .unwrap()
+            .attributes
+            .insert("id".to_string(), "intro".to_string());
+        let el_id = el.id;
+        doc.append_child_owned(el);
+
+        let sheet = css::parse_css(
+            "p { color: #111111; } #intro { color: #0000ff; } .lead { color: #00ff00; }",
+        );
+        let styles = apply_stylesheet(&doc, &sheet);
+        assert_eq!(styles[&el_id].color, Color::new(0, 0, 255, 255));
+
+        let mut doc2 = Node::document();
+        let mut el2 = Node::element("p");
+        el2.as_element_mut()
+            .unwrap()
+            .attributes
+            .insert("id".to_string(), "intro".to_string());
+        el2.as_element_mut().unwrap().attributes.insert(
+            "style".to_string(),
+            "color: #ff0000; display: none".to_string(),
+        );
+        let el2_id = el2.id;
+        doc2.append_child_owned(el2);
+
+        let styles2 = apply_stylesheet(&doc2, &sheet);
+        assert_eq!(styles2[&el2_id].color, Color::new(255, 0, 0, 255));
+        assert_eq!(styles2[&el2_id].display, DisplayType::None);
+    }
+
+    #[test]
+    fn styles_inherit_to_children_and_text_nodes() {
+        let mut doc = Node::document();
+        let mut div = Node::element("div");
+        div.as_element_mut().unwrap().attributes.insert(
+            "style".to_string(),
+            "color: #008000; text-align: center".to_string(),
+        );
+        let mut span = Node::element("span");
+        let text = Node::text("içerik");
+        let text_id = text.id;
+        let span_id = span.id;
+        span.append_child_owned(text);
+        div.append_child_owned(span);
+        doc.append_child_owned(div);
+
+        let styles = apply_stylesheet(&doc, &css::Stylesheet::empty());
+        assert_eq!(styles[&span_id].color, Color::new(0, 128, 0, 255));
+        assert_eq!(styles[&span_id].text_align, TextAlign::Center);
+        assert_eq!(styles[&text_id].color, Color::new(0, 128, 0, 255));
+    }
+
+    #[test]
+    fn shorthands_opacity_clamp_and_border_parse_correctly() {
+        let mut style = ComputedStyle::default();
+        for decl in parse_inline_style(
+            "margin: 10px 20px; padding: 4px 8px 12px; border: 2px solid #000000; opacity: 1.8; line-height: 24px",
+        ) {
+            apply_declaration(&mut style, &decl);
+        }
+
+        assert_eq!(style.margin_top, CssValue::Pixels(10.0));
+        assert_eq!(style.margin_right, CssValue::Pixels(20.0));
+        assert_eq!(style.margin_bottom, CssValue::Pixels(10.0));
+        assert_eq!(style.margin_left, CssValue::Pixels(20.0));
+        assert_eq!(style.padding_top, CssValue::Pixels(4.0));
+        assert_eq!(style.padding_right, CssValue::Pixels(8.0));
+        assert_eq!(style.padding_bottom, CssValue::Pixels(12.0));
+        assert_eq!(style.padding_left, CssValue::Pixels(8.0));
+        assert_eq!(style.border_top_width, CssValue::Pixels(2.0));
+        assert_eq!(style.border_style, "solid");
+        assert_eq!(style.border_left_color, Color::BLACK);
+        assert!((style.opacity - 1.0).abs() < f32::EPSILON);
+        assert_eq!(style.line_height, CssValue::Pixels(24.0));
     }
 }

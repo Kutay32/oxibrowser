@@ -26,7 +26,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -211,6 +211,7 @@ impl BrowserUI {
 
         let mut app = BrowserApp {
             ui: self.browser.clone(),
+            page_render_cache: PageRenderCache::default(),
             pixmap: None,
             window: None,
             context: None,
@@ -347,6 +348,7 @@ impl BrowserUI {
 /// winit ApplicationHandler implementasyonu
 struct BrowserApp {
     ui: Arc<Mutex<Browser>>,
+    page_render_cache: PageRenderCache,
     pixmap: Option<Pixmap>,
     window: Option<Arc<Window>>,
     context: Option<softbuffer::Context<Arc<Window>>>,
@@ -621,11 +623,9 @@ struct ChromeSnapshot {
     url_bar_focused: bool,
     url_selection: Option<(usize, usize)>,
     url_cursor_char: usize,
-    status: String,
     can_back: bool,
     can_forward: bool,
     loading: bool,
-    tab_count: usize,
     zoom_percent: u16,
     bookmarked: bool,
     tabs: Vec<TabInfo>,
@@ -653,8 +653,6 @@ struct TabInfo {
     host: String,
     loading: bool,
     incognito: bool,
-    pinned: bool,
-    group_id: Option<u32>,
     audible: bool,
     muted: bool,
 }
@@ -875,38 +873,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 }
             }
             WindowEvent::Resized(size) => {
-                if self.menu_open {
-                    self.close_menu_popup(false);
-                }
-                if self.omnibox_popup_open {
-                    self.close_omnibox_popup();
-                }
-                if self.palette_open {
-                    self.close_palette_popup(false);
-                }
-                if let Some(ref window) = self.window {
-                    self.is_maximized = window.is_maximized();
-                    let os_fs = window.fullscreen().is_some();
-                    if let Some(html_tab) = self.fullscreen.sync_os_fullscreen(os_fs) {
-                        self.exit_fullscreen_in_page(html_tab);
-                    }
-                }
-                if size.width > 0 && size.height > 0 {
-                    self.window_width = size.width as f32 / self.scale_factor as f32;
-                    self.pixmap = Pixmap::new(size.width, size.height);
-                    if let Some(ref mut p) = self.pixmap {
-                        p.fill(tiny_skia::Color::WHITE);
-                    }
-                    if let Some(ref mut surface) = self.surface {
-                        let _ = surface.resize(
-                            NonZeroU32::new(size.width).unwrap(),
-                            NonZeroU32::new(size.height).unwrap(),
-                        );
-                    }
-                    self.sync_nchittest_geometry();
-                    self.update_webview_bounds();
-                    self.request_redraw();
-                }
+                self.handle_resized_event(size);
             }
             WindowEvent::RedrawRequested => {
                 self.render();
@@ -1238,23 +1205,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let logical_mx = self.cursor_pos.x as f32 / self.scale_factor as f32;
-                let logical_my = self.cursor_pos.y as f32 / self.scale_factor as f32;
-                let scroll_delta: f32 = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 40.0,
-                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / self.scale_factor as f32,
-                };
-                let sidebar_w = self.current_sidebar_width();
-                let top_chrome = self.top_chrome_height();
-                if sidebar_w > 40.0 && logical_mx < sidebar_w && logical_my >= top_chrome {
-                    self.sidebar_scroll_y = (self.sidebar_scroll_y - scroll_delta).max(0.0);
-                    self.request_redraw();
-                    return;
-                }
-                if logical_my < top_chrome {
-                    return;
-                }
-                self.smooth_scroll_by(-scroll_delta);
+                self.handle_mouse_wheel(delta);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 #[cfg(windows)]
@@ -3699,29 +3650,21 @@ impl BrowserApp {
         self.request_redraw();
     }
 
-    fn webview_bounds_for_chrome_height(
+    fn webview_bounds_for(
         physical_width: u32,
         physical_height: u32,
         scale: f64,
         logical_chrome: f64,
+        sidebar_width: f64,
     ) -> WryRect {
         WryRect {
-            position: WryLogicalPosition::new(0.0, logical_chrome).into(),
+            position: WryLogicalPosition::new(sidebar_width, logical_chrome).into(),
             size: WryLogicalSize::new(
-                (physical_width as f64 / scale).max(1.0),
+                (physical_width as f64 / scale - sidebar_width).max(1.0),
                 ((physical_height as f64 / scale) - logical_chrome).max(1.0),
             )
             .into(),
         }
-    }
-
-    fn webview_bounds_for(physical_width: u32, physical_height: u32, scale: f64) -> WryRect {
-        Self::webview_bounds_for_chrome_height(
-            physical_width,
-            physical_height,
-            scale,
-            CHROME_HEIGHT as f64,
-        )
     }
 
     fn snap_window(&mut self, side: crate::win_focus::SnapSide) {
@@ -3839,15 +3782,13 @@ impl BrowserApp {
         } else {
             self.top_chrome_height() as f64
         };
-        let left_x = self.current_sidebar_width() as f64;
-        WryRect {
-            position: WryLogicalPosition::new(left_x, top_chrome).into(),
-            size: WryLogicalSize::new(
-                ((size.width as f64 / self.scale_factor) - left_x).max(1.0),
-                ((size.height as f64 / self.scale_factor) - top_chrome).max(1.0),
-            )
-            .into(),
-        }
+        Self::webview_bounds_for(
+            size.width,
+            size.height,
+            self.scale_factor,
+            top_chrome,
+            self.current_sidebar_width() as f64,
+        )
     }
 
     fn sync_webviews(&mut self) {
@@ -5673,18 +5614,6 @@ impl BrowserApp {
         }
     }
 
-    fn sync_scroll_target_to_browser(&mut self) {
-        let offset = {
-            let mut browser = self.lock_browser();
-            browser.clamp_scroll_offset();
-            browser.scroll_offset
-        };
-        self.scroll_target = offset;
-        self.scroll_animating = false;
-        self.last_scroll_frame = None;
-        self.request_redraw();
-    }
-
     fn smooth_scroll_by(&mut self, delta: f32) {
         let target = {
             let mut browser = self.lock_browser();
@@ -5750,6 +5679,61 @@ impl BrowserApp {
         browser.scroll_offset = (browser.scroll_offset + diff * ease).clamp(0.0, max_scroll);
     }
 
+    fn handle_resized_event(&mut self, size: winit::dpi::PhysicalSize<u32>) {
+        if self.menu_open {
+            self.close_menu_popup(false);
+        }
+        if self.omnibox_popup_open {
+            self.close_omnibox_popup();
+        }
+        if self.palette_open {
+            self.close_palette_popup(false);
+        }
+        if let Some(ref window) = self.window {
+            self.is_maximized = window.is_maximized();
+            let os_fs = window.fullscreen().is_some();
+            if let Some(html_tab) = self.fullscreen.sync_os_fullscreen(os_fs) {
+                self.exit_fullscreen_in_page(html_tab);
+            }
+        }
+        if size.width > 0 && size.height > 0 {
+            self.window_width = size.width as f32 / self.scale_factor as f32;
+            self.pixmap = Pixmap::new(size.width, size.height);
+            if let Some(ref mut p) = self.pixmap {
+                p.fill(tiny_skia::Color::WHITE);
+            }
+            if let Some(ref mut surface) = self.surface {
+                let _ = surface.resize(
+                    NonZeroU32::new(size.width).unwrap(),
+                    NonZeroU32::new(size.height).unwrap(),
+                );
+            }
+            self.sync_nchittest_geometry();
+            self.update_webview_bounds();
+            self.request_redraw();
+        }
+    }
+
+    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        let logical_mx = self.cursor_pos.x as f32 / self.scale_factor as f32;
+        let logical_my = self.cursor_pos.y as f32 / self.scale_factor as f32;
+        let scroll_delta: f32 = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y * 40.0,
+            MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / self.scale_factor as f32,
+        };
+        let sidebar_w = self.current_sidebar_width();
+        let top_chrome = self.top_chrome_height();
+        if sidebar_w > 40.0 && logical_mx < sidebar_w && logical_my >= top_chrome {
+            self.sidebar_scroll_y = (self.sidebar_scroll_y - scroll_delta).max(0.0);
+            self.request_redraw();
+            return;
+        }
+        if logical_my < top_chrome {
+            return;
+        }
+        self.smooth_scroll_by(-scroll_delta);
+    }
+
     fn render(&mut self) {
         let (width, height) = match &self.pixmap {
             Some(p) => (p.width(), p.height()),
@@ -5761,13 +5745,13 @@ impl BrowserApp {
         let layout = self.layer_layout();
         let top_chrome = layout.top_chrome_height;
         let split_active_flag = self.split_view.active;
-        let (page_pixmap, chrome, scroll_offset, max_scroll, page_background) = {
+        let (frame, chrome, scroll_offset, max_scroll, page_background) = {
             let ui = self.ui.clone();
             let mut browser = ui.lock().unwrap_or_else(|p| p.into_inner());
             let chrome_px = (top_chrome * scale).round() as u32;
             let page_height = height.saturating_sub(chrome_px).max(1);
             if browser.layout_result.is_some() {
-                browser.relayout(width as f32, page_height as f32);
+                browser.ensure_layout(width as f32, page_height as f32);
             } else {
                 browser.viewport_height = page_height as f32;
             }
@@ -5784,28 +5768,11 @@ impl BrowserApp {
             let max_scroll = browser.max_scroll_offset();
             let page_background = browser.canvas_background_color();
 
-            let page_pixmap = if let Some(layout_root) = &browser.layout_result {
-                let mut commands = Vec::new();
-                crate::render::build_display_list(layout_root, &mut commands);
-                let render_height = (page_height as f32 + max_scroll).ceil() as u32;
-                Some(crate::render::render_to_pixmap_with_background(
-                    &commands,
-                    width,
-                    render_height.max(1),
-                    page_background,
-                ))
-            } else {
-                None
-            };
-
-            (
-                page_pixmap,
-                chrome,
-                scroll_offset,
-                max_scroll,
-                page_background,
-            )
+            let frame = self.page_render_cache.prepare(&browser, width, page_height, page_background);
+            (frame, chrome, scroll_offset, max_scroll, page_background)
         };
+        // Pikselleri yalnızca önbellek boşsa, tarayıcı kilidi bırakıldıktan sonra çiz.
+        let page_pixmap = self.page_render_cache.rasterize(frame);
 
         let palette = ThemePalette::resolve(chrome.theme_mode, chrome.incognito);
         self.apply_themed_window_style_if_changed(&palette);
@@ -6108,8 +6075,6 @@ impl ChromeSnapshot {
                     host,
                     loading: tab.loading,
                     incognito: tab.incognito,
-                    pinned: tab.pinned,
-                    group_id: tab.group_id,
                     audible: tab.audible,
                     muted: tab.muted,
                 }
@@ -6135,11 +6100,9 @@ impl ChromeSnapshot {
             url_bar_focused: browser.url_bar_focused,
             url_selection: None,
             url_cursor_char: 0,
-            status: browser.status_message.clone(),
             can_back,
             can_forward,
             loading: browser.loading,
-            tab_count: browser.tabs.len().max(1),
             zoom_percent: active_tab
                 .map(|tab| tab.zoom_percent)
                 .unwrap_or(DEFAULT_ZOOM_PERCENT),
@@ -6805,6 +6768,80 @@ pub fn password_autofill_script(username: &str, password: &str) -> String {
         username = js_string(username),
         password = js_string(password)
     )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PageRenderKey {
+    layout_revision: u64,
+    width: u32,
+    page_height: u32,
+    render_height: u32,
+    background: Color,
+}
+
+#[derive(Default)]
+struct PageRenderCache {
+    entry: Option<(PageRenderKey, Arc<Pixmap>)>,
+}
+
+enum PageFrame {
+    Empty,
+    Cached(Arc<Pixmap>),
+    Draw(PageRenderKey, Vec<crate::render::DisplayCommand>),
+}
+
+impl PageRenderCache {
+    fn prepare(
+        &self,
+        browser: &Browser,
+        width: u32,
+        page_height: u32,
+        background: Color,
+    ) -> PageFrame {
+        let Some(root) = &browser.layout_result else {
+            return PageFrame::Empty;
+        };
+        // Scroll only changes which rows are copied, not the page pixels.
+        let key = PageRenderKey {
+            layout_revision: browser.layout_revision,
+            width,
+            page_height,
+            render_height: (page_height as f32 + browser.max_scroll_offset())
+                .ceil()
+                .max(1.0) as u32,
+            background,
+        };
+        if let Some((cached, pixmap)) = &self.entry {
+            if *cached == key {
+                return PageFrame::Cached(Arc::clone(pixmap));
+            }
+        }
+        let mut commands = Vec::new();
+        crate::render::build_display_list(root, &mut commands);
+        PageFrame::Draw(key, commands)
+    }
+
+    fn rasterize(&mut self, frame: PageFrame) -> Option<Arc<Pixmap>> {
+        match frame {
+            PageFrame::Empty => {
+                self.entry = None;
+                None
+            }
+            PageFrame::Cached(pixmap) => Some(pixmap),
+            PageFrame::Draw(key, commands) => {
+                // Release the old full-page allocation before creating its replacement.
+                self.entry = None;
+                let pixmap = Arc::new(crate::render::render_to_pixmap_with_background(
+                    &commands,
+                    key.width,
+                    key.render_height,
+                    key.background,
+                ));
+                self.entry = Some((key, Arc::clone(&pixmap)));
+                Some(pixmap)
+            }
+        }
+    }
 }
 
 fn blit_scrolled(
@@ -8089,69 +8126,6 @@ fn draw_nav_button(
     icons::draw_icon(pixmap, icon, x + 7.0 * scale, y + 7.0 * scale, 16.0 * scale, fg);
 }
 
-fn draw_rounded_rect_border(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    radius: f32,
-    color: Color,
-    stroke_width: f32,
-) {
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-
-    let r = radius.min(width / 2.0).min(height / 2.0).max(0.0);
-    let sw = stroke_width;
-
-    // Draw outer rounded rect (border color)
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(
-        (color.r * 255.0) as u8,
-        (color.g * 255.0) as u8,
-        (color.b * 255.0) as u8,
-        (color.a * 255.0) as u8,
-    );
-
-    let mut outer = PathBuilder::new();
-    outer.move_to(x - sw + r, y - sw);
-    outer.line_to(x + width - r + sw, y - sw);
-    outer.quad_to(x + width + sw, y - sw, x + width + sw, y - sw + r);
-    outer.line_to(x + width + sw, y + height - r + sw);
-    outer.quad_to(x + width + sw, y + height + sw, x + width - r + sw, y + height + sw);
-    outer.line_to(x - sw + r, y + height + sw);
-    outer.quad_to(x - sw, y + height + sw, x - sw, y + height - r + sw);
-    outer.line_to(x - sw, y - sw + r);
-    outer.quad_to(x - sw, y - sw, x - sw + r, y - sw);
-    outer.close();
-
-    if let Some(path) = outer.finish() {
-        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-    }
-
-    // Draw inner rounded rect (white to create hollow effect)
-    let mut inner_paint = Paint::default();
-    inner_paint.set_color_rgba8(255, 255, 255, 255);
-
-    let mut inner = PathBuilder::new();
-    inner.move_to(x + r, y);
-    inner.line_to(x + width - r, y);
-    inner.quad_to(x + width, y, x + width, y + r);
-    inner.line_to(x + width, y + height - r);
-    inner.quad_to(x + width, y + height, x + width - r, y + height);
-    inner.line_to(x + r, y + height);
-    inner.quad_to(x, y + height, x, y + height - r);
-    inner.line_to(x, y + r);
-    inner.quad_to(x, y, x + r, y);
-    inner.close();
-
-    if let Some(path) = inner.finish() {
-        pixmap.fill_path(&path, &inner_paint, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
 /// Detects frameless window resize edge/corner in logical coordinates.
 fn hit_test_resize_edge(
     mx: f32,
@@ -8548,7 +8522,7 @@ mod tests {
 
     #[test]
     fn webview_bounds_scale_properly_on_hidpi() {
-        let rect = BrowserApp::webview_bounds_for(2400, 1600, 2.0);
+        let rect = BrowserApp::webview_bounds_for(2400, 1600, 2.0, CHROME_HEIGHT as f64, 0.0);
         let pos: WryLogicalPosition<f64> = rect.position.to_logical(1.0);
         let size: WryLogicalSize<f64> = rect.size.to_logical(1.0);
         assert!((pos.x - 0.0).abs() < 0.01);
@@ -8558,20 +8532,31 @@ mod tests {
     }
 
     #[test]
+    fn webview_bounds_reserve_logical_sidebar_width_on_hidpi() {
+        let rect = BrowserApp::webview_bounds_for(2400, 1600, 2.0, 0.0, 180.0);
+        let pos: WryLogicalPosition<f64> = rect.position.to_logical(1.0);
+        let size: WryLogicalSize<f64> = rect.size.to_logical(1.0);
+        assert_eq!(pos.x, 180.0);
+        assert_eq!(size.width, 1020.0);
+    }
+
+    #[test]
     fn webview_bounds_adjust_for_find_bar_and_autofill_banner() {
-        let closed = BrowserApp::webview_bounds_for_chrome_height(1200, 800, 1.0, CHROME_HEIGHT as f64);
-        let find_only = BrowserApp::webview_bounds_for_chrome_height(
+        let closed = BrowserApp::webview_bounds_for(1200, 800, 1.0, CHROME_HEIGHT as f64, 0.0);
+        let find_only = BrowserApp::webview_bounds_for(
             1200,
             800,
             1.0,
             (CHROME_HEIGHT + FIND_BAR_HEIGHT) as f64,
+            0.0,
         );
         let bh = crate::autofill_banner::AUTOFILL_BANNER_HEIGHT;
-        let both = BrowserApp::webview_bounds_for_chrome_height(
+        let both = BrowserApp::webview_bounds_for(
             1200,
             800,
             1.0,
             (CHROME_HEIGHT + FIND_BAR_HEIGHT + bh) as f64,
+            0.0,
         );
         let closed_pos: WryLogicalPosition<f64> = closed.position.to_logical(1.0);
         let closed_size: WryLogicalSize<f64> = closed.size.to_logical(1.0);
@@ -8955,5 +8940,68 @@ mod tests {
         assert_eq!(failed, 1);
         let names: Vec<&str> = surviving.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["SAPISID", "_fbp"]);
+    }
+
+    #[test]
+    fn page_render_cache_reuses_on_scroll_and_invalidates_on_changes() {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-ui-cache-test-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let profile = crate::browser::ProfileStore::load_from_path(dir.join("profile.json"));
+        let mut browser = Browser::with_profile(profile);
+        browser.new_tab("");
+
+        let mut cache = PageRenderCache::default();
+        browser.parse_and_render(
+            r#"<html><body style="background-color:#ff0000;height:1200px;">Tall</body></html>"#,
+            "about:one",
+        );
+        browser.ensure_layout(400.0, 200.0);
+        let bg = browser.canvas_background_color();
+        let first = cache
+            .rasterize(cache.prepare(&browser, 400, 200, bg))
+            .unwrap();
+
+        browser.scroll_by(120.0);
+        assert!(browser.scroll_offset > 0.0);
+        browser.ensure_layout(400.0, 200.0);
+        let scrolled = cache
+            .rasterize(cache.prepare(&browser, 400, 200, bg))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &scrolled));
+
+        browser.ensure_layout(600.0, 200.0);
+        let resized = cache
+            .rasterize(cache.prepare(&browser, 600, 200, bg))
+            .unwrap();
+        assert_eq!(resized.width(), 600);
+        let blue = cache
+            .rasterize(cache.prepare(&browser, 600, 200, Color::BLUE))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&resized, &blue));
+
+        // Keep the dimensions and background identical to isolate content invalidation.
+        browser.parse_and_render(
+            r#"<html><body style="background-color:#ff0000;height:1200px;">Next</body></html>"#,
+            "about:two",
+        );
+        browser.ensure_layout(600.0, 200.0);
+        let next = cache
+            .rasterize(cache.prepare(&browser, 600, 200, Color::BLUE))
+            .unwrap();
+        assert_eq!(blue.height(), next.height());
+        assert!(blue.data() != next.data(), "page content must refresh");
+
+        browser.layout_result = None;
+        assert!(cache
+            .rasterize(cache.prepare(&browser, 600, 200, bg))
+            .is_none());
+        assert!(cache.entry.is_none());
+        drop(browser);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

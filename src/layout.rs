@@ -536,3 +536,123 @@ pub fn print_layout(box_node: &LayoutBox, indent: usize) {
         print_layout(child, indent + 1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css;
+    use crate::style;
+
+    #[test]
+    fn box_dimensions_compute_border_and_margin_boxes() {
+        let mut dim = BoxDimensions::new();
+        dim.content = Rect::new(50.0, 40.0, 100.0, 60.0);
+        dim.padding = EdgeSizes::new(5.0, 6.0, 7.0, 8.0);
+        dim.border = EdgeSizes::new(1.0, 2.0, 3.0, 4.0);
+        dim.margin = EdgeSizes::new(10.0, 11.0, 12.0, 13.0);
+
+        assert_eq!(dim.padding_border_width(), 20.0);
+        assert_eq!(dim.padding_border_height(), 16.0);
+        assert_eq!(dim.total_width(), 144.0);
+        assert_eq!(dim.total_height(), 98.0);
+        assert_eq!(dim.border_box(), Rect::new(38.0, 34.0, 120.0, 76.0));
+        assert_eq!(dim.margin_box(), Rect::new(25.0, 24.0, 144.0, 98.0));
+    }
+
+    #[test]
+    fn build_layout_tree_filters_hidden_nodes_and_wraps_inline_siblings() {
+        let mut doc = Node::document();
+        let mut body = Node::element("body");
+        let mut hidden = Node::element("div");
+        hidden
+            .as_element_mut()
+            .unwrap()
+            .attributes
+            .insert("style".to_string(), "display: none".to_string());
+        body.append_child_owned(hidden);
+        body.append_child_owned(Node::element("script"));
+        body.append_child_owned(Node::new(NodeType::Comment("skip".to_string())));
+        body.append_child_owned(Node::text("   \n\t  "));
+        body.append_child_owned(Node::text("  merhaba   dünya  "));
+        body.append_child_owned(Node::element("div"));
+        doc.append_child_owned(body);
+
+        let styles = style::apply_stylesheet(&doc, &css::Stylesheet::empty());
+        let root = build_layout_tree(&doc, &styles).expect("body layout");
+
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.children[0].box_type, BoxType::AnonymousBlock);
+        assert_eq!(
+            root.children[0].children[0].text.as_deref(),
+            Some("merhaba dünya")
+        );
+        assert_eq!(root.children[1].box_type, BoxType::Block);
+    }
+
+    #[test]
+    fn layout_centers_auto_margins_and_stacks_blocks_vertically() {
+        let mut doc = Node::document();
+        let mut container = Node::element("div");
+        let mut first = Node::element("div");
+        first.as_element_mut().unwrap().attributes.insert(
+            "style".to_string(),
+            "width: 200px; height: 50px; margin: 0 auto".to_string(),
+        );
+        let mut second = Node::element("div");
+        second.as_element_mut().unwrap().attributes.insert(
+            "style".to_string(),
+            "min-width: 100px; max-width: 150px; height: 30px".to_string(),
+        );
+        container.append_child_owned(first);
+        container.append_child_owned(second);
+        doc.append_child_owned(container);
+
+        let styles = style::apply_stylesheet(&doc, &css::Stylesheet::empty());
+        let mut root = build_layout_tree(&doc, &styles).expect("container layout");
+        layout_document(&mut root, 400.0, 600.0);
+
+        let first_box = &root.children[0];
+        let second_box = &root.children[1];
+        assert_eq!(first_box.dimensions.margin.left, 100.0);
+        assert_eq!(first_box.dimensions.margin.right, 100.0);
+        assert_eq!(first_box.dimensions.content.x, 100.0);
+        assert_eq!(second_box.dimensions.content.width, 150.0);
+        assert_eq!(second_box.dimensions.content.y, 50.0);
+        assert_eq!(root.dimensions.content.height, 80.0);
+    }
+
+    #[test]
+    fn text_wrapping_increases_height_when_viewport_narrows() {
+        let mut doc = Node::document();
+        let mut p = Node::element("p");
+        p.append_child_owned(Node::text(
+            "Bu uzun bir paragraf metnidir ve dar ekranda birden fazla satıra sarılmalıdır.",
+        ));
+        doc.append_child_owned(p);
+
+        let styles = style::apply_stylesheet(&doc, &css::Stylesheet::empty());
+        let mut root = build_layout_tree(&doc, &styles).expect("paragraph layout");
+
+        layout_document(&mut root, 1000.0, 600.0);
+        let wide_height = root.dimensions.content.height;
+
+        layout_document(&mut root, 140.0, 600.0);
+        let narrow_height = root.dimensions.content.height;
+
+        assert!(narrow_height > wide_height);
+    }
+
+    #[test]
+    fn resolve_helpers_handle_units_and_defaults() {
+        assert_eq!(resolve_css_value(&CssValue::Pixels(24.0), 100.0), 24.0);
+        assert_eq!(resolve_css_value(&CssValue::Percentage(50.0), 200.0), 100.0);
+        assert_eq!(resolve_css_value(&CssValue::Inherit, 80.0), 80.0);
+        assert_eq!(resolve_css_value(&CssValue::Auto, 80.0), 0.0);
+        assert_eq!(resolve_line_height(&CssValue::Pixels(0.0), 20.0), 24.0);
+        assert_eq!(
+            resolve_line_height(&CssValue::Percentage(150.0), 20.0),
+            30.0
+        );
+        assert_eq!(resolve_line_height(&CssValue::Auto, 10.0), 12.0);
+    }
+}

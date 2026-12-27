@@ -251,3 +251,94 @@ pub fn print_dom(node: &Node, indent: usize) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_id_new_is_unique_and_zero_is_stable() {
+        let a = NodeId::new();
+        let b = NodeId::new();
+        assert_ne!(a, b);
+        assert_ne!(a, NodeId::zero());
+        assert_eq!(NodeId::zero().0, 0);
+    }
+
+    #[test]
+    fn element_data_normalizes_tag_and_reads_attributes() {
+        let mut el = ElementData::new("DiV");
+        assert_eq!(el.tag_name, "div");
+        assert_eq!(el.id(), None);
+        assert!(el.classes().is_empty());
+        assert!(!el.has_class("card"));
+
+        el.attributes.insert("id".to_string(), "main".to_string());
+        el.attributes
+            .insert("class".to_string(), "card  active primary".to_string());
+        el.attributes
+            .insert("data-role".to_string(), "panel".to_string());
+
+        assert_eq!(el.id(), Some("main"));
+        assert_eq!(el.classes(), vec!["card", "active", "primary"]);
+        assert!(el.has_class("active"));
+        assert!(!el.has_class("hidden"));
+        assert_eq!(el.get_attr("data-role"), Some("panel"));
+    }
+
+    #[test]
+    fn node_tree_queries_and_parent_linking_work() {
+        let mut doc = Node::document();
+        assert!(doc.is_document());
+        assert!(!doc.is_element());
+
+        let mut div = Node::element("div");
+        div.as_element_mut()
+            .unwrap()
+            .attributes
+            .insert("id".to_string(), "root".to_string());
+        let div_id = div.id;
+
+        let mut p = Node::element("p");
+        p.append_child_owned(Node::text("Merhaba "));
+        p.append_child(Node::new(NodeType::Comment("gizli".to_string())));
+        let mut span = Node::element("span");
+        span.append_child_owned(Node::text("Oxi"));
+        p.append_child_owned(span);
+        assert!(p.is_element());
+        assert_eq!(p.tag_name(), Some("p"));
+        assert_eq!(p.children[0].parent, Some(p.id));
+        assert_eq!(p.children[1].parent, None);
+
+        div.append_child_owned(p);
+        doc.append_child_owned(div);
+
+        assert_eq!(doc.get_element_by_id("root").map(|n| n.id), Some(div_id));
+        assert!(doc.get_element_by_id("missing").is_none());
+        assert_eq!(doc.elements_by_tag("span").len(), 1);
+        assert_eq!(doc.text_content(), "Merhaba Oxi");
+        // document, div, p, "Merhaba ", comment, span, "Oxi"
+        assert_eq!(doc.descendants().len(), 7);
+        assert_eq!(Node::text("hi").as_text(), Some("hi"));
+        assert!(Node::text("hi").is_text());
+    }
+
+    #[test]
+    fn display_formats_node_variants() {
+        let doc = Node::document();
+        assert_eq!(doc.to_string(), "#document");
+
+        let mut el = Node::element("a");
+        el.as_element_mut()
+            .unwrap()
+            .attributes
+            .insert("href".to_string(), "https://example.com".to_string());
+        assert_eq!(el.to_string(), r#"<a href="https://example.com">"#);
+        assert_eq!(Node::text("  merhaba  ").to_string(), r#""merhaba""#);
+        assert_eq!(Node::text("   ").to_string(), "");
+        assert_eq!(
+            Node::new(NodeType::Comment("not".to_string())).to_string(),
+            "<!-- not -->"
+        );
+    }
+}
