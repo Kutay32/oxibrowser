@@ -546,6 +546,8 @@ pub struct Browser {
     pub dom_tree: Option<Node>,
     pub stylesheet: css::Stylesheet,
     pub layout_result: Option<LayoutBox>,
+    pub(crate) layout_revision: u64,
+    last_layout_viewport: Option<(f32, f32)>,
     pub styles: HashMap<crate::dom::NodeId, style::ComputedStyle>,
     pub loading: bool,
     pub status_message: String,
@@ -612,6 +614,8 @@ impl Browser {
             dom_tree: None,
             stylesheet: css::Stylesheet::empty(),
             layout_result: None,
+            layout_revision: 0,
+            last_layout_viewport: None,
             styles: HashMap::new(),
             loading: false,
             status_message: "OxiBrowser'a hoş geldiniz!".to_string(),
@@ -1238,6 +1242,59 @@ impl Browser {
         }
     }
 
+    fn handle_performance_action(&mut self, url: &str) -> Option<NavigationTarget> {
+        let profile = match url {
+            "about:perf-hw-auto" => Some(crate::hw_accel::HwAccelProfile::Auto),
+            "about:perf-hw-gpu" => Some(crate::hw_accel::HwAccelProfile::PerformanceGpu),
+            "about:perf-hw-lowend" => Some(crate::hw_accel::HwAccelProfile::LowEnd15Yr),
+            "about:perf-hw-software" => Some(crate::hw_accel::HwAccelProfile::SoftwareSafe),
+            _ => None,
+        };
+        if let Some(profile) = profile {
+            self.profile.data.settings.hw_accel_profile = profile;
+            self.profile.data.settings.tab_sleep_minutes = profile.default_sleep_minutes();
+            self.status_message = format!(
+                "Donanım profili: {} (bir sonraki açılışta uygulanır).",
+                profile.label_tr()
+            );
+        } else {
+            match url {
+                "about:perf-memory-saver-toggle" => {
+                    self.profile.data.settings.memory_saver_enabled =
+                        !self.profile.data.settings.memory_saver_enabled;
+                    self.status_message = if self.profile.data.settings.memory_saver_enabled {
+                        "Memory Saver açıldı.".to_string()
+                    } else {
+                        "Memory Saver kapatıldı.".to_string()
+                    };
+                }
+                "about:perf-sleep-now" => {
+                    self.pending_sleep_now = true;
+                    self.status_message =
+                        "Uyutulabilir arka plan sekmeleri uyutuluyor...".to_string();
+                }
+                _ => return None,
+            }
+        }
+        let _ = self.profile.save();
+        self.current_url = "about:performance".to_string();
+        self.url_bar_text = self.current_url.clone();
+        self.url_bar_focused = false;
+        self.url_bar_select_all = false;
+        self.find_bar_active = false;
+        self.scroll_offset = 0.0;
+        if let Some(tab) = self.active_tab_mut() {
+            tab.loading = false;
+            tab.url = "about:performance".to_string();
+            tab.title = title_for_url("about:performance");
+        }
+        self.persist_session();
+        Some(NavigationTarget::Html {
+            html: self.about_page_html("about:performance"),
+            url: "about:performance".to_string(),
+        })
+    }
+
     pub fn plan_navigation(&mut self, input: &str) -> NavigationTarget {
         let search_template = self.profile.data.settings.default_search_url.clone();
         let url = net::normalize_url_with_search(input, &search_template);
@@ -1256,84 +1313,8 @@ impl Browser {
         if let Some(target) = self.handle_about_action(&url) {
             return target;
         }
-        if matches!(
-            url.as_str(),
-            "about:perf-hw-auto"
-                | "about:perf-hw-gpu"
-                | "about:perf-hw-lowend"
-                | "about:perf-hw-software"
-                | "about:perf-memory-saver-toggle"
-                | "about:perf-sleep-now"
-        ) {
-            match url.as_str() {
-                "about:perf-hw-auto" => {
-                    let profile = crate::hw_accel::HwAccelProfile::Auto;
-                    self.profile.data.settings.hw_accel_profile = profile;
-                    self.profile.data.settings.tab_sleep_minutes = profile.default_sleep_minutes();
-                    self.status_message = format!(
-                        "Donanım profili: {} (bir sonraki açılışta uygulanır).",
-                        profile.label_tr()
-                    );
-                }
-                "about:perf-hw-gpu" => {
-                    let profile = crate::hw_accel::HwAccelProfile::PerformanceGpu;
-                    self.profile.data.settings.hw_accel_profile = profile;
-                    self.profile.data.settings.tab_sleep_minutes = profile.default_sleep_minutes();
-                    self.status_message = format!(
-                        "Donanım profili: {} (bir sonraki açılışta uygulanır).",
-                        profile.label_tr()
-                    );
-                }
-                "about:perf-hw-lowend" => {
-                    let profile = crate::hw_accel::HwAccelProfile::LowEnd15Yr;
-                    self.profile.data.settings.hw_accel_profile = profile;
-                    self.profile.data.settings.tab_sleep_minutes = profile.default_sleep_minutes();
-                    self.status_message = format!(
-                        "Donanım profili: {} (bir sonraki açılışta uygulanır).",
-                        profile.label_tr()
-                    );
-                }
-                "about:perf-hw-software" => {
-                    let profile = crate::hw_accel::HwAccelProfile::SoftwareSafe;
-                    self.profile.data.settings.hw_accel_profile = profile;
-                    self.profile.data.settings.tab_sleep_minutes = profile.default_sleep_minutes();
-                    self.status_message = format!(
-                        "Donanım profili: {} (bir sonraki açılışta uygulanır).",
-                        profile.label_tr()
-                    );
-                }
-                "about:perf-memory-saver-toggle" => {
-                    self.profile.data.settings.memory_saver_enabled =
-                        !self.profile.data.settings.memory_saver_enabled;
-                    self.status_message = if self.profile.data.settings.memory_saver_enabled {
-                        "Memory Saver açıldı.".to_string()
-                    } else {
-                        "Memory Saver kapatıldı.".to_string()
-                    };
-                }
-                "about:perf-sleep-now" => {
-                    self.pending_sleep_now = true;
-                    self.status_message = "Uyutulabilir arka plan sekmeleri uyutuluyor...".to_string();
-                }
-                _ => {}
-            }
-            let _ = self.profile.save();
-            self.current_url = "about:performance".to_string();
-            self.url_bar_text = self.current_url.clone();
-            self.url_bar_focused = false;
-            self.url_bar_select_all = false;
-            self.find_bar_active = false;
-            self.scroll_offset = 0.0;
-            if let Some(tab) = self.active_tab_mut() {
-                tab.loading = false;
-                tab.url = "about:performance".to_string();
-                tab.title = title_for_url("about:performance");
-            }
-            self.persist_session();
-            return NavigationTarget::Html {
-                html: self.about_page_html("about:performance"),
-                url: "about:performance".to_string(),
-            };
+        if let Some(target) = self.handle_performance_action(&url) {
+            return target;
         }
 
         if matches!(url.as_str(), "about:shield-toggle" | "about:shield-https-toggle") {
@@ -3486,7 +3467,11 @@ impl Browser {
         // Layout hesapla
         if let Some(ref mut layout_root) = self.layout_result {
             layout::layout_document(layout_root, 1024.0, 2000.0);
+            self.last_layout_viewport = Some((1024.0, 2000.0));
+        } else {
+            self.last_layout_viewport = None;
         }
+        self.layout_revision = self.layout_revision.wrapping_add(1);
 
         // Sekme başlığını güncelle
         if !self.tabs.is_empty() {
@@ -3496,11 +3481,25 @@ impl Browser {
         }
     }
 
-    /// Mevcut layout'u yeni viewport boyutuna gore tekrar hesapla.
+    /// Çizim sırasında, boyut değişmediyse mevcut yerleşimi kullan.
+    pub(crate) fn ensure_layout(&mut self, width: f32, height: f32) {
+        if self.last_layout_viewport != Some((width, height)) {
+            self.relayout(width, height);
+        } else {
+            self.viewport_height = height;
+            self.clamp_scroll_offset();
+        }
+    }
+
+    /// Yerleşim ağacını elle değiştiren çağıranlar aynı boyutta da yeniden hesaplatabilir.
     pub fn relayout(&mut self, viewport_width: f32, viewport_height: f32) {
         self.viewport_height = viewport_height;
         if let Some(ref mut layout_root) = self.layout_result {
             layout::layout_document(layout_root, viewport_width, viewport_height);
+            self.last_layout_viewport = Some((viewport_width, viewport_height));
+            self.layout_revision = self.layout_revision.wrapping_add(1);
+        } else {
+            self.last_layout_viewport = None;
         }
         self.clamp_scroll_offset();
     }
@@ -7558,5 +7557,57 @@ mod tests {
         assert!(browser.profile.data.extensions.is_empty());
         assert!(!ext_dir.exists());
         drop(guard);
+    }
+
+    #[test]
+    fn ensure_layout_skips_unchanged_viewport_and_bumps_on_resize_or_navigation() {
+        let g = TempProfileGuard::new("relayout_rev");
+        let mut browser = g.browser();
+        browser.new_tab("");
+
+        browser.parse_and_render(
+            r#"<html><body style="height: 1000px;">Tall</body></html>"#,
+            "about:one",
+        );
+        let rev_after_load = browser.layout_revision;
+        assert!(rev_after_load > 0);
+
+        browser.ensure_layout(400.0, 200.0);
+        let rev_after_resize = browser.layout_revision;
+        assert_eq!(rev_after_resize, rev_after_load + 1);
+
+        browser.scroll_by(120.0);
+        browser.ensure_layout(400.0, 200.0);
+        assert_eq!(browser.layout_revision, rev_after_resize);
+
+        browser.ensure_layout(640.0, 200.0);
+        assert_eq!(browser.layout_revision, rev_after_resize + 1);
+
+        browser.parse_and_render("<html><body>Second</body></html>", "about:two");
+        assert_eq!(browser.layout_revision, rev_after_resize + 2);
+    }
+
+    #[test]
+    fn handle_performance_action_updates_settings_and_returns_page() {
+        let g = TempProfileGuard::new("perf_action");
+        let mut browser = g.browser();
+        browser.new_tab("about:performance");
+
+        let before_saver = browser.profile.data.settings.memory_saver_enabled;
+        let target = browser.plan_navigation("about:perf-memory-saver-toggle");
+        assert_eq!(
+            browser.profile.data.settings.memory_saver_enabled,
+            !before_saver
+        );
+        assert!(matches!(target, NavigationTarget::Html { url, .. } if url == "about:performance"));
+
+        let _ = browser.plan_navigation("about:perf-hw-lowend");
+        assert_eq!(
+            browser.profile.data.settings.hw_accel_profile,
+            crate::hw_accel::HwAccelProfile::LowEnd15Yr
+        );
+
+        let _ = browser.plan_navigation("about:perf-sleep-now");
+        assert!(browser.pending_sleep_now);
     }
 }
