@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use url::{Host, Url};
@@ -13,6 +14,7 @@ use crate::types::{Color, TextAlign};
 pub const MAX_CACHED_FAVICONS: usize = 128;
 pub const MAX_FAVICON_BYTES: usize = 64 * 1024;
 pub const MAX_FAVICON_URL_LEN: usize = 1024;
+pub const FAVICON_FAILURE_TTL: Duration = Duration::from_secs(60);
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const ICO_MAGIC: &[u8; 4] = b"\x00\x00\x01\x00";
@@ -220,10 +222,12 @@ pub fn decode_favicon_png_or_ico(bytes: &[u8]) -> Option<Pixmap> {
     None
 }
 
-/// Host bazlı sınırlı LRU favicon önbelleği.
+/// Host bazlı sınırlı LRU favicon önbelleği (başarısızlıklar için kısa TTL negatif önbellekli).
 pub struct FaviconCache {
     order: VecDeque<String>,
     entries: HashMap<String, Arc<Pixmap>>,
+    failed_order: VecDeque<String>,
+    failed_entries: HashMap<String, Instant>,
     capacity: usize,
 }
 
@@ -238,6 +242,8 @@ impl FaviconCache {
         Self {
             order: VecDeque::new(),
             entries: HashMap::new(),
+            failed_order: VecDeque::new(),
+            failed_entries: HashMap::new(),
             capacity: MAX_CACHED_FAVICONS,
         }
     }
@@ -246,13 +252,17 @@ impl FaviconCache {
         host.trim().trim_end_matches('.').to_ascii_lowercase()
     }
 
+    fn remove_from_order(order: &mut VecDeque<String>, key: &str) {
+        if let Some(pos) = order.iter().position(|k| k == key) {
+            order.remove(pos);
+        }
+    }
+
     pub fn get(&mut self, host: &str) -> Option<Arc<Pixmap>> {
         let key = Self::normalize_host(host);
         let value = self.entries.get(&key).cloned()?;
-        if let Some(pos) = self.order.iter().position(|k| k == &key) {
-            self.order.remove(pos);
-            self.order.push_back(key);
-        }
+        Self::remove_from_order(&mut self.order, &key);
+        self.order.push_back(key);
         Some(value)
     }
 
@@ -261,8 +271,11 @@ impl FaviconCache {
         if key.is_empty() || self.capacity == 0 {
             return;
         }
-        if let Some(pos) = self.order.iter().position(|k| k == &key) {
-            self.order.remove(pos);
+        if self.failed_entries.remove(&key).is_some() {
+            Self::remove_from_order(&mut self.failed_order, &key);
+        }
+        if self.entries.contains_key(&key) {
+            Self::remove_from_order(&mut self.order, &key);
         } else if self.entries.len() >= self.capacity {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
@@ -270,6 +283,57 @@ impl FaviconCache {
         }
         self.order.push_back(key.clone());
         self.entries.insert(key, pixmap);
+    }
+
+    pub fn insert_failure(&mut self, host: &str) {
+        self.insert_failure_at(host, Instant::now(), FAVICON_FAILURE_TTL);
+    }
+
+    pub(crate) fn insert_failure_at(&mut self, host: &str, now: Instant, ttl: Duration) {
+        let key = Self::normalize_host(host);
+        if key.is_empty() || self.capacity == 0 || ttl.is_zero() || self.entries.contains_key(&key)
+        {
+            return;
+        }
+        let Some(expires_at) = now.checked_add(ttl) else {
+            return;
+        };
+        if self.failed_entries.contains_key(&key) {
+            Self::remove_from_order(&mut self.failed_order, &key);
+        } else if self.failed_entries.len() >= self.capacity {
+            self.prune_expired_failures_at(now);
+            if self.failed_entries.len() >= self.capacity {
+                if let Some(oldest) = self.failed_order.pop_front() {
+                    self.failed_entries.remove(&oldest);
+                }
+            }
+        }
+        self.failed_order.push_back(key.clone());
+        self.failed_entries.insert(key, expires_at);
+    }
+
+    pub fn is_failed(&mut self, host: &str) -> bool {
+        self.is_failed_at(host, Instant::now())
+    }
+
+    pub(crate) fn is_failed_at(&mut self, host: &str, now: Instant) -> bool {
+        let key = Self::normalize_host(host);
+        let Some(&expires_at) = self.failed_entries.get(&key) else {
+            return false;
+        };
+        if now < expires_at {
+            true
+        } else {
+            self.failed_entries.remove(&key);
+            Self::remove_from_order(&mut self.failed_order, &key);
+            false
+        }
+    }
+
+    fn prune_expired_failures_at(&mut self, now: Instant) {
+        self.failed_entries.retain(|_, &mut expires_at| now < expires_at);
+        self.failed_order
+            .retain(|k| self.failed_entries.contains_key(k));
     }
 
     pub fn len(&self) -> usize {
@@ -283,6 +347,8 @@ impl FaviconCache {
     pub fn clear(&mut self) {
         self.order.clear();
         self.entries.clear();
+        self.failed_order.clear();
+        self.failed_entries.clear();
     }
 }
 
@@ -525,6 +591,57 @@ mod tests {
 
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn negative_cache_respects_short_ttl_and_clears_on_success() {
+        let mut cache = FaviconCache::new();
+        let now = Instant::now();
+        let icon = Arc::new(Pixmap::new(16, 16).unwrap());
+
+        assert!(FAVICON_FAILURE_TTL > Duration::ZERO);
+        assert!(FAVICON_FAILURE_TTL <= Duration::from_secs(120));
+
+        cache.insert_failure_at("BAD.EXAMPLE.", now, FAVICON_FAILURE_TTL);
+        assert!(cache.is_failed_at("bad.example", now));
+        assert!(cache.is_failed_at("bad.example", now + FAVICON_FAILURE_TTL - Duration::from_millis(1)));
+        assert!(!cache.is_failed_at("bad.example", now + FAVICON_FAILURE_TTL));
+
+        // Başarılı kayıt negatif kaydı temizler ve üzerine başarısızlık yazılmaz.
+        cache.insert_failure_at("recover.example", now, FAVICON_FAILURE_TTL);
+        assert!(cache.is_failed_at("recover.example", now));
+        cache.insert("RECOVER.EXAMPLE", Arc::clone(&icon));
+        assert!(!cache.is_failed_at("recover.example", now));
+        cache.insert_failure_at("recover.example", now, FAVICON_FAILURE_TTL);
+        assert!(!cache.is_failed_at("recover.example", now));
+        assert!(cache.get("recover.example").is_some());
+
+        // clear() negatif kayıtları da temizler.
+        cache.insert_failure_at("other.example", now, FAVICON_FAILURE_TTL);
+        cache.clear();
+        assert!(!cache.is_failed_at("other.example", now));
+    }
+
+    #[test]
+    fn negative_cache_is_bounded_and_prunes_expired_entries() {
+        let mut cache = FaviconCache::new();
+        let start = Instant::now();
+        let short = Duration::from_secs(5);
+        let long = Duration::from_secs(60);
+
+        cache.insert_failure_at("expiring.example", start, short);
+        for i in 1..MAX_CACHED_FAVICONS {
+            cache.insert_failure_at(&format!("fail{i}.example"), start, long);
+        }
+        assert_eq!(cache.failed_entries.len(), MAX_CACHED_FAVICONS);
+
+        // Süresi dolmuş girdi budandığı için aktif fail1 korunur.
+        let later = start + short;
+        cache.insert_failure_at("fresh.example", later, long);
+        assert_eq!(cache.failed_entries.len(), MAX_CACHED_FAVICONS);
+        assert!(!cache.is_failed_at("expiring.example", later));
+        assert!(cache.is_failed_at("fail1.example", later));
+        assert!(cache.is_failed_at("fresh.example", later));
     }
 
     #[test]

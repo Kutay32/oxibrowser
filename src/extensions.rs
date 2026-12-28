@@ -25,6 +25,7 @@ pub const MAX_UNPACKED_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const CWS_DIR_PREFIX: &str = "cws-";
 pub const CWS_META_FILE: &str = "cws-meta.json";
 const MAX_LOCALES_FILE_BYTES: u64 = 512 * 1024;
+const MAX_CWS_META_BYTES: u64 = 64 * 1024;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -605,7 +606,15 @@ pub fn active_folder_name_for_item(path: &Path) -> Option<String> {
 }
 
 fn read_cws_public_key_b64(ext_dir: &Path) -> Option<String> {
+    if managed_extension_id_from_path(ext_dir).is_none() {
+        return None;
+    }
     let meta_path = ext_dir.join(CWS_META_FILE);
+    let meta_fs = std::fs::symlink_metadata(&meta_path).ok()?;
+    if meta_fs.file_type().is_symlink() || !meta_fs.is_file() || meta_fs.len() > MAX_CWS_META_BYTES
+    {
+        return None;
+    }
     let bytes = std::fs::read(meta_path).ok()?;
     let meta: CwsExtensionMetadata = serde_json::from_slice(&bytes).ok()?;
     meta.public_key_b64
@@ -635,7 +644,7 @@ pub fn sync_all_active_extensions(
         let Some(active_name) = active_folder_name_for_item(&item.path) else {
             continue;
         };
-        if active_name == crate::adblock::UBOL_DIR_NAME {
+        if active_name == crate::adblock::UBOL_DIR_NAME || keep_dirs.contains(&active_name) {
             continue;
         }
         let dst = active_root.join(&active_name);
@@ -1158,6 +1167,62 @@ mod tests {
         assert!(foreign.exists());
         assert!(remove_managed_extension_dir(&g.0, &installed.dir));
         assert!(!installed.dir.exists());
+    }
+
+    #[test]
+    fn read_cws_public_key_skips_unmanaged_and_oversized_meta_and_sync_dedupes() {
+        let g = TempDirGuard::new("cws-meta-sync");
+        let id = "jghecgabfgfdldnmbfkhmffcabddioke";
+
+        // Yönetilmeyen kullanıcı uzantısında cws-meta.json okunmamalı.
+        let user_ext = g.0.join("my-user-ext");
+        std::fs::create_dir_all(&user_ext).unwrap();
+        std::fs::write(
+            user_ext.join("manifest.json"),
+            br#"{"manifest_version":3,"name":"UserExt","version":"1.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user_ext.join(CWS_META_FILE),
+            format!(
+                r#"{{"id":"{id}","name":"Fake","version":"1.0","sha256":"","installed_at":0,"source_url":"","public_key_b64":"SHOULD_IGNORE"}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_cws_public_key_b64(&user_ext), None);
+
+        // Yönetilen uzantıda geçerli meta okunmalı, sınır üstü meta reddedilmeli.
+        let managed = g.0.join("extensions").join(format!("{CWS_DIR_PREFIX}{id}"));
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join(CWS_META_FILE),
+            format!(
+                r#"{{"id":"{id}","name":"Valid","version":"1.0","sha256":"","installed_at":0,"source_url":"","public_key_b64":"VALID_KEY"}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_cws_public_key_b64(&managed).as_deref(),
+            Some("VALID_KEY")
+        );
+        std::fs::write(managed.join(CWS_META_FILE), vec![b' '; MAX_CWS_META_BYTES as usize + 1])
+            .unwrap();
+        assert_eq!(read_cws_public_key_b64(&managed), None);
+
+        // Yinelenen etkin kayıtlar tek bir etkin klasöre senkronlanmalı.
+        let item = crate::browser::ExtensionItem {
+            name: "UserExt".to_string(),
+            path: user_ext.clone(),
+            enabled: true,
+            installed_at: 1,
+        };
+        let active = sync_all_active_extensions(&g.0, false, &[item.clone(), item])
+            .expect("active dir dönmeli");
+        let entries: Vec<_> = std::fs::read_dir(&active)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
     }
 
     #[test]
