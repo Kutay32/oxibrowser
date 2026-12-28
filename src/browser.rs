@@ -1282,6 +1282,7 @@ impl Browser {
         self.url_bar_focused = false;
         self.url_bar_select_all = false;
         self.find_bar_active = false;
+        self.loading = false;
         self.scroll_offset = 0.0;
         if let Some(tab) = self.active_tab_mut() {
             tab.loading = false;
@@ -1303,6 +1304,10 @@ impl Browser {
                 Ok(()) => "Profil kaydedildi.".into(),
                 Err(_) => "Kaydedilemedi.".into(),
             };
+            self.loading = false;
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = false;
+            }
             return self.navigation_target_for_url("about:profile-save");
         }
         if self.sync_preview.as_ref().is_some_and(|preview| {
@@ -1351,6 +1356,10 @@ impl Browser {
             }
             let result = self.sync_action(&url);
             self.status_message = result.unwrap_or_else(|err| err);
+            self.loading = false;
+            if let Some(tab) = self.active_tab_mut() {
+                tab.loading = false;
+            }
             return self.navigation_target_for_url("about:sync");
         }
 
@@ -1361,6 +1370,7 @@ impl Browser {
             self.url_bar_focused = false;
             self.url_bar_select_all = false;
             self.find_bar_active = false;
+            self.loading = false;
             if let Some(tab) = self.active_tab_mut() {
                 tab.loading = false;
                 tab.url = "about:passwords".to_string();
@@ -1384,6 +1394,7 @@ impl Browser {
             self.url_bar_focused = false;
             self.url_bar_select_all = false;
             self.find_bar_active = false;
+            self.loading = false;
             if let Some(tab) = self.active_tab_mut() {
                 tab.loading = false;
                 tab.url = "about:passwords".to_string();
@@ -1407,6 +1418,7 @@ impl Browser {
             self.url_bar_focused = false;
             self.url_bar_select_all = false;
             self.find_bar_active = false;
+            self.loading = false;
             if let Some(tab) = self.active_tab_mut() {
                 tab.loading = false;
                 tab.url = "about:cookies".to_string();
@@ -1426,6 +1438,7 @@ impl Browser {
             self.url_bar_focused = false;
             self.url_bar_select_all = false;
             self.find_bar_active = false;
+            self.loading = false;
             if let Some(tab) = self.active_tab_mut() {
                 tab.loading = false;
                 tab.url = "about:cookies".to_string();
@@ -1703,6 +1716,7 @@ impl Browser {
             self.url_bar_focused = false;
             self.url_bar_select_all = false;
             self.find_bar_active = false;
+            self.loading = false;
             if let Some(tab) = self.active_tab_mut() {
                 tab.loading = false;
                 tab.url = "about:import".to_string();
@@ -1725,6 +1739,7 @@ impl Browser {
             self.url_bar_focused = false;
             self.url_bar_select_all = false;
             self.find_bar_active = false;
+            self.loading = false;
             if let Some(tab) = self.active_tab_mut() {
                 tab.loading = false;
                 tab.url = "about:import-bookmarks".to_string();
@@ -2418,6 +2433,7 @@ impl Browser {
         self.url_bar_focused = false;
         self.url_bar_select_all = false;
         self.find_bar_active = false;
+        self.loading = false;
         self.scroll_offset = 0.0;
         if let Some(tab) = self.active_tab_mut() {
             tab.loading = false;
@@ -7609,5 +7625,57 @@ mod tests {
 
         let _ = browser.plan_navigation("about:perf-sleep-now");
         assert!(browser.pending_sleep_now);
+    }
+
+    #[test]
+    fn internal_navigation_actions_clear_global_and_tab_loading() {
+        let g = TempProfileGuard::new("internal_loading_reset");
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("about:welcome");
+        assert!(browser.save_password_for_url("https://example.com/login", "kutay", "Secret123"));
+        browser.add_cookie("session", "val", "example.com", "/", None);
+
+        for action in [
+            "about:action/set-theme/dark",
+            "about:perf-memory-saver-toggle",
+            "about:delete-password-0",
+            "about:clear-passwords",
+            "about:delete-cookies-example.com",
+            "about:clear-cookies",
+        ] {
+            browser.mark_tab_loading(tab_id, "https://example.com");
+            assert!(browser.loading, "{action} öncesi genel loading true olmalı");
+            assert!(
+                browser.active_tab().unwrap().loading,
+                "{action} öncesi aktif sekme loading true olmalı"
+            );
+
+            let target = browser.plan_navigation(action);
+            assert!(matches!(target, NavigationTarget::Html { .. }), "{action} Html dönmeli");
+            assert!(!browser.loading, "{action} sonrası genel loading false olmalı");
+            assert!(
+                !browser.active_tab().unwrap().loading,
+                "{action} sonrası aktif sekme loading false olmalı"
+            );
+        }
+
+        for (page, action) in [
+            ("about:profile-save", "about:profile-retry"),
+            ("about:sync", "about:sync-cancel"),
+        ] {
+            browser.current_url = page.to_string();
+            browser.loading = true;
+            if let Some(tab) = browser.active_tab_mut() {
+                tab.url = page.to_string();
+                tab.loading = true;
+            }
+            let target = browser.plan_navigation(action);
+            assert!(matches!(target, NavigationTarget::Html { url, .. } if url == page));
+            assert!(!browser.loading, "{action} sonrası genel loading false olmalı");
+            assert!(
+                !browser.active_tab().unwrap().loading,
+                "{action} sonrası aktif sekme loading false olmalı"
+            );
+        }
     }
 }

@@ -365,18 +365,21 @@ impl VaultLocker {
 
     /// Inaktivite süresi aşıldıysa kasayı kilitler ve `true` döner.
     pub fn check_auto_lock(&mut self) -> bool {
-        if !self.is_unlocked() {
-            return false;
-        }
-        let Some(last) = self.last_activity else {
-            return false;
-        };
-        let limit = Duration::from_secs(u64::from(self.auto_lock_minutes()) * 60);
-        if limit.is_zero() || last.elapsed() >= limit {
+        if self.time_until_auto_lock().is_some_and(|wait| wait.is_zero()) {
             self.lock();
             return true;
         }
         false
+    }
+
+    /// Kasa açıksa otomatik kilide kalan süreyi döndürür (kilitliyse veya kapalıysa `None`).
+    pub fn time_until_auto_lock(&self) -> Option<Duration> {
+        if !self.is_unlocked() {
+            return None;
+        }
+        let last = self.last_activity?;
+        let limit = Duration::from_secs(u64::from(self.auto_lock_minutes()).saturating_mul(60));
+        Some(limit.saturating_sub(last.elapsed()))
     }
 
     /// Testlerde zaman aşımını simüle etmek için son etkinlik anını günceller.
