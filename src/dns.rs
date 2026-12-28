@@ -136,17 +136,31 @@ pub fn apply_doh_to_webview_local_state(
     provider: DnsProvider,
 ) -> Result<PathBuf, String> {
     let eb_dir = webview_data_dir.join("EBWebView");
-    std::fs::create_dir_all(&eb_dir)
-        .map_err(|e| format!("WebView2 Local State dizini oluşturulamadı: {e}"))?;
     let local_state_path = eb_dir.join("Local State");
+    let (desired_mode, desired_templates) = match provider.doh_template() {
+        Some(template) => ("secure", template),
+        None => ("automatic", ""),
+    };
 
     let mut root = match std::fs::read_to_string(&local_state_path) {
         Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(serde_json::Value::Object(map)) => map,
+            Ok(serde_json::Value::Object(map)) => {
+                if let Some(doh) = map.get("dns_over_https").and_then(|v| v.as_object()) {
+                    if doh.get("mode").and_then(|v| v.as_str()) == Some(desired_mode)
+                        && doh.get("templates").and_then(|v| v.as_str()) == Some(desired_templates)
+                    {
+                        return Ok(local_state_path);
+                    }
+                }
+                map
+            }
             _ => serde_json::Map::new(),
         },
         Err(_) => serde_json::Map::new(),
     };
+
+    std::fs::create_dir_all(&eb_dir)
+        .map_err(|e| format!("WebView2 Local State dizini oluşturulamadı: {e}"))?;
 
     let mut doh_obj = root
         .get("dns_over_https")
@@ -154,16 +168,11 @@ pub fn apply_doh_to_webview_local_state(
         .cloned()
         .unwrap_or_default();
 
-    match provider.doh_template() {
-        Some(template) => {
-            doh_obj.insert("mode".to_string(), serde_json::json!("secure"));
-            doh_obj.insert("templates".to_string(), serde_json::json!(template));
-        }
-        None => {
-            doh_obj.insert("mode".to_string(), serde_json::json!("automatic"));
-            doh_obj.insert("templates".to_string(), serde_json::json!(""));
-        }
-    }
+    doh_obj.insert("mode".to_string(), serde_json::json!(desired_mode));
+    doh_obj.insert(
+        "templates".to_string(),
+        serde_json::json!(desired_templates),
+    );
     root.insert("dns_over_https".to_string(), serde_json::Value::Object(doh_obj));
 
     let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
@@ -306,6 +315,19 @@ mod tests {
         assert_eq!(parsed_sys["custom"], "keep-me");
         assert_eq!(parsed_sys["dns_over_https"]["mode"], "automatic");
         assert_eq!(parsed_sys["dns_over_https"]["templates"], "");
+    }
+
+    #[test]
+    fn apply_doh_to_webview_local_state_skips_write_when_unchanged() {
+        let g = TempDirGuard::new("local-state-noop");
+        let eb_dir = g.0.join("EBWebView");
+        std::fs::create_dir_all(&eb_dir).unwrap();
+        let state_path = eb_dir.join("Local State");
+        let compact = r#"{"custom":1,"dns_over_https":{"mode":"secure","templates":"https://cloudflare-dns.com/dns-query"}}"#;
+        std::fs::write(&state_path, compact).unwrap();
+
+        apply_doh_to_webview_local_state(&g.0, DnsProvider::Cloudflare).expect("noop");
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), compact);
     }
 
     #[test]

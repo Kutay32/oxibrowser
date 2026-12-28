@@ -766,18 +766,40 @@ pub fn is_compiled_up_to_date(
     current_report(src_dir, dst_dir, verified_key_b64).is_some()
 }
 
+fn is_regular_file(path: &Path, require_non_empty: bool) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink()
+        && meta.is_file()
+        && (!require_non_empty || meta.len() > 0)
+}
+
 fn current_report(
     src_dir: &Path,
     dst_dir: &Path,
     verified_key_b64: Option<&str>,
 ) -> Option<CompatReport> {
-    if !dst_dir.join("manifest.json").is_file() {
+    if !is_regular_file(&dst_dir.join("manifest.json"), true) {
         return None;
     }
     let Some(report) = read_compat_report(dst_dir) else {
         return None;
     };
     if report.compiler_version != COMPAT_COMPILER_VERSION {
+        return None;
+    }
+    if (report.needs_popup_shim || report.needs_sw_shim)
+        && !is_regular_file(&dst_dir.join(COMPAT_SHIM_FILE), false)
+    {
+        return None;
+    }
+    if report
+        .applied_patches
+        .iter()
+        .any(|p| p == "mv2_bg_scripts_to_sw")
+        && !is_regular_file(&dst_dir.join(COMPAT_MV2_SW_FILE), false)
+    {
         return None;
     }
     let Some(raw_manifest) = safe_read_extension_file(src_dir, "manifest.json", MAX_MANIFEST_BYTES)
@@ -793,6 +815,17 @@ fn current_report(
             return None;
         };
         if report.deterministic_id.as_deref() != Some(extension_id_from_spki_der(&der).as_str()) {
+            return None;
+        }
+    } else if report.deterministic_id.is_some() {
+        let manifest_json: serde_json::Value = serde_json::from_slice(&raw_manifest).ok()?;
+        let manifest_key_id = manifest_json
+            .get("key")
+            .and_then(|v| v.as_str())
+            .filter(|k| !k.trim().is_empty())
+            .and_then(|k| base64::engine::general_purpose::STANDARD.decode(k).ok())
+            .map(|der| extension_id_from_spki_der(&der));
+        if report.deterministic_id != manifest_key_id {
             return None;
         }
     }
@@ -1355,6 +1388,45 @@ mod tests {
             report2.source_manifest_sha256,
             report1.source_manifest_sha256
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn current_report_invalidates_on_missing_shim_mv2_sw_or_changed_key() {
+        let base = std::env::temp_dir().join(format!(
+            "oxibrowser-compat-invalidate-{}",
+            COMPAT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("active");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"CacheCheck","version":"1.0","browser_action":{"default_popup":"popup.html"},"background":{"scripts":["bg.js"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(src.join("popup.html"), "<html><head></head></html>").unwrap();
+        std::fs::write(src.join("bg.js"), "chrome.browserAction.setBadgeText({});").unwrap();
+
+        let key_a = base64::engine::general_purpose::STANDARD.encode(b"KEY-A-BYTES-0123456789");
+        let key_b = base64::engine::general_purpose::STANDARD.encode(b"KEY-B-BYTES-9876543210");
+
+        compile_extension_to_active_dir(&src, &dst, Some(&key_a)).unwrap();
+        assert!(is_compiled_up_to_date(&src, &dst, Some(&key_a)));
+        assert!(!is_compiled_up_to_date(&src, &dst, None));
+        assert!(!is_compiled_up_to_date(&src, &dst, Some(&key_b)));
+
+        std::fs::remove_file(dst.join(COMPAT_SHIM_FILE)).unwrap();
+        assert!(!is_compiled_up_to_date(&src, &dst, Some(&key_a)));
+        compile_extension_to_active_dir(&src, &dst, Some(&key_a)).unwrap();
+        assert!(is_compiled_up_to_date(&src, &dst, Some(&key_a)));
+
+        std::fs::remove_file(dst.join(COMPAT_MV2_SW_FILE)).unwrap();
+        assert!(!is_compiled_up_to_date(&src, &dst, Some(&key_a)));
+        compile_extension_to_active_dir(&src, &dst, Some(&key_a)).unwrap();
+        assert!(is_compiled_up_to_date(&src, &dst, Some(&key_a)));
 
         let _ = std::fs::remove_dir_all(&base);
     }

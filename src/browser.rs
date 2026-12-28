@@ -362,9 +362,11 @@ impl ProfileStore {
         let writer = self.bg_writer.get_or_init(|| {
             crate::hw_accel::AsyncProfileWriter::new(self.path.clone())
         });
-        let payload = serde_json::to_vec_pretty(&self.data)
-            .map_err(|e| format!("Profil JSON yazılamadı: {e}"));
-        writer.enqueue_result(payload)
+        let snapshot = self.data.clone();
+        writer.enqueue_serialize(move || {
+            serde_json::to_vec_pretty(&snapshot)
+                .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
+        })
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -1463,15 +1465,19 @@ impl Browser {
         }
 
         if url == "about:purge-tracker-cookies" {
-            let purged = crate::cookies::purge_tracker_cookies_in_memory(
-                &mut self.profile.data.cookies,
-                self.profile.data.settings.cookie_policy,
-                &self.profile.data.settings.cookie_allowlist,
-            );
-            if purged > 0 {
-                self.record_tracker_cookies_purged(purged);
-            } else {
-                self.status_message = "Temizlenecek izleyici çerezi bulunamadı.".to_string();
+            // A live WebView reports actual deletions in drain_pending_cookie_sweeps.
+            // Only fall back to the saved list when there is no live browser store.
+            if self.live_webview_count == 0 {
+                let purged = crate::cookies::purge_tracker_cookies_in_memory(
+                    &mut self.profile.data.cookies,
+                    self.profile.data.settings.cookie_policy,
+                    &self.profile.data.settings.cookie_allowlist,
+                );
+                if purged > 0 {
+                    self.record_tracker_cookies_purged(purged);
+                } else {
+                    self.status_message = "Temizlenecek izleyici çerezi bulunamadı.".to_string();
+                }
             }
             self.pending_cookie_purge = true;
             let target_page = if self.current_url == "about:settings" {
@@ -6009,6 +6015,28 @@ mod tests {
         std::fs::write(&g.path, "{not json").unwrap();
         let fallback = ProfileStore::load_from_path(g.path.clone());
         assert!(fallback.data.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn profile_store_background_save_serializes_pretty_json_and_flushes_on_drop() {
+        let g = TempProfileGuard::new("bg_pretty_drop");
+        let expected_pretty = {
+            let mut store = ProfileStore::load_from_path(g.path.clone());
+            store.data.bookmarks.push(Bookmark {
+                title: "Rust".to_string(),
+                url: "https://www.rust-lang.org".to_string(),
+                created_at: 42,
+            });
+            let expected = serde_json::to_string_pretty(&store.data).unwrap();
+            store.save_background();
+            expected
+        };
+
+        let on_disk = std::fs::read_to_string(&g.path).expect("profil dosyası yazılmış olmalı");
+        assert_eq!(on_disk, expected_pretty);
+        let loaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(loaded.data.bookmarks.len(), 1);
+        assert_eq!(loaded.data.bookmarks[0].title, "Rust");
     }
 
     #[test]

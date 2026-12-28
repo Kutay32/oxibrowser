@@ -496,17 +496,46 @@ pub fn apply_privacy_prefs_to_webview(
     block_third_party_cookies: bool,
 ) -> Result<PathBuf, String> {
     let default_dir = webview_data_dir.join("EBWebView").join("Default");
-    std::fs::create_dir_all(&default_dir)
-        .map_err(|e| format!("WebView2 Preferences dizini oluşturulamadı: {e}"))?;
     let prefs_path = default_dir.join("Preferences");
+    let desired_mode = u64::from(block_third_party_cookies);
 
     let mut root = match std::fs::read_to_string(&prefs_path) {
         Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(serde_json::Value::Object(map)) => map,
+            Ok(serde_json::Value::Object(map)) => {
+                let profile_matches = map
+                    .get("profile")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|p| {
+                        p.get("cookie_controls_mode").and_then(|v| v.as_u64())
+                            == Some(desired_mode)
+                            && p.get("block_third_party_cookies").and_then(|v| v.as_bool())
+                                == Some(block_third_party_cookies)
+                    });
+                let dnt_matches = map.get("enable_do_not_track").and_then(|v| v.as_bool())
+                    == Some(true);
+                let ps_matches = map
+                    .get("privacy_sandbox")
+                    .and_then(|v| v.as_object())
+                    .and_then(|ps| ps.get("m1"))
+                    .and_then(|v| v.as_object())
+                    .is_some_and(|m1| {
+                        m1.get("topics_enabled").and_then(|v| v.as_bool()) == Some(false)
+                            && m1.get("fledge_enabled").and_then(|v| v.as_bool()) == Some(false)
+                            && m1.get("ad_measurement_enabled").and_then(|v| v.as_bool())
+                                == Some(false)
+                    });
+                if profile_matches && dnt_matches && ps_matches {
+                    return Ok(prefs_path);
+                }
+                map
+            }
             _ => serde_json::Map::new(),
         },
         Err(_) => serde_json::Map::new(),
     };
+
+    std::fs::create_dir_all(&default_dir)
+        .map_err(|e| format!("WebView2 Preferences dizini oluşturulamadı: {e}"))?;
 
     let mut profile_obj = root
         .get("profile")
@@ -515,7 +544,7 @@ pub fn apply_privacy_prefs_to_webview(
         .unwrap_or_default();
     profile_obj.insert(
         "cookie_controls_mode".to_string(),
-        serde_json::json!(if block_third_party_cookies { 1 } else { 0 }),
+        serde_json::json!(desired_mode),
     );
     profile_obj.insert(
         "block_third_party_cookies".to_string(),
@@ -806,5 +835,29 @@ mod tests {
         let fresh_dir = guard.dir.join("fresh");
         let fresh_path = apply_privacy_prefs_to_webview(&fresh_dir, true).unwrap();
         assert!(fresh_path.exists());
+    }
+
+    #[test]
+    fn apply_privacy_prefs_skips_write_when_unchanged_and_fixes_wrong_types() {
+        let guard = TempDirGuard::new("prefs-noop");
+        let prefs_path = guard
+            .dir
+            .join("EBWebView")
+            .join("Default")
+            .join("Preferences");
+        std::fs::create_dir_all(prefs_path.parent().unwrap()).unwrap();
+        let compact = r#"{"profile":{"cookie_controls_mode":1,"block_third_party_cookies":true},"enable_do_not_track":true,"privacy_sandbox":{"m1":{"topics_enabled":false,"fledge_enabled":false,"ad_measurement_enabled":false}}}"#;
+        std::fs::write(&prefs_path, compact).unwrap();
+
+        apply_privacy_prefs_to_webview(&guard.dir, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&prefs_path).unwrap(), compact);
+
+        // Yanlış tip (string "1") yazımı tetiklemeli.
+        let wrong_type = compact.replace(":1,", r#":"1","#);
+        std::fs::write(&prefs_path, &wrong_type).unwrap();
+        apply_privacy_prefs_to_webview(&guard.dir, true).unwrap();
+        let fixed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&prefs_path).unwrap()).unwrap();
+        assert_eq!(fixed["profile"]["cookie_controls_mode"], 1);
     }
 }

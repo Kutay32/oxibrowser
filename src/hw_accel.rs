@@ -194,8 +194,23 @@ pub fn select_all_sleepable_background_tabs(
         .collect()
 }
 
+enum WriteInput {
+    Ready(Result<Vec<u8>, String>),
+    Lazy(Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
+}
+
+impl WriteInput {
+    fn into_bytes(self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Ready(res) => res,
+            Self::Lazy(serializer) => serializer(),
+        }
+    }
+}
+
 enum WriterMsg {
     Write(Result<Vec<u8>, String>),
+    Serialize(Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
     Flush(Sender<Result<(), String>>),
     Shutdown(Sender<Result<(), String>>),
 }
@@ -229,7 +244,18 @@ impl AsyncProfileWriter {
     }
 
     pub(crate) fn enqueue_result(&self, payload: Result<Vec<u8>, String>) -> Result<(), String> {
-        self.tx.send(WriterMsg::Write(payload)).map_err(|_| {
+        self.send_write_msg(WriterMsg::Write(payload))
+    }
+
+    pub(crate) fn enqueue_serialize(
+        &self,
+        serializer: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    ) -> Result<(), String> {
+        self.send_write_msg(WriterMsg::Serialize(Box::new(serializer)))
+    }
+
+    fn send_write_msg(&self, msg: WriterMsg) -> Result<(), String> {
+        self.tx.send(msg).map_err(|_| {
             let error = "Arka plan yazıcı kanalı kapalı".to_string();
             if let Ok(mut slot) = self.last_error.lock() {
                 *slot = Some(error.clone());
@@ -286,42 +312,24 @@ fn writer_loop(
 ) {
     while let Ok(msg) = rx.recv() {
         match msg {
-            WriterMsg::Write(mut latest) => {
-                // Flush ve Shutdown, kendilerinden sonraki yazımlarla birleştirilemez.
-                let barrier = loop {
-                    match rx.try_recv() {
-                        Ok(WriterMsg::Write(newer)) => {
-                            latest = newer;
-                        }
-                        Ok(msg) => break Some(msg),
-                        Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break None,
-                    }
-                };
-
-                let res = latest.and_then(|bytes| write(&bytes));
-                match &res {
-                    Ok(()) => {
-                        if let Ok(mut slot) = last_error.lock() {
-                            *slot = None;
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("Arka plan profil yazımı başarısız: {err}");
-                        if let Ok(mut slot) = last_error.lock() {
-                            *slot = Some(err.clone());
-                        }
-                    }
+            WriterMsg::Write(initial) => {
+                if process_write_batch(
+                    WriteInput::Ready(initial),
+                    &rx,
+                    &last_error,
+                    &mut write,
+                ) {
+                    break;
                 }
-
-                match barrier {
-                    Some(WriterMsg::Flush(ack)) => {
-                        let _ = ack.send(res);
-                    }
-                    Some(WriterMsg::Shutdown(ack)) => {
-                        let _ = ack.send(res);
-                        break;
-                    }
-                    _ => {}
+            }
+            WriterMsg::Serialize(serializer) => {
+                if process_write_batch(
+                    WriteInput::Lazy(serializer),
+                    &rx,
+                    &last_error,
+                    &mut write,
+                ) {
+                    break;
                 }
             }
             WriterMsg::Flush(ack) => {
@@ -342,6 +350,54 @@ fn writer_loop(
                 break;
             }
         }
+    }
+}
+
+fn process_write_batch(
+    mut latest: WriteInput,
+    rx: &Receiver<WriterMsg>,
+    last_error: &Arc<Mutex<Option<String>>>,
+    write: &mut impl FnMut(&[u8]) -> Result<(), String>,
+) -> bool {
+    // Flush ve Shutdown, kendilerinden sonraki yazımlarla birleştirilemez.
+    let barrier = loop {
+        match rx.try_recv() {
+            Ok(WriterMsg::Write(newer)) => {
+                latest = WriteInput::Ready(newer);
+            }
+            Ok(WriterMsg::Serialize(newer)) => {
+                latest = WriteInput::Lazy(newer);
+            }
+            Ok(msg) => break Some(msg),
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break None,
+        }
+    };
+
+    let res = latest.into_bytes().and_then(|bytes| write(&bytes));
+    match &res {
+        Ok(()) => {
+            if let Ok(mut slot) = last_error.lock() {
+                *slot = None;
+            }
+        }
+        Err(err) => {
+            log::warn!("Arka plan profil yazımı başarısız: {err}");
+            if let Ok(mut slot) = last_error.lock() {
+                *slot = Some(err.clone());
+            }
+        }
+    }
+
+    match barrier {
+        Some(WriterMsg::Flush(ack)) => {
+            let _ = ack.send(res);
+            false
+        }
+        Some(WriterMsg::Shutdown(ack)) => {
+            let _ = ack.send(res);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -526,6 +582,80 @@ mod tests {
         assert!(writer.flush().is_ok());
         assert_eq!(writer.last_error(), None);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn async_profile_writer_coalesces_lazy_serialize_and_isolates_barriers() {
+        let (tx, rx) = mpsc::channel();
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let c1 = calls.clone();
+        tx.send(WriterMsg::Serialize(Box::new(move || {
+            c1.lock().unwrap().push("s1");
+            Ok(b"s1".to_vec())
+        })))
+        .unwrap();
+        let c2 = calls.clone();
+        tx.send(WriterMsg::Serialize(Box::new(move || {
+            c2.lock().unwrap().push("s2");
+            Err("serileştirme hatası".to_string())
+        })))
+        .unwrap();
+        tx.send(WriterMsg::Flush(first_tx)).unwrap();
+
+        let c3 = calls.clone();
+        tx.send(WriterMsg::Serialize(Box::new(move || {
+            c3.lock().unwrap().push("s3");
+            Ok(b"s3".to_vec())
+        })))
+        .unwrap();
+        tx.send(WriterMsg::Write(Ok(b"w4".to_vec()))).unwrap();
+        tx.send(WriterMsg::Flush(second_tx)).unwrap();
+        drop(tx);
+
+        let last_err = Arc::new(Mutex::new(None));
+        let mut writes = Vec::new();
+        writer_loop(rx, last_err.clone(), |payload| {
+            writes.push(payload.to_vec());
+            Ok(())
+        });
+
+        assert!(first_rx.recv().unwrap().is_err());
+        assert!(second_rx.recv().unwrap().is_ok());
+        assert_eq!(*calls.lock().unwrap(), vec!["s2"]);
+        assert_eq!(writes, vec![b"w4".to_vec()]);
+        assert_eq!(*last_err.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn async_profile_writer_runs_serialize_off_caller_thread_and_flushes_on_drop() {
+        let guard = TempDirGuard::new("writer-serialize-drop");
+        let path = guard.dir.join("profile.json");
+        let caller_id = thread::current().id();
+        let worker_name = Arc::new(Mutex::new(None::<String>));
+        let worker_id = Arc::new(Mutex::new(None::<thread::ThreadId>));
+        let wn = worker_name.clone();
+        let wid = worker_id.clone();
+
+        {
+            let writer = AsyncProfileWriter::new(path.clone());
+            writer
+                .enqueue_serialize(move || {
+                    *wn.lock().unwrap() = thread::current().name().map(str::to_string);
+                    *wid.lock().unwrap() = Some(thread::current().id());
+                    Ok(br#"{"saved_on_worker":true}"#.to_vec())
+                })
+                .expect("serialize enqueue");
+        }
+
+        assert_eq!(worker_name.lock().unwrap().as_deref(), Some("oxibrowser-io"));
+        assert_ne!(*worker_id.lock().unwrap(), Some(caller_id));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("drop sonrası dosya yazılmış olmalı"),
+            r#"{"saved_on_worker":true}"#
+        );
     }
 
     #[test]

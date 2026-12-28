@@ -190,6 +190,11 @@ impl BrowserUI {
         let mut ubol_install_running = false;
 
         if ubol_enabled
+            && active_extensions_dir.as_ref().is_none_or(|dir| {
+                !dir.join(crate::adblock::UBOL_DIR_NAME)
+                    .join("manifest.json")
+                    .is_file()
+            })
             && crate::adblock::detect_installed_ubol(&profile_dir).is_none()
             && std::env::var_os("OXIBROWSER_OFFLINE").is_none()
         {
@@ -288,7 +293,7 @@ impl BrowserUI {
             pending_webview_focus: Arc::new(Mutex::new(None)),
             pending_find_results: Arc::new(Mutex::new(None)),
             pending_https_upgrades: Arc::new(Mutex::new(Vec::new())),
-            pending_cookie_sweeps: Arc::new(Mutex::new(Vec::new())),
+            pending_cookie_sweeps: Arc::new(Mutex::new(HashSet::new())),
             pending_start_searches: Arc::new(Mutex::new(Vec::new())),
             pending_pick_download_dir: Arc::new(Mutex::new(false)),
             pending_html_fullscreen: Arc::new(Mutex::new(None)),
@@ -296,6 +301,7 @@ impl BrowserUI {
             pending_favicon_results: Arc::new(Mutex::new(Vec::new())),
             pending_favicon_hosts: HashSet::new(),
             favicon_cache: FaviconCache::new(),
+            favicon_fetcher: FaviconFetcher::new(FAVICON_MAX_IN_FLIGHT),
             ext_icon_cache: HashMap::new(),
             pending_media_audio: Arc::new(Mutex::new(Vec::new())),
             last_applied_dark_mode: None,
@@ -426,7 +432,7 @@ struct BrowserApp {
     pending_webview_focus: Arc<Mutex<Option<u32>>>,
     pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
     pending_https_upgrades: Arc<Mutex<Vec<(u32, String)>>>,
-    pending_cookie_sweeps: Arc<Mutex<Vec<(u32, String)>>>,
+    pending_cookie_sweeps: Arc<Mutex<HashSet<u32>>>,
     pending_start_searches: Arc<Mutex<Vec<(u32, String)>>>,
     pending_pick_download_dir: Arc<Mutex<bool>>,
     pending_html_fullscreen: Arc<Mutex<Option<(u32, bool)>>>,
@@ -434,6 +440,7 @@ struct BrowserApp {
     pending_favicon_results: Arc<Mutex<Vec<(u32, String, Option<Arc<Pixmap>>)>>>,
     pending_favicon_hosts: HashSet<String>,
     favicon_cache: FaviconCache,
+    favicon_fetcher: FaviconFetcher,
     ext_icon_cache: HashMap<PathBuf, Option<Arc<Pixmap>>>,
     pending_media_audio: Arc<Mutex<Vec<(u32, bool)>>>,
     last_applied_dark_mode: Option<bool>,
@@ -3250,21 +3257,22 @@ impl BrowserApp {
                 continue;
             };
             if self.favicon_cache.get(&host).is_some()
+                || self.favicon_cache.is_failed(&host)
                 || self.pending_favicon_hosts.contains(&host)
-                || self.pending_favicon_hosts.len() >= 16
+                || self.pending_favicon_hosts.len() >= FAVICON_MAX_IN_FLIGHT
             {
                 continue;
             }
-            self.pending_favicon_hosts.insert(host.clone());
-            let slot = self.pending_favicon_results.clone();
-            let _ = std::thread::Builder::new()
-                .name("oxibrowser-favicon".to_string())
-                .spawn(move || {
-                    let decoded = fetch_favicon_ssrf_safe(&url).map(Arc::new);
-                    if let Ok(mut out) = slot.lock() {
-                        out.push((tab_id, host, decoded));
-                    }
-                });
+            if self.favicon_fetcher.spawn(
+                tab_id,
+                host.clone(),
+                url,
+                self.pending_favicon_results.clone(),
+            ) {
+                self.pending_favicon_hosts.insert(host);
+            } else if self.favicon_fetcher.init_failed {
+                self.favicon_cache.insert_failure(&host);
+            }
         }
 
         let results: Vec<(u32, String, Option<Arc<Pixmap>>)> =
@@ -3288,6 +3296,8 @@ impl BrowserApp {
             if let Some(pixmap) = icon {
                 self.favicon_cache.insert(&host, pixmap);
                 updated = true;
+            } else {
+                self.favicon_cache.insert_failure(&host);
             }
         }
         if updated {
@@ -4320,7 +4330,7 @@ impl BrowserApp {
                 }
                 if matches!(event, PageLoadEvent::Finished) && is_http {
                     if let Ok(mut queue) = cookie_sweeps_for_load.lock() {
-                        queue.push((tab_id, url));
+                        queue.insert(tab_id);
                     }
                 }
             })
@@ -4456,14 +4466,8 @@ impl BrowserApp {
         let active = self.lock_browser().active_tab_id();
         if active.is_some_and(|id| self.handle_cookie_page(id, input)) { return; }
         let mut maybe_cookies = None;
-        let mut wv_purged = 0usize;
         let normalized_preview = input.trim();
-        if normalized_preview == "about:purge-tracker-cookies" {
-            let active_id = self.lock_browser().active_tab_id();
-            if let Some(tab_id) = active_id {
-                wv_purged = self.sweep_webview_tracker_cookies(tab_id, None, true);
-            }
-        } else if matches!(
+        if matches!(
             normalized_preview,
             "about:account"
                 | "about:profile"
@@ -4504,9 +4508,6 @@ impl BrowserApp {
             }
             let source_id = browser.active_tab_id();
             let target = browser.plan_navigation(input);
-            if normalized_preview == "about:purge-tracker-cookies" && wv_purged > 0 {
-                browser.status_message = format!("{wv_purged} izleyici çerez otomatik temizlendi.");
-            }
             let ext_dir = if normalized_preview.starts_with("about:action/ext-")
                 || normalized_preview == "about:adblock-toggle"
             {
@@ -5064,7 +5065,7 @@ impl BrowserApp {
         }
 
         let mut browser = self.lock_browser();
-        let is_incognito = browser.tab(tab_id).map(|t| t.incognito).unwrap_or(false);
+        let is_incognito = browser.tab(tab_id).is_none_or(|t| t.incognito);
         if !is_incognito {
             browser.sync_cookies_from_webview(surviving);
         }
@@ -5075,18 +5076,10 @@ impl BrowserApp {
     }
 
     fn drain_pending_cookie_sweeps(&mut self) {
-        let sweeps: Vec<(u32, String)> = match self.pending_cookie_sweeps.lock() {
-            Ok(mut queue) => queue.drain(..).collect(),
+        let queued_tab_ids: Vec<u32> = match self.pending_cookie_sweeps.lock() {
+            Ok(mut queue) => queue.drain().collect(),
             Err(_) => return,
         };
-        let mut swept_tabs = HashSet::new();
-        for (tab_id, _url) in sweeps {
-            if swept_tabs.insert(tab_id) {
-                // `wry::WebView::cookies()` profildeki tüm alan adlarının çerezlerini döndürdüğü
-                // için burada `None` geçilir; böylece diğer açık sekmelerin işlevsel çerezleri korunur.
-                let _ = self.sweep_webview_tracker_cookies(tab_id, None, false);
-            }
-        }
 
         let pending_force = {
             let mut browser = self.lock_browser();
@@ -5094,13 +5087,33 @@ impl BrowserApp {
             browser.pending_cookie_purge = false;
             flag
         };
-        if pending_force {
-            let mut live_ids: Vec<u32> = self.webviews.keys().copied().collect();
-            live_ids.sort_unstable();
-            let mut total_purged = 0usize;
-            for tab_id in live_ids {
-                total_purged += self.sweep_webview_tracker_cookies(tab_id, None, true);
+
+        if !pending_force && queued_tab_ids.is_empty() {
+            return;
+        }
+        let mut live_ids: Vec<u32> = self.webviews.keys().copied().collect();
+        live_ids.sort_unstable();
+        let targets = {
+            let browser = self.lock_browser();
+            let private: HashSet<u32> = browser.tabs.iter()
+                .filter(|tab| tab.incognito)
+                .map(|tab| tab.id)
+                .collect();
+            plan_cookie_sweep_targets(&queued_tab_ids, &live_ids, pending_force, |id| private.contains(&id))
+        };
+
+        let mut total_purged = 0usize;
+        for (tab_id, force) in targets {
+            // `wry::WebView::cookies()` normal profildeki tüm alan adlarının çerezlerini döndürdüğü
+            // için normal sekmeler tek turda yalnızca bir kez, `None` ile süpürülür; gizli sekmeler
+            // ise birbirleriyle ve normal depoyla birleştirilmeden ayrı ayrı süpürülür.
+            let purged = self.sweep_webview_tracker_cookies(tab_id, None, force);
+            if force {
+                total_purged += purged;
             }
+        }
+
+        if pending_force {
             let refresh_target = {
                 let browser = self.lock_browser();
                 browser.active_tab().and_then(|tab| {
@@ -5520,6 +5533,9 @@ impl BrowserApp {
             #[cfg(windows)]
             if let Err(err) = &res {
                 self.update_store_pages(Some((&ext_id, err)));
+            }
+            if let Ok(ext) = &res {
+                self.ext_icon_cache.remove(&ext.dir);
             }
             let new_active_dir = {
                 let mut browser = self.lock_browser();
@@ -6921,54 +6937,205 @@ fn apply_noactivate_ex_style(window: &Window) {
 #[cfg(not(target_os = "windows"))]
 fn apply_noactivate_ex_style(_window: &Window) {}
 
+const FAVICON_WORKER_THREADS: usize = 2;
+const FAVICON_MAX_IN_FLIGHT: usize = 16;
+
+struct FaviconInFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for FaviconInFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Tembel başlatılan, sınırlı ve paylaşılan Tokio runtime + `reqwest::Client` favicon indiricisi.
+struct FaviconFetcher {
+    runtime: Option<tokio::runtime::Runtime>,
+    client: Option<reqwest::Client>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    max_in_flight: usize,
+    init_failed: bool,
+}
+
+impl FaviconFetcher {
+    fn new(max_in_flight: usize) -> Self {
+        Self {
+            runtime: None,
+            client: None,
+            in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_in_flight,
+            init_failed: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn has_runtime(&self) -> bool {
+        self.runtime.is_some()
+    }
+
+    fn try_acquire(&self) -> Option<FaviconInFlightGuard> {
+        use std::sync::atomic::Ordering;
+        self.in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < self.max_in_flight).then_some(cur + 1)
+            })
+            .ok()?;
+        Some(FaviconInFlightGuard(self.in_flight.clone()))
+    }
+
+    fn ensure_initialized(&mut self) -> Option<(&tokio::runtime::Runtime, reqwest::Client)> {
+        if self.init_failed {
+            return None;
+        }
+        if self.runtime.is_none() || self.client.is_none() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(FAVICON_WORKER_THREADS)
+                .thread_name("oxibrowser-favicon")
+                .enable_all()
+                .build()
+                .ok();
+            let client = build_favicon_client();
+            match (rt, client) {
+                (Some(rt), Some(client)) => {
+                    self.runtime = Some(rt);
+                    self.client = Some(client);
+                }
+                _ => {
+                    self.init_failed = true;
+                    return None;
+                }
+            }
+        }
+        Some((self.runtime.as_ref()?, self.client.as_ref()?.clone()))
+    }
+
+    fn spawn(
+        &mut self,
+        tab_id: u32,
+        host: String,
+        url: String,
+        results: Arc<Mutex<Vec<(u32, String, Option<Arc<Pixmap>>)>>>,
+    ) -> bool {
+        if !favicon_cache::is_safe_favicon_url(&url) {
+            return false;
+        }
+        let Some(guard) = self.try_acquire() else {
+            return false;
+        };
+        let Some((runtime, client)) = self.ensure_initialized() else {
+            drop(guard);
+            return false;
+        };
+        runtime.spawn(async move {
+            let _guard = guard;
+            let bytes = fetch_favicon_bytes_ssrf_safe(&client, &url).await;
+            let decoded = bytes
+                .and_then(|b| favicon_cache::decode_favicon_png_or_ico(&b))
+                .map(Arc::new);
+            if let Ok(mut out) = results.lock() {
+                out.push((tab_id, host, decoded));
+            }
+        });
+        true
+    }
+}
+
+impl Drop for FaviconFetcher {
+    fn drop(&mut self) {
+        self.client.take();
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+fn build_favicon_client() -> Option<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.stop();
+        }
+        if favicon_cache::is_safe_favicon_url(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .redirect(policy)
+        .build()
+        .ok()
+}
+
 /// SSRF ve boyut sınırı (`<= MAX_FAVICON_BYTES`) korumalı favicon indirici.
 /// Yönlendirmeler her adımda `favicon_cache::is_safe_favicon_url` ile denetlenir.
-fn fetch_favicon_ssrf_safe(url: &str) -> Option<Pixmap> {
+async fn fetch_favicon_bytes_ssrf_safe(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     if !favicon_cache::is_safe_favicon_url(url) {
         return None;
     }
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    let bytes = rt.block_on(async move {
-        let policy = reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 3 {
-                return attempt.stop();
-            }
-            if favicon_cache::is_safe_favicon_url(attempt.url().as_str()) {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        });
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(3))
-            .redirect(policy)
-            .build()
-            .ok()?;
-        let mut resp = client.get(url).send().await.ok()?;
-        if !resp.status().is_success() {
+    let mut resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if !favicon_cache::is_safe_favicon_url(resp.url().as_str()) {
+        return None;
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_FAVICON_BYTES as u64 {
             return None;
         }
-        if !favicon_cache::is_safe_favicon_url(resp.url().as_str()) {
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_FAVICON_BYTES {
             return None;
         }
-        if let Some(len) = resp.content_length() {
-            if len > MAX_FAVICON_BYTES as u64 {
-                return None;
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
+/// Tek bir süpürme turunda ortak normal çerez deposunu en fazla bir kez seçer;
+/// gizli sekmeleri birbirleriyle veya normal depoyla birleştirmez.
+fn plan_cookie_sweep_targets(
+    queued_tab_ids: &[u32],
+    live_tab_ids: &[u32],
+    pending_force: bool,
+    mut is_incognito: impl FnMut(u32) -> bool,
+) -> Vec<(u32, bool)> {
+    let live_set: HashSet<u32> = live_tab_ids.iter().copied().collect();
+    let mut targets = Vec::new();
+    let mut normal_swept = false;
+    let mut incognito_swept = HashSet::new();
+
+    if pending_force {
+        for &tab_id in live_tab_ids {
+            if is_incognito(tab_id) {
+                if incognito_swept.insert(tab_id) {
+                    targets.push((tab_id, true));
+                }
+            } else if !normal_swept {
+                normal_swept = true;
+                targets.push((tab_id, true));
             }
         }
-        let mut buf = Vec::new();
-        while let Some(chunk) = resp.chunk().await.ok()? {
-            if buf.len().saturating_add(chunk.len()) > MAX_FAVICON_BYTES {
-                return None;
-            }
-            buf.extend_from_slice(&chunk);
+    }
+
+    for &tab_id in queued_tab_ids {
+        if !live_set.contains(&tab_id) {
+            continue;
         }
-        Some(buf)
-    })?;
-    favicon_cache::decode_favicon_png_or_ico(&bytes)
+        if is_incognito(tab_id) {
+            if incognito_swept.insert(tab_id) {
+                targets.push((tab_id, false));
+            }
+        } else if !normal_swept {
+            normal_swept = true;
+            targets.push((tab_id, false));
+        }
+    }
+
+    targets
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8940,6 +9107,63 @@ mod tests {
         assert_eq!(failed, 1);
         let names: Vec<&str> = surviving.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["SAPISID", "_fbp"]);
+    }
+
+    #[test]
+    fn plan_cookie_sweep_targets_sweeps_normal_once_and_keeps_incognito_separate() {
+        let is_incog = |id: u32| matches!(id, 10 | 11 | 99);
+
+        // Normal kuyrukta birden çok sekme (ve kapalı sekme 77) olsa da ortak normal depo bir kez süpürülür.
+        assert_eq!(
+            plan_cookie_sweep_targets(&[77, 1, 2, 3, 10, 10, 11], &[1, 2, 3, 10, 11], false, is_incog),
+            vec![(1, false), (10, false), (11, false)]
+        );
+
+        // Zorla temizlikte ortak normal depo tek kez force=true ile süpürülür; gizli sekmeler ayrı kalır.
+        assert_eq!(
+            plan_cookie_sweep_targets(&[2, 3, 10], &[1, 2, 3, 10, 11], true, is_incog),
+            vec![(1, true), (10, true), (11, true)]
+        );
+
+        // Bilinmeyen sekme (99 -> gizli gibi korunur) normal yuvayı tüketmez.
+        assert_eq!(
+            plan_cookie_sweep_targets(&[99, 2, 3], &[2, 3, 99], false, is_incog),
+            vec![(99, false), (2, false)]
+        );
+    }
+
+    #[test]
+    fn favicon_fetcher_is_lazy_rejects_unsafe_urls_and_enforces_bound() {
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let mut fetcher = FaviconFetcher::new(FAVICON_MAX_IN_FLIGHT);
+        assert!(!fetcher.has_runtime());
+
+        assert!(!fetcher.spawn(
+            1,
+            "example.com".to_string(),
+            "http://example.com/favicon.ico".to_string(),
+            results.clone()
+        ));
+        assert!(!fetcher.spawn(
+            1,
+            "127.0.0.1".to_string(),
+            "https://127.0.0.1/favicon.ico".to_string(),
+            results.clone()
+        ));
+        assert!(!fetcher.has_runtime());
+        assert_eq!(
+            fetcher.in_flight.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        let mut capped = FaviconFetcher::new(0);
+        assert!(!capped.spawn(
+            1,
+            "example.com".to_string(),
+            "https://example.com/favicon.ico".to_string(),
+            results
+        ));
+        assert!(!capped.has_runtime());
     }
 
     #[test]
