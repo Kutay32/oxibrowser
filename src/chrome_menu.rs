@@ -31,7 +31,7 @@ const VIEW_ROW_H: f32 = 30.0;
 const PALETTE_ROW_Y: f32 = VIEW_ROW_Y + VIEW_ROW_H + 6.0;
 const PALETTE_ROW_H: f32 = 30.0;
 const GROUP2_Y: f32 = PALETTE_ROW_Y + PALETTE_ROW_H + 6.0;
-const GROUP2_H: f32 = 5.0 * ROW_H;
+const GROUP2_H: f32 = 6.0 * ROW_H;
 const FOOTER_DIVIDER_Y: f32 = GROUP2_Y + GROUP2_H + 8.0;
 const FOOTER_Y: f32 = FOOTER_DIVIDER_Y + 4.0;
 const FOOTER_H: f32 = 34.0;
@@ -64,6 +64,7 @@ pub enum MenuAction {
     ToggleTheme,
     ToggleVerticalTabs,
     ToggleSplitView,
+    TogglePinTab,
     CommandPalette,
     Find,
     Security,
@@ -85,6 +86,7 @@ pub struct MenuPopupState {
     pub theme_mode: crate::theme::ThemeMode,
     pub vertical_tabs: bool,
     pub split_view_active: bool,
+    pub active_tab_pinned: bool,
     pub active_download_count: usize,
     pub hovered: Option<MenuAction>,
 }
@@ -114,6 +116,7 @@ const GROUP1_ROWS: &[(MenuAction, &str, &str, &str, bool)] = &[
 ];
 
 const GROUP2_ROWS: &[(MenuAction, &str, &str, &str, bool)] = &[
+    (MenuAction::TogglePinTab, "pin", "Sekmeyi sabitle", "", false),
     (MenuAction::Find, "search", "Sayfada bul", "Ctrl+F", false),
     (MenuAction::Security, "lock", "Güvenlik ve TLS", "", true),
     (MenuAction::Shield, "shield", "OxiShield Kalkanı", "", true),
@@ -369,14 +372,46 @@ fn draw_row_icon_and_text(
         );
     }
 
-    icons::draw_icon(
-        pixmap,
-        icon_name,
-        (PAD_X + 12.0) * scale,
-        (y + (ROW_H - 17.0) * 0.5) * scale,
-        17.0 * scale,
-        icon_color,
-    );
+    if icon_name == "pin" {
+        let cx = (PAD_X + 20.5) * scale;
+        let cy = (y + ROW_H * 0.5) * scale;
+        fill_rounded_rect(
+            pixmap,
+            cx - 4.5 * scale,
+            cy - 5.5 * scale,
+            9.0 * scale,
+            3.0 * scale,
+            1.5 * scale,
+            icon_color,
+        );
+        fill_rounded_rect(
+            pixmap,
+            cx - 3.0 * scale,
+            cy - 2.5 * scale,
+            6.0 * scale,
+            4.5 * scale,
+            1.0 * scale,
+            icon_color,
+        );
+        fill_rounded_rect(
+            pixmap,
+            cx - 0.9 * scale,
+            cy + 2.0 * scale,
+            1.8 * scale,
+            4.5 * scale,
+            0.9 * scale,
+            icon_color,
+        );
+    } else {
+        icons::draw_icon(
+            pixmap,
+            icon_name,
+            (PAD_X + 12.0) * scale,
+            (y + (ROW_H - 17.0) * 0.5) * scale,
+            17.0 * scale,
+            icon_color,
+        );
+    }
 
     let label_max_w = if toggle_pill.is_some() {
         165.0
@@ -801,6 +836,11 @@ pub fn draw_popup_menu(
     let group2_h = GROUP2_H;
     draw_card(pixmap, PAD_X, GROUP2_Y, CARD_W, group2_h, 12.0, scale, palette);
     for (i, &(action, icon_name, label, shortcut, has_chevron)) in GROUP2_ROWS.iter().enumerate() {
+        let toggle = if action == MenuAction::TogglePinTab {
+            Some(state.active_tab_pinned)
+        } else {
+            None
+        };
         draw_row_icon_and_text(
             pixmap,
             GROUP2_Y + i as f32 * ROW_H,
@@ -809,7 +849,7 @@ pub fn draw_popup_menu(
             shortcut,
             has_chevron,
             state.hovered == Some(action),
-            None,
+            toggle,
             scale,
             palette,
         );
@@ -1017,7 +1057,7 @@ mod tests {
     #[test]
     fn popup_hit_rects_do_not_overlap_and_fit_inside_bounds() {
         let rects = popup_hit_rects();
-        assert_eq!(rects.len(), 28);
+        assert_eq!(rects.len(), 29);
         for (i, a) in rects.iter().enumerate() {
             assert!(a.x >= 0.0 && a.y >= 0.0);
             assert!(a.x + a.w <= POPUP_MENU_WIDTH + 0.01);
@@ -1068,6 +1108,7 @@ mod tests {
             theme_mode: crate::theme::ThemeMode::Light,
             vertical_tabs: false,
             split_view_active: false,
+            active_tab_pinned: false,
             active_download_count: 1,
             hovered: Some(MenuAction::History),
         };
@@ -1097,6 +1138,29 @@ mod tests {
             &dark,
         );
         assert!(pixmap.pixel(10, 10).unwrap().red() < 80);
+    }
+
+    #[test]
+    fn toggle_pin_tab_action_is_reachable_via_hit_test_and_keyboard() {
+        let rects = popup_hit_rects();
+        let pin_rect = rects
+            .iter()
+            .find(|r| r.action == MenuAction::TogglePinTab)
+            .expect("TogglePinTab menüde bulunmalı");
+        assert_eq!(
+            hit_test_popup(pin_rect.x + pin_rect.w * 0.5, pin_rect.y + pin_rect.h * 0.5),
+            Some(MenuAction::TogglePinTab)
+        );
+        let mut cursor = keyboard_action(None, true);
+        let mut seen = false;
+        for _ in 0..rects.len() {
+            if cursor == Some(MenuAction::TogglePinTab) {
+                seen = true;
+                break;
+            }
+            cursor = keyboard_action(cursor, true);
+        }
+        assert!(seen);
     }
 
     #[test]

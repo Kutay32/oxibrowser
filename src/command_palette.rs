@@ -28,6 +28,7 @@ pub enum CommandAction {
     SnapLeft,
     SnapRight,
     ToggleFullscreen,
+    TogglePinActiveTab,
     GroupActiveTab,
     AssignGroup(Option<u32>),
     RenameGroup(String),
@@ -167,6 +168,14 @@ fn quick_actions() -> Vec<CommandItem> {
             badge: "Pencere".to_string(),
             action: CommandAction::ToggleFullscreen,
             score: 82,
+        },
+        CommandItem {
+            title: "Sekmeyi sabitle / kaldır".to_string(),
+            subtitle: "Aktif sekmeyi sabitle veya sabitlemeyi kaldır (pin/unpin)".to_string(),
+            shortcut: String::new(),
+            badge: "Sekme".to_string(),
+            action: CommandAction::TogglePinActiveTab,
+            score: 81,
         },
         CommandItem {
             title: "Aktif sekmeyi grupla".to_string(),
@@ -655,6 +664,17 @@ mod tests {
         let ind = filter_commands("indirilenler", &tabs, &[], &[], 8);
         assert_eq!(ind.len(), 1);
         assert_eq!(ind[0].action, CommandAction::OpenDownloads);
+    }
+
+    #[test]
+    fn pin_and_unpin_queries_match_toggle_pin_command() {
+        for q in ["sabitle", "pin", "unpin", "SABİTLE"] {
+            let res = filter_commands(q, &[], &[], &[], 8);
+            assert!(
+                res.iter().any(|item| item.action == CommandAction::TogglePinActiveTab),
+                "query {q:?} TogglePinActiveTab döndürmeli"
+            );
+        }
     }
 
     #[test]

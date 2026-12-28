@@ -200,6 +200,10 @@ pub struct BrowserSettings {
     pub theme_mode: crate::theme::ThemeMode,
     #[serde(default)]
     pub vertical_tabs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shield_enabled: Option<bool>,
+    #[serde(default)]
+    pub shield_https_only: bool,
 }
 
 impl Default for BrowserSettings {
@@ -225,6 +229,8 @@ impl Default for BrowserSettings {
             site_permissions: HashMap::new(),
             theme_mode: crate::theme::ThemeMode::System,
             vertical_tabs: false,
+            shield_enabled: None,
+            shield_https_only: false,
         }
     }
 }
@@ -604,7 +610,12 @@ impl Browser {
             None => crate::adblock::UbolStatus::NotInstalled,
         };
         let mut shield = crate::shield::PrivacyShield::new();
-        shield.enabled = profile.data.settings.adblock_ubol_enabled;
+        shield.enabled = profile
+            .data
+            .settings
+            .shield_enabled
+            .unwrap_or(profile.data.settings.adblock_ubol_enabled);
+        shield.https_only = profile.data.settings.shield_https_only;
         Self {
             tabs: Vec::new(),
             tab_groups: Default::default(),
@@ -740,6 +751,7 @@ impl Browser {
     pub fn toggle_ubol_adblock(&mut self) -> bool {
         let next = !self.profile.data.settings.adblock_ubol_enabled;
         self.profile.data.settings.adblock_ubol_enabled = next;
+        self.profile.data.settings.shield_enabled = Some(next);
         self.shield.enabled = next;
         let _ = crate::extensions::sync_all_active_extensions(
             &self.profile_dir(),
@@ -1322,6 +1334,7 @@ impl Browser {
         if matches!(url.as_str(), "about:shield-toggle" | "about:shield-https-toggle") {
             if url == "about:shield-toggle" {
                 self.shield.enabled = !self.shield.enabled;
+                self.profile.data.settings.shield_enabled = Some(self.shield.enabled);
                 self.status_message = if self.shield.enabled {
                     "OxiShield etkinleştirildi.".to_string()
                 } else {
@@ -1329,12 +1342,14 @@ impl Browser {
                 };
             } else {
                 self.shield.https_only = !self.shield.https_only;
+                self.profile.data.settings.shield_https_only = self.shield.https_only;
                 self.status_message = if self.shield.https_only {
                     "HTTPS-Only modu açıldı (localhost muaf).".to_string()
                 } else {
                     "HTTPS-Only modu kapatıldı.".to_string()
                 };
             }
+            let _ = self.profile.save();
             let target_page = if url == "about:shield-https-toggle"
                 && self.current_url == "about:settings"
             {
@@ -7478,6 +7493,21 @@ mod tests {
         let parsed: BrowserSettings = serde_json::from_str(legacy_settings).unwrap();
         assert_eq!(parsed.theme_mode, crate::theme::ThemeMode::System);
         assert!(!parsed.vertical_tabs);
+        assert_eq!(parsed.shield_enabled, None);
+        assert!(!parsed.shield_https_only);
+
+        let legacy_adblock_off = r#"{
+            "default_search_url": "https://www.google.com/search?q={query}",
+            "restore_session": true,
+            "home_url": "about:welcome",
+            "adblock_ubol_enabled": false
+        }"#;
+        let guard = TempProfileGuard::new("legacy_shield_fallback");
+        let wrapped = format!(r#"{{"settings": {legacy_adblock_off}}}"#);
+        std::fs::write(&guard.path, wrapped).unwrap();
+        let loaded = Browser::with_profile(ProfileStore::load_from_path(guard.path.clone()));
+        assert!(!loaded.shield.enabled);
+        assert!(!loaded.shield.https_only);
 
         let legacy_tab = r#"{ "id": 7, "title": "Eski", "url": "https://example.com" }"#;
         let tab: Tab = serde_json::from_str(legacy_tab).unwrap();
@@ -7529,6 +7559,35 @@ mod tests {
         assert!(reloaded.data.settings.vertical_tabs);
         assert_eq!(reloaded.data.settings.theme_mode, crate::theme::ThemeMode::System);
         drop(guard);
+    }
+
+    #[test]
+    fn shield_enabled_and_https_only_persist_across_reload() {
+        let guard = TempProfileGuard::new("shield_persist");
+        let mut browser = guard.browser();
+        assert!(browser.shield.enabled);
+        assert!(!browser.shield.https_only);
+
+        // Toggle OxiShield off independently from uBOL and enable HTTPS-Only
+        let _ = browser.plan_navigation("about:shield-toggle");
+        let _ = browser.plan_navigation("about:shield-https-toggle");
+        assert!(!browser.shield.enabled);
+        assert!(browser.shield.https_only);
+        assert!(browser.profile.data.settings.adblock_ubol_enabled);
+        assert_eq!(browser.profile.data.settings.shield_enabled, Some(false));
+        assert!(browser.profile.data.settings.shield_https_only);
+
+        let reloaded = Browser::with_profile(ProfileStore::load_from_path(guard.path.clone()));
+        assert!(!reloaded.shield.enabled);
+        assert!(reloaded.shield.https_only);
+
+        // Re-enable OxiShield and disable HTTPS-Only, verify persistence again
+        let mut browser = reloaded;
+        let _ = browser.plan_navigation("about:shield-toggle");
+        let _ = browser.plan_navigation("about:shield-https-toggle");
+        let reloaded2 = Browser::with_profile(ProfileStore::load_from_path(guard.path.clone()));
+        assert!(reloaded2.shield.enabled);
+        assert!(!reloaded2.shield.https_only);
     }
 
     #[test]

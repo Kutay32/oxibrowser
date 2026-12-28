@@ -1,3 +1,9 @@
+//! iOS platform notları.
+//!
+//! Masaüstü pano (`clipboard_get_text`/`clipboard_set_text`), dosya yöneticisinde
+//! gösterme (`show_in_folder`) ve klasör seçici (`pick_folder_dialog`) iOS'ta
+//! desteklenmez (`None` / `false` döner).
+
 pub fn handle_ios_events() {
 }
 
