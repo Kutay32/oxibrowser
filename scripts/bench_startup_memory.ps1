@@ -8,22 +8,24 @@ $ErrorActionPreference = 'Stop'
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class WBench {
-    [StructLayout(LayoutKind.Sequential)] public struct Point {public int X,Y;}
-    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr hwnd,ref Point point);
-    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr key, IntPtr data);
-    public static void NewTab(IntPtr hwnd, int x, int y) {
-        var p = new Point { X = x, Y = y };
-        if (!ScreenToClient(hwnd,ref p)) throw new Exception("No window");
-        var pos = (IntPtr)((p.Y << 16) | (p.X & 0xffff));
-        foreach(uint m in new uint[]{0x200,0x201,0x202})
-            if (!PostMessage(hwnd,m,(IntPtr)(m == 0x201 ? 1 : 0),pos)) throw new Exception("New tab click failed");
-    }
+function Invoke-NewTabButton {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($proc.HasExited) { throw 'Browser closed while clicking New Tab' }
+        $button = $root.FindFirst([System.Windows.Automation.TreeScope]::Children,$newFilter)
+        if ($button) {
+            try {
+                $pattern = $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+                $pattern.Invoke()
+                return
+            } catch [System.Windows.Automation.ElementNotAvailableException] {
+                # AccessKit may refresh the node between FindFirst and Invoke.
+            }
+        }
+        Start-Sleep -Milliseconds 40
+    } while ($watch.ElapsedMilliseconds -lt 5000)
+    throw 'New tab button InvokePattern unavailable'
 }
-"@
 function Get-TreeMemoryMb([int]$rootPid) {
     $all = Get-CimInstance -Query 'SELECT ProcessId, ParentProcessId, Name, WorkingSetSize FROM Win32_Process'
     $queue = [System.Collections.Generic.Queue[int]]::new()
@@ -114,9 +116,7 @@ try {
             $samples = @()
             foreach ($target in $counts) {
                 while ($tabs -lt $target) {
-                    $button = $root.FindFirst([System.Windows.Automation.TreeScope]::Children,$newFilter)
-                    $rect = $button.Current.BoundingRectangle
-                    [WBench]::NewTab($hwnd,($rect.X+$rect.Width/2),($rect.Y+$rect.Height/2))
+                    Invoke-NewTabButton
                     $tabs = Wait-TabCount ($tabs + 1)
                 }
                 Start-Sleep -Milliseconds 1200

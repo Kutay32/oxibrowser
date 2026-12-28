@@ -224,6 +224,7 @@ impl BrowserUI {
             mouse_down: false,
             modifiers: winit::keyboard::ModifiersState::empty(),
             webviews: HashMap::new(),
+            webview_states: HashMap::new(),
             last_autofill_keys: HashMap::new(),
             launch_hw_args,
             web_context,
@@ -362,6 +363,7 @@ struct BrowserApp {
     mouse_down: bool,
     modifiers: winit::keyboard::ModifiersState,
     webviews: HashMap<u32, WebView>,
+    webview_states: HashMap<u32, WebViewAppliedState>,
     last_autofill_keys: HashMap<u32, String>,
     launch_hw_args: String,
     web_context: wry::WebContext,
@@ -2113,6 +2115,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale_factor = scale_factor;
+                self.update_webview_bounds();
                 self.request_redraw();
             }
             _ => {}
@@ -2355,6 +2358,319 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WebViewBoundsKey {
+    x_bits: u64,
+    y_bits: u64,
+    w_bits: u64,
+    h_bits: u64,
+    scale_bits: u64,
+}
+
+impl WebViewBoundsKey {
+    fn canonical_f64_bits(value: f64) -> u64 {
+        if value == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            value.to_bits()
+        }
+    }
+
+    fn from_logical(x: f64, y: f64, w: f64, h: f64, scale: f64) -> Self {
+        Self {
+            x_bits: Self::canonical_f64_bits(x),
+            y_bits: Self::canonical_f64_bits(y),
+            w_bits: Self::canonical_f64_bits(w),
+            h_bits: Self::canonical_f64_bits(h),
+            scale_bits: Self::canonical_f64_bits(scale),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WebViewAppliedState {
+    visible: Option<bool>,
+    bounds: Option<WebViewBoundsKey>,
+    zoom_percent: Option<u16>,
+    #[cfg(windows)]
+    low_memory: Option<bool>,
+    #[cfg(windows)]
+    low_memory_unsupported: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TabWebViewMeta {
+    id: u32,
+    zoom_percent: u16,
+    audible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WebViewSyncPlan {
+    touch_last_active: bool,
+    apply_bounds: bool,
+    apply_zoom: bool,
+    apply_visible: Option<bool>,
+    want_low_memory: bool,
+}
+
+fn should_apply_bounds(
+    visible: Option<bool>,
+    cached: Option<WebViewBoundsKey>,
+    next: WebViewBoundsKey,
+) -> bool {
+    visible != Some(false) && cached != Some(next)
+}
+
+fn should_touch_last_active(prev_visible: Option<bool>, next_visible: bool) -> bool {
+    next_visible || prev_visible == Some(true)
+}
+
+fn should_use_low_memory(visible: bool, audible: bool) -> bool {
+    !visible && !audible
+}
+
+#[cfg(any(windows, test))]
+fn should_apply_memory_target(cached: Option<bool>, desired: bool) -> bool {
+    match (cached, desired) {
+        (None, false) => false, // WebView2 defaults to NORMAL
+        (Some(current), next) => current != next,
+        (None, true) => true,
+    }
+}
+
+fn plan_webview_sync(
+    state: &WebViewAppliedState,
+    next_visible: bool,
+    next_bounds: WebViewBoundsKey,
+    next_zoom_percent: u16,
+    audible: bool,
+) -> WebViewSyncPlan {
+    WebViewSyncPlan {
+        touch_last_active: should_touch_last_active(state.visible, next_visible),
+        apply_bounds: next_visible && state.bounds != Some(next_bounds),
+        apply_zoom: next_visible && state.zoom_percent != Some(next_zoom_percent),
+        apply_visible: (state.visible != Some(next_visible)).then_some(next_visible),
+        want_low_memory: should_use_low_memory(next_visible, audible),
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryTargetOutcome {
+    Applied,
+    Unsupported,
+    Failed,
+}
+
+#[cfg(windows)]
+fn apply_webview_memory_target(webview: &WebView, low_memory: bool) -> MemoryTargetOutcome {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+
+    let Ok(webview19) = webview.webview().cast::<ICoreWebView2_19>() else {
+        return MemoryTargetOutcome::Unsupported;
+    };
+    let level = if low_memory {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    if unsafe { webview19.SetMemoryUsageTargetLevel(level).is_ok() } {
+        MemoryTargetOutcome::Applied
+    } else {
+        MemoryTargetOutcome::Failed
+    }
+}
+
+fn sync_webview_memory_target(
+    webview: &WebView,
+    state: &mut WebViewAppliedState,
+    want_low_memory: bool,
+) {
+    #[cfg(windows)]
+    {
+        if state.low_memory_unsupported
+            || !should_apply_memory_target(state.low_memory, want_low_memory)
+        {
+            return;
+        }
+        match apply_webview_memory_target(webview, want_low_memory) {
+            MemoryTargetOutcome::Applied => state.low_memory = Some(want_low_memory),
+            MemoryTargetOutcome::Unsupported => state.low_memory_unsupported = true,
+            MemoryTargetOutcome::Failed => {}
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (webview, state, want_low_memory);
+}
+
+#[cfg(test)]
+mod webview_sync_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_key_canonicalizes_negative_zero_and_tracks_scale() {
+        let pos = WebViewBoundsKey::from_logical(0.0, 87.0, 1200.0, 713.0, 1.0);
+        let neg = WebViewBoundsKey::from_logical(-0.0, 87.0, 1200.0, 713.0, 1.0);
+        let rescaled = WebViewBoundsKey::from_logical(0.0, 87.0, 1200.0, 713.0, 1.5);
+        let shifted = WebViewBoundsKey::from_logical(1.0, 87.0, 1200.0, 713.0, 1.0);
+        assert_eq!(pos, neg);
+        assert_ne!(pos, rescaled);
+        assert_ne!(pos, shifted);
+    }
+
+    #[test]
+    fn plan_skips_redundant_calls_for_unchanged_visible_and_hidden_tabs() {
+        let bounds = WebViewBoundsKey::from_logical(0.0, 87.0, 1200.0, 713.0, 1.0);
+        let visible_state = WebViewAppliedState {
+            visible: Some(true),
+            bounds: Some(bounds),
+            zoom_percent: Some(100),
+            ..WebViewAppliedState::default()
+        };
+        assert_eq!(
+            plan_webview_sync(&visible_state, true, bounds, 100, false),
+            WebViewSyncPlan {
+                touch_last_active: true,
+                apply_bounds: false,
+                apply_zoom: false,
+                apply_visible: None,
+                want_low_memory: false,
+            }
+        );
+
+        let hidden_state = WebViewAppliedState {
+            visible: Some(false),
+            bounds: Some(bounds),
+            zoom_percent: Some(100),
+            ..WebViewAppliedState::default()
+        };
+        let other_bounds = WebViewBoundsKey::from_logical(0.0, 87.0, 1400.0, 900.0, 1.0);
+        assert_eq!(
+            plan_webview_sync(&hidden_state, false, other_bounds, 125, false),
+            WebViewSyncPlan {
+                touch_last_active: false,
+                apply_bounds: false,
+                apply_zoom: false,
+                apply_visible: None,
+                want_low_memory: true,
+            }
+        );
+    }
+
+    #[test]
+    fn plan_tracks_tab_last_active_on_foreground_and_background_transitions() {
+        let cases = [
+            (None, true, true),
+            (Some(false), true, true),
+            (Some(true), true, true),
+            (Some(true), false, true),
+            (Some(false), false, false),
+            (None, false, false),
+        ];
+        for (prev_visible, next_visible, expected) in cases {
+            assert_eq!(
+                should_touch_last_active(prev_visible, next_visible),
+                expected,
+                "prev={prev_visible:?} next={next_visible}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_applies_bounds_and_zoom_when_hidden_or_new_tab_becomes_visible() {
+        let old_bounds = WebViewBoundsKey::from_logical(0.0, 87.0, 1200.0, 713.0, 1.0);
+        let new_bounds = WebViewBoundsKey::from_logical(220.0, 87.0, 980.0, 713.0, 1.25);
+
+        let fresh = WebViewAppliedState::default();
+        assert_eq!(
+            plan_webview_sync(&fresh, true, new_bounds, 100, false),
+            WebViewSyncPlan {
+                touch_last_active: true,
+                apply_bounds: true,
+                apply_zoom: true,
+                apply_visible: Some(true),
+                want_low_memory: false,
+            }
+        );
+
+        let hidden = WebViewAppliedState {
+            visible: Some(false),
+            bounds: Some(old_bounds),
+            zoom_percent: Some(100),
+            ..WebViewAppliedState::default()
+        };
+        assert_eq!(
+            plan_webview_sync(&hidden, true, new_bounds, 125, false),
+            WebViewSyncPlan {
+                touch_last_active: true,
+                apply_bounds: true,
+                apply_zoom: true,
+                apply_visible: Some(true),
+                want_low_memory: false,
+            }
+        );
+    }
+
+    #[test]
+    fn plan_protects_audible_and_visible_tabs_from_low_memory() {
+        assert!(!should_use_low_memory(true, false));
+        assert!(!should_use_low_memory(true, true));
+        assert!(!should_use_low_memory(false, true));
+        assert!(should_use_low_memory(false, false));
+
+        let bounds = WebViewBoundsKey::from_logical(0.0, 87.0, 1200.0, 713.0, 1.0);
+        let state = WebViewAppliedState {
+            visible: Some(false),
+            bounds: Some(bounds),
+            zoom_percent: Some(100),
+            ..WebViewAppliedState::default()
+        };
+        assert!(!plan_webview_sync(&state, false, bounds, 100, true).want_low_memory);
+        assert!(plan_webview_sync(&state, false, bounds, 100, false).want_low_memory);
+    }
+
+    #[test]
+    fn should_apply_memory_target_avoids_redundant_and_default_normal_calls() {
+        assert!(!should_apply_memory_target(None, false));
+        assert!(should_apply_memory_target(None, true));
+        assert!(!should_apply_memory_target(Some(true), true));
+        assert!(should_apply_memory_target(Some(true), false));
+        assert!(!should_apply_memory_target(Some(false), false));
+        assert!(should_apply_memory_target(Some(false), true));
+    }
+
+    #[test]
+    fn should_apply_bounds_skips_hidden_and_unchanged_tabs() {
+        let a = WebViewBoundsKey::from_logical(0.0, 87.0, 1200.0, 713.0, 1.0);
+        let b = WebViewBoundsKey::from_logical(0.0, 87.0, 1440.0, 813.0, 1.0);
+        assert!(should_apply_bounds(None, None, a));
+        assert!(should_apply_bounds(Some(true), None, a));
+        assert!(!should_apply_bounds(Some(true), Some(a), a));
+        assert!(should_apply_bounds(Some(true), Some(a), b));
+        assert!(!should_apply_bounds(Some(false), None, b));
+        assert!(!should_apply_bounds(Some(false), Some(a), b));
+    }
+
+    #[test]
+    fn webview_bounds_and_key_matches_webview_bounds_for() {
+        let (rect, key) =
+            BrowserApp::webview_bounds_and_key_for(2400, 1600, 2.0, CHROME_HEIGHT as f64, 0.0);
+        let legacy = BrowserApp::webview_bounds_for(2400, 1600, 2.0, CHROME_HEIGHT as f64, 0.0);
+        assert_eq!(rect.position, legacy.position);
+        assert_eq!(rect.size, legacy.size);
+        assert_eq!(
+            key,
+            WebViewBoundsKey::from_logical(0.0, CHROME_HEIGHT as f64, 1200.0, 800.0 - CHROME_HEIGHT as f64, 2.0)
+        );
     }
 }
 
@@ -3411,6 +3727,7 @@ impl BrowserApp {
             return;
         }
         let mut changed = false;
+        let mut memory_updates = Vec::new();
         {
             let mut browser = self.lock_browser();
             for (tab_id, audible) in events {
@@ -3418,11 +3735,13 @@ impl BrowserApp {
                     if tab.audible != audible {
                         tab.audible = audible;
                         changed = true;
+                        memory_updates.push((tab_id, audible));
                     }
                 }
             }
         }
         if changed {
+            self.update_background_memory_for_audio(&memory_updates);
             self.request_redraw();
         }
     }
@@ -3757,6 +4076,24 @@ impl BrowserApp {
         self.request_redraw();
     }
 
+    fn webview_bounds_and_key_for(
+        physical_width: u32,
+        physical_height: u32,
+        scale: f64,
+        logical_chrome: f64,
+        sidebar_width: f64,
+    ) -> (WryRect, WebViewBoundsKey) {
+        let width = (physical_width as f64 / scale - sidebar_width).max(1.0);
+        let height = ((physical_height as f64 / scale) - logical_chrome).max(1.0);
+        let rect = WryRect {
+            position: WryLogicalPosition::new(sidebar_width, logical_chrome).into(),
+            size: WryLogicalSize::new(width, height).into(),
+        };
+        let key = WebViewBoundsKey::from_logical(sidebar_width, logical_chrome, width, height, scale);
+        (rect, key)
+    }
+
+    #[cfg(test)]
     fn webview_bounds_for(
         physical_width: u32,
         physical_height: u32,
@@ -3764,14 +4101,14 @@ impl BrowserApp {
         logical_chrome: f64,
         sidebar_width: f64,
     ) -> WryRect {
-        WryRect {
-            position: WryLogicalPosition::new(sidebar_width, logical_chrome).into(),
-            size: WryLogicalSize::new(
-                (physical_width as f64 / scale - sidebar_width).max(1.0),
-                ((physical_height as f64 / scale) - logical_chrome).max(1.0),
-            )
-            .into(),
-        }
+        Self::webview_bounds_and_key_for(
+            physical_width,
+            physical_height,
+            scale,
+            logical_chrome,
+            sidebar_width,
+        )
+        .0
     }
 
     fn snap_window(&mut self, side: crate::win_focus::SnapSide) {
@@ -3878,7 +4215,7 @@ impl BrowserApp {
         }
     }
 
-    fn current_webview_bounds(&self) -> WryRect {
+    fn current_webview_bounds_with_key(&self) -> (WryRect, WebViewBoundsKey) {
         let size = self
             .window
             .as_ref()
@@ -3889,7 +4226,7 @@ impl BrowserApp {
         } else {
             self.top_chrome_height() as f64
         };
-        Self::webview_bounds_for(
+        Self::webview_bounds_and_key_for(
             size.width,
             size.height,
             self.scale_factor,
@@ -3898,27 +4235,55 @@ impl BrowserApp {
         )
     }
 
+    fn current_webview_bounds(&self) -> WryRect {
+        self.current_webview_bounds_with_key().0
+    }
+
+    fn update_background_memory_for_audio(&mut self, updates: &[(u32, bool)]) {
+        for &(tab_id, audible) in updates {
+            let Some(webview) = self.webviews.get(&tab_id) else {
+                continue;
+            };
+            let state = self.webview_states.entry(tab_id).or_default();
+            if state.visible == Some(false) {
+                sync_webview_memory_target(webview, state, should_use_low_memory(false, audible));
+            } else if audible {
+                sync_webview_memory_target(webview, state, false);
+            }
+        }
+    }
+
     fn sync_webviews(&mut self) {
         #[cfg(windows)]
         { self.extension_ui.popup = None; }
-        let groups = self.lock_browser().tab_groups.clone();
-        self.tab_groups = groups;
         let Some(window) = self.window.clone() else {
+            let groups = self.lock_browser().tab_groups.clone();
+            self.tab_groups = groups;
             return;
         };
 
-        let (tabs, active_id, url_bar_focused) = {
+        let (tabs, open_ids, active_id, url_bar_focused, groups) = {
             let browser = self.lock_browser();
-            (browser.tabs.clone(), browser.active_tab_id(), browser.url_bar_focused)
+            let mut metas = Vec::with_capacity(browser.tabs.len());
+            let mut ids = HashSet::with_capacity(browser.tabs.len());
+            for tab in &browser.tabs {
+                ids.insert(tab.id);
+                metas.push(TabWebViewMeta {
+                    id: tab.id,
+                    zoom_percent: tab.zoom_percent,
+                    audible: tab.audible,
+                });
+            }
+            (metas, ids, browser.active_tab_id(), browser.url_bar_focused, browser.tab_groups.clone())
         };
+        self.tab_groups = groups;
 
-        self.webviews
-            .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
-        self.tab_last_active
-            .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
+        self.webviews.retain(|id, _| open_ids.contains(id));
+        self.webview_states.retain(|id, _| open_ids.contains(id));
+        self.tab_last_active.retain(|id, _| open_ids.contains(id));
 
         if self.split_view.active {
-            let open = |id| tabs.iter().any(|t| Some(t.id) == id);
+            let open = |id: Option<u32>| id.is_some_and(|id| open_ids.contains(&id));
             if !open(self.split_view.left_tab_id) || !open(self.split_view.right_tab_id) {
                 self.split_view.active = false;
                 self.split_view.focused = None;
@@ -3953,12 +4318,16 @@ impl BrowserApp {
             }
         }
 
+        let now = Instant::now();
         for id in needed_ids {
-            self.tab_last_active.insert(id, Instant::now());
             if !self.webviews.contains_key(&id) {
+                self.webview_states.remove(&id);
                 match self.create_webview_for_tab(&window, id) {
                     Ok(webview) => {
+                        self.lock_browser().startup_metrics.record_first_webview();
                         self.webviews.insert(id, webview);
+                        self.webview_states.insert(id, WebViewAppliedState::default());
+                        self.tab_last_active.insert(id, now);
                     }
                     Err(err) => {
                         let mut browser = self.lock_browser();
@@ -3977,8 +4346,9 @@ impl BrowserApp {
         }
 
         let size = window.inner_size();
-        let logical_w = size.width as f32 / self.scale_factor as f32;
-        let logical_h = size.height as f32 / self.scale_factor as f32;
+        let scale = self.scale_factor;
+        let logical_w = size.width as f32 / scale as f32;
+        let logical_h = size.height as f32 / scale as f32;
         let top_chrome = if self.fullscreen.is_active() {
             0.0
         } else {
@@ -3991,38 +4361,87 @@ impl BrowserApp {
             self.split_view
                 .compute_split_bounds(logical_w, logical_h, top_chrome, sidebar_w)
         };
-        let single_bounds = self.current_webview_bounds();
+        let (single_bounds, single_bounds_key) = self.current_webview_bounds_with_key();
 
         for tab in &tabs {
             if let Some(webview) = self.webviews.get(&tab.id) {
-                let (visible, bounds) = if let Some((lrect, rrect, _)) = split_rects {
+                let (visible, bounds, bounds_key) = if let Some((lrect, rrect, _)) = split_rects {
                     if self.split_view.left_tab_id == Some(tab.id) {
+                        let (x, y, w, h) = (
+                            lrect.0 as f64,
+                            lrect.1 as f64,
+                            lrect.2.max(1.0) as f64,
+                            lrect.3.max(1.0) as f64,
+                        );
                         (
                             true,
                             WryRect {
-                                position: WryLogicalPosition::new(lrect.0 as f64, lrect.1 as f64).into(),
-                                size: WryLogicalSize::new(lrect.2.max(1.0) as f64, lrect.3.max(1.0) as f64).into(),
+                                position: WryLogicalPosition::new(x, y).into(),
+                                size: WryLogicalSize::new(w, h).into(),
                             },
+                            WebViewBoundsKey::from_logical(x, y, w, h, scale),
                         )
                     } else if self.split_view.right_tab_id == Some(tab.id) {
+                        let (x, y, w, h) = (
+                            rrect.0 as f64,
+                            rrect.1 as f64,
+                            rrect.2.max(1.0) as f64,
+                            rrect.3.max(1.0) as f64,
+                        );
                         (
                             true,
                             WryRect {
-                                position: WryLogicalPosition::new(rrect.0 as f64, rrect.1 as f64).into(),
-                                size: WryLogicalSize::new(rrect.2.max(1.0) as f64, rrect.3.max(1.0) as f64).into(),
+                                position: WryLogicalPosition::new(x, y).into(),
+                                size: WryLogicalSize::new(w, h).into(),
                             },
+                            WebViewBoundsKey::from_logical(x, y, w, h, scale),
                         )
                     } else {
-                        (false, single_bounds)
+                        (false, single_bounds, single_bounds_key)
                     }
                 } else {
-                    (active_id == Some(tab.id), single_bounds)
+                    (active_id == Some(tab.id), single_bounds, single_bounds_key)
                 };
-                let _ = webview.set_visible(visible);
-                let _ = webview.set_bounds(bounds);
-                let _ = webview.zoom(tab.zoom_percent as f64 / 100.0);
-                if visible && active_id == Some(tab.id) && !url_bar_focused {
-                    let _ = webview.focus();
+                let state = self.webview_states.entry(tab.id).or_default();
+                let plan = plan_webview_sync(
+                    state,
+                    visible,
+                    bounds_key,
+                    tab.zoom_percent,
+                    tab.audible,
+                );
+                if plan.touch_last_active {
+                    self.tab_last_active.insert(tab.id, now);
+                } else {
+                    self.tab_last_active.entry(tab.id).or_insert(now);
+                }
+                if visible {
+                    sync_webview_memory_target(webview, state, plan.want_low_memory);
+                    if plan.apply_bounds && webview.set_bounds(bounds).is_ok() {
+                        state.bounds = Some(bounds_key);
+                    }
+                    if plan.apply_zoom
+                        && webview.zoom(tab.zoom_percent as f64 / 100.0).is_ok()
+                    {
+                        state.zoom_percent = Some(tab.zoom_percent);
+                    }
+                    if let Some(next_visible) = plan.apply_visible {
+                        if webview.set_visible(next_visible).is_ok() {
+                            state.visible = Some(next_visible);
+                        }
+                    }
+                    if active_id == Some(tab.id) && !url_bar_focused {
+                        let _ = webview.focus();
+                    }
+                } else {
+                    if let Some(next_visible) = plan.apply_visible {
+                        if webview.set_visible(next_visible).is_ok() {
+                            state.visible = Some(next_visible);
+                        }
+                    }
+                    if state.visible == Some(false) {
+                        sync_webview_memory_target(webview, state, plan.want_low_memory);
+                    }
                 }
             }
         }
@@ -4086,6 +4505,7 @@ impl BrowserApp {
                 .map(|&(_, _, _, incog)| incog)
                 .unwrap_or(false);
             if let Some(webview) = self.webviews.remove(&tab_id) {
+                self.webview_states.remove(&tab_id);
                 if incognito {
                     let _ = webview.clear_all_browsing_data();
                 }
@@ -4106,8 +4526,7 @@ impl BrowserApp {
 
     fn create_webview_for_tab(&mut self, window: &Arc<Window>, tab_id: u32) -> Result<WebView, String> {
         let (target, incognito, adblock_enabled, cookie_policy) = {
-            let mut browser = self.lock_browser();
-            browser.startup_metrics.record_first_webview();
+            let browser = self.lock_browser();
             let tab = browser.tab(tab_id);
             let incog = tab.map(|t| t.incognito).unwrap_or(false);
             let tgt = tab
@@ -4507,9 +4926,17 @@ impl BrowserApp {
             self.sync_webviews();
             return;
         }
-        let bounds = self.current_webview_bounds();
-        for webview in self.webviews.values() {
-            let _ = webview.set_bounds(bounds);
+        let (bounds, bounds_key) = self.current_webview_bounds_with_key();
+        let active_id = self.lock_browser().active_tab_id();
+        if let Some(tab_id) = active_id {
+            if let Some(webview) = self.webviews.get(&tab_id) {
+                let state = self.webview_states.entry(tab_id).or_default();
+                if should_apply_bounds(state.visible, state.bounds, bounds_key)
+                    && webview.set_bounds(bounds).is_ok()
+                {
+                    state.bounds = Some(bounds_key);
+                }
+            }
         }
     }
 
@@ -4725,6 +5152,8 @@ impl BrowserApp {
                 let _ = webview.clear_all_browsing_data();
             }
         }
+        self.webview_states.remove(&tab_id);
+        self.tab_last_active.remove(&tab_id);
         self.sync_webviews();
         self.dismissed_unlock_banners.retain(|(id, _)| *id != tab_id);
         self.last_banner_check_key = None;
@@ -4976,20 +5405,28 @@ impl BrowserApp {
     }
 
     fn zoom_active(&mut self, change: ZoomChange) {
-        let zoom = {
+        let (tab_id, zoom) = {
             let mut browser = self.lock_browser();
-            match change {
+            let tab_id = browser.active_tab_id();
+            let zoom = match change {
                 ZoomChange::In => browser.zoom_in(),
                 ZoomChange::Out => browser.zoom_out(),
                 ZoomChange::Reset => browser.reset_zoom(),
-            }
+            };
+            (tab_id, zoom)
         };
-        if let Some(webview) = self.active_webview() {
-            if webview.zoom(zoom as f64 / 100.0).is_err() {
-                let _ = webview.evaluate_script(&format!(
-                    "document.documentElement.style.zoom = '{}%'",
-                    zoom
-                ));
+        if let Some(tab_id) = tab_id {
+            if let Some(webview) = self.webviews.get(&tab_id) {
+                let state = self.webview_states.entry(tab_id).or_default();
+                if webview.zoom(zoom as f64 / 100.0).is_ok() {
+                    state.zoom_percent = Some(zoom);
+                } else {
+                    state.zoom_percent = None;
+                    let _ = webview.evaluate_script(&format!(
+                        "document.documentElement.style.zoom = '{}%'",
+                        zoom
+                    ));
+                }
             }
         }
         self.request_redraw();
