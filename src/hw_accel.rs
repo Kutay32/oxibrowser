@@ -153,8 +153,94 @@ pub fn build_browser_launch_args(
     out
 }
 
+/// `about_to_wait` ve yükleme animasyonu zamanlama sabitleri.
+pub const SLEEP_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+pub const BACKGROUND_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+pub const LOADING_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+pub const LOADING_ANIMATION_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(12);
+
 pub fn protect_split_panes(candidates: &mut Vec<u32>, split: &crate::tab_groups::SplitViewState) {
     candidates.retain(|id| !split.contains(*id));
+}
+
+/// Ses çalan (`audible`) sekmeleri hem otomatik hem manuel uyutma listesinden çıkarır.
+pub fn protect_audible_tabs(candidates: &mut Vec<u32>, audible_tab_ids: &[u32]) {
+    candidates.retain(|id| !audible_tab_ids.contains(id));
+}
+
+/// Yükleme animasyonunun süre sınırı içinde kalan süresini döndürür;
+/// süre dolduysa `None` döner ve sürekli yeniden çizim durdurulur.
+pub fn loading_animation_remaining(
+    now: std::time::Instant,
+    started_at: std::time::Instant,
+) -> Option<std::time::Duration> {
+    let elapsed = now.saturating_duration_since(started_at);
+    if elapsed >= LOADING_ANIMATION_MAX_DURATION {
+        None
+    } else {
+        Some(LOADING_ANIMATION_MAX_DURATION - elapsed)
+    }
+}
+
+/// Yükleme animasyonunun bir sonraki kareye kadar bekleme süresini döndürür.
+/// Süre sınırı dolduysa `None`, kare zamanı geldiyse `Some(Duration::ZERO)` döner.
+pub fn next_loading_frame_wait(
+    now: std::time::Instant,
+    started_at: std::time::Instant,
+    last_frame: Option<std::time::Instant>,
+) -> Option<std::time::Duration> {
+    let remaining = loading_animation_remaining(now, started_at)?;
+    let frame_wait = match last_frame {
+        Some(last) => LOADING_FRAME_INTERVAL.saturating_sub(now.saturating_duration_since(last)),
+        None => std::time::Duration::ZERO,
+    };
+    Some(frame_wait.min(remaining))
+}
+
+/// Arka plan işleri (favicon, uBOL, CWS) sürüyorsa yoklama aralığını döndürür.
+pub fn background_poll_wait(
+    pending_favicon: bool,
+    ubol_install_running: bool,
+    cws_installs_pending: bool,
+) -> Option<std::time::Duration> {
+    (pending_favicon || ubol_install_running || cws_installs_pending)
+        .then_some(BACKGROUND_POLL_INTERVAL)
+}
+
+/// Bir sonraki otomatik sekme uyutma taraması için bekleme süresini döndürür.
+/// `eligible_last_active`, canlı, arka plan, sabitlenmemiş, yüklenmeyen, split dışında
+/// ve ses çalmayan sekmelerin son etkinlik zamanlarını içerir.
+pub fn next_sleep_sweep_wait(
+    now: std::time::Instant,
+    last_sleep_sweep: std::time::Instant,
+    memory_saver_enabled: bool,
+    threshold_secs: u64,
+    eligible_last_active: &[std::time::Instant],
+) -> Option<std::time::Duration> {
+    if !memory_saver_enabled || threshold_secs == 0 || eligible_last_active.is_empty() {
+        return None;
+    }
+    let threshold = std::time::Duration::from_secs(threshold_secs);
+    let earliest_tab_wait = eligible_last_active
+        .iter()
+        .map(|&last| threshold.saturating_sub(now.saturating_duration_since(last)))
+        .min()?;
+    let sweep_wait =
+        SLEEP_SWEEP_INTERVAL.saturating_sub(now.saturating_duration_since(last_sleep_sweep));
+    Some(earliest_tab_wait.max(sweep_wait))
+}
+
+/// Aday bekleme sürelerinden en yakın güvenli `Instant` hedefini seçer.
+pub fn next_wait_deadline(
+    now: std::time::Instant,
+    waits: &[Option<std::time::Duration>],
+) -> Option<std::time::Instant> {
+    waits
+        .iter()
+        .copied()
+        .flatten()
+        .min()
+        .and_then(|d| now.checked_add(d))
 }
 
 /// Memory Saver: uyutulması gereken boşta kalan arka plan sekmelerini seçer.
@@ -434,6 +520,121 @@ mod tests {
             protect_split_panes(&mut ids, &split);
             assert_eq!(ids, vec![2]);
         }
+    }
+
+    #[test]
+    fn audible_tabs_are_protected_for_both_sleep_modes() {
+        let split = crate::tab_groups::SplitViewState {
+            active: true, left_tab_id: Some(1), right_tab_id: Some(3), ..Default::default()
+        };
+        let candidates = [
+            (1, false, false), // split sol
+            (2, false, false), // sesli arka plan
+            (3, false, false), // aktif + split sağ
+            (4, true, false),  // sabit
+            (5, false, true),  // yükleniyor
+            (6, false, false), // uyutulabilir
+        ];
+        let aged = candidates.map(|(id, p, l)| (id, p, l, 600));
+        for mut ids in [
+            select_tabs_to_sleep(&aged, Some(3), true, 300),
+            select_all_sleepable_background_tabs(&candidates, Some(3)),
+        ] {
+            protect_split_panes(&mut ids, &split);
+            protect_audible_tabs(&mut ids, &[2]);
+            assert_eq!(ids, vec![6]);
+        }
+    }
+
+    #[test]
+    fn loading_animation_respects_frame_interval_and_duration_cap() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            next_loading_frame_wait(started, started, None),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            next_loading_frame_wait(
+                started + std::time::Duration::from_millis(10),
+                started,
+                Some(started),
+            ),
+            Some(LOADING_FRAME_INTERVAL - std::time::Duration::from_millis(10))
+        );
+        assert_eq!(
+            next_loading_frame_wait(
+                started + LOADING_FRAME_INTERVAL,
+                started,
+                Some(started),
+            ),
+            Some(std::time::Duration::ZERO)
+        );
+        let near_cap = started + LOADING_ANIMATION_MAX_DURATION - std::time::Duration::from_millis(10);
+        assert_eq!(
+            next_loading_frame_wait(near_cap, started, Some(near_cap)),
+            Some(std::time::Duration::from_millis(10))
+        );
+        let at_cap = started + LOADING_ANIMATION_MAX_DURATION;
+        assert_eq!(loading_animation_remaining(at_cap, started), None);
+        assert_eq!(next_loading_frame_wait(at_cap, started, Some(near_cap)), None);
+        assert_eq!(
+            next_loading_frame_wait(at_cap + std::time::Duration::from_secs(5), started, None),
+            None
+        );
+    }
+
+    #[test]
+    fn scheduling_waits_avoid_idle_busy_loops() {
+        assert_eq!(background_poll_wait(false, false, false), None);
+        assert_eq!(background_poll_wait(true, false, false), Some(BACKGROUND_POLL_INTERVAL));
+        assert_eq!(background_poll_wait(false, true, false), Some(BACKGROUND_POLL_INTERVAL));
+        assert_eq!(background_poll_wait(false, false, true), Some(BACKGROUND_POLL_INTERVAL));
+
+        let now = std::time::Instant::now();
+        let recent_tab = now;
+        assert_eq!(
+            next_sleep_sweep_wait(now, now, false, 300, &[recent_tab]),
+            None
+        );
+        assert_eq!(
+            next_sleep_sweep_wait(now, now, true, 0, &[recent_tab]),
+            None
+        );
+        assert_eq!(
+            next_sleep_sweep_wait(now, now, true, 300, &[]),
+            None
+        );
+        // Eşik süresi tarama aralığından uzunsa gereksiz erken uyanma yapma.
+        assert_eq!(
+            next_sleep_sweep_wait(now, now, true, 300, &[recent_tab]),
+            Some(std::time::Duration::from_secs(300))
+        );
+        // Eşiği aşmış sekme varsa bile son taramadan sonra en az SLEEP_SWEEP_INTERVAL bekle.
+        let overdue_check = now + std::time::Duration::from_secs(400);
+        let recent_sweep = overdue_check - std::time::Duration::from_secs(10);
+        assert_eq!(
+            next_sleep_sweep_wait(overdue_check, recent_sweep, true, 300, &[recent_tab]),
+            Some(std::time::Duration::from_secs(20))
+        );
+
+        assert_eq!(next_wait_deadline(now, &[None, None]), None);
+        assert_eq!(
+            next_wait_deadline(now, &[Some(std::time::Duration::MAX)]),
+            None
+        );
+        let expected = now + std::time::Duration::from_secs(12);
+        assert_eq!(
+            next_wait_deadline(
+                now,
+                &[
+                    None,
+                    Some(std::time::Duration::MAX),
+                    Some(std::time::Duration::from_secs(30)),
+                    Some(std::time::Duration::from_secs(12)),
+                ],
+            ),
+            Some(expected)
+        );
     }
 
     #[test]

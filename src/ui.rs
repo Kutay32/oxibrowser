@@ -199,14 +199,18 @@ impl BrowserUI {
             ubol_install_running = true;
             let p_dir = profile_dir.clone();
             let slot = pending_ubol_result.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("oxibrowser-ubol-setup".to_string())
                 .spawn(move || {
                     let res = crate::adblock::install_or_update_ubol(&p_dir);
                     if let Ok(mut guard) = slot.lock() {
                         *guard = Some(res);
                     }
-                });
+                }) {
+                if let Ok(mut guard) = pending_ubol_result.lock() {
+                    *guard = Some(Err(format!("uBOL başlatılamadı: {err}")));
+                }
+            }
         }
 
         let mut app = BrowserApp {
@@ -232,6 +236,7 @@ impl BrowserUI {
             pending_cws_install_results,
             tab_last_active: HashMap::new(),
             last_sleep_sweep: Instant::now(),
+            loading_anim_started: None,
             scroll_target: 0.0,
             scroll_animating: false,
             last_scroll_frame: None,
@@ -370,6 +375,7 @@ struct BrowserApp {
         Arc<Mutex<Vec<(String, Result<crate::extensions::InstalledExtension, String>)>>>,
     tab_last_active: HashMap<u32, Instant>,
     last_sleep_sweep: Instant,
+    loading_anim_started: Option<(Option<u32>, String, Instant)>,
     scroll_target: f32,
     scroll_animating: bool,
     last_scroll_frame: Option<Instant>,
@@ -2169,13 +2175,6 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             self.drain_extension_popup_actions(event_loop);
         }
         self.poll_ubol_background_tasks();
-        if self.cws_installs_in_flight.is_empty() {
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
-        } else {
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                Instant::now() + std::time::Duration::from_millis(100),
-            ));
-        }
         let write_failed = self.lock_browser().profile.last_write_error().is_some();
         if write_failed && !self.profile_error_shown {
             self.show_profile_error();
@@ -2220,7 +2219,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 self.request_redraw();
             }
         }
-        if self.last_sleep_sweep.elapsed() >= std::time::Duration::from_secs(30) {
+        if self.last_sleep_sweep.elapsed() >= crate::hw_accel::SLEEP_SWEEP_INTERVAL {
             self.last_sleep_sweep = Instant::now();
             if self.sleep_tabs(false) > 0 {
                 self.request_redraw();
@@ -2232,21 +2231,129 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
         self.drain_pending_pick_download_dir();
         self.refresh_autofill_banner();
         self.apply_password_autofill();
-        let browser_loading = self
-            .ui
-            .lock()
-            .map(|browser| browser.loading)
-            .unwrap_or(false);
+        let now = Instant::now();
+        let (loading_key, auto_lock_wait, sleep_wait) = match self.ui.lock() {
+            Ok(browser) => {
+                let active_id = browser.active_tab_id();
+                let loading_key = browser.loading.then(|| {
+                    let url = if !browser.current_url.trim().is_empty() {
+                        browser.current_url.clone()
+                    } else {
+                        browser
+                            .active_tab()
+                            .map(|tab| tab.url.clone())
+                            .filter(|url| !url.trim().is_empty())
+                            .unwrap_or_else(|| "about:welcome".to_string())
+                    };
+                    (active_id, url)
+                });
+                let auto_lock_wait = browser.vault_locker.time_until_auto_lock();
+                let oldest_eligible = browser
+                    .tabs
+                    .iter()
+                    .filter(|tab| {
+                        Some(tab.id) != active_id
+                            && !tab.pinned
+                            && !tab.loading
+                            && !tab.audible
+                            && !self.split_view.contains(tab.id)
+                            && self.webviews.contains_key(&tab.id)
+                    })
+                    .filter_map(|tab| self.tab_last_active.get(&tab.id).copied())
+                    .min();
+                let sleep_wait = crate::hw_accel::next_sleep_sweep_wait(
+                    now,
+                    self.last_sleep_sweep,
+                    browser.profile.data.settings.memory_saver_enabled,
+                    u64::from(browser.profile.data.settings.tab_sleep_minutes) * 60,
+                    oldest_eligible.as_slice(),
+                );
+                (loading_key, auto_lock_wait, sleep_wait)
+            }
+            Err(_) => (None, None, None),
+        };
+        let mut loading_frame_wait = None;
+        let mut loading_anim_active = false;
+        let mut loading_needs_redraw = false;
+        if let Some((active_id, active_url)) = loading_key {
+            let needs_reset = !matches!(
+                self.loading_anim_started.as_ref(),
+                Some((prev_id, prev_url, _)) if *prev_id == active_id && *prev_url == active_url
+            );
+            let started = if needs_reset {
+                self.loading_anim_started = Some((active_id, active_url, now));
+                self.loading_phase = 0.0;
+                now
+            } else {
+                self.loading_anim_started
+                    .as_ref()
+                    .map(|(_, _, t)| *t)
+                    .unwrap_or(now)
+            };
+            match crate::hw_accel::next_loading_frame_wait(now, started, self.anim_last_frame) {
+                Some(wait) => {
+                    loading_anim_active = true;
+                    if wait.is_zero() {
+                        loading_needs_redraw = true;
+                    } else if self.window.is_some() {
+                        loading_frame_wait = Some(wait);
+                    }
+                }
+                None => {
+                    if self.loading_phase > 0.0 {
+                        self.loading_phase = 0.0;
+                        self.needs_redraw = true;
+                    }
+                }
+            }
+        } else {
+            self.loading_anim_started = None;
+            if self.loading_phase > 0.0 {
+                self.loading_phase = 0.0;
+                self.needs_redraw = true;
+            }
+        }
         let close_hovered = self.hovered_toolbar_btn == Some(ChromeHit::WinClose);
         let close_hover_target = if close_hovered { 1.0 } else { 0.0 };
         let close_hover_animating = (self.close_hover_alpha - close_hover_target).abs() > 0.01;
         let sidebar_animating = self.sidebar_anim.elapsed < self.sidebar_anim.duration;
-        if self.needs_redraw || self.scroll_animating || browser_loading || close_hover_animating || sidebar_animating {
+        let should_redraw_now = self.needs_redraw
+            || self.scroll_animating
+            || loading_needs_redraw
+            || close_hover_animating
+            || sidebar_animating;
+        if should_redraw_now {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
-        } else {
+        } else if !loading_anim_active {
             self.anim_last_frame = None;
+        }
+        let background_wait = crate::hw_accel::background_poll_wait(
+            !self.pending_favicon_hosts.is_empty(),
+            self.ubol_install_running,
+            !self.cws_installs_in_flight.is_empty(),
+        );
+        let scheduled_loading_wait = if should_redraw_now {
+            None
+        } else {
+            loading_frame_wait
+        };
+        match crate::hw_accel::next_wait_deadline(
+            now,
+            &[
+                background_wait,
+                auto_lock_wait,
+                sleep_wait,
+                scheduled_loading_wait,
+            ],
+        ) {
+            Some(deadline) => {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
+            }
+            None => {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            }
         }
     }
 }
@@ -3923,19 +4030,22 @@ impl BrowserApp {
 
     fn sleep_tabs(&mut self, force_all_background: bool) -> usize {
         let now = Instant::now();
-        let (active_id, memory_saver_enabled, threshold_secs, tab_meta, total_tabs) = {
+        let (active_id, memory_saver_enabled, threshold_secs, tab_meta, audible_ids, total_tabs) = {
             let browser = self.lock_browser();
-            let meta: Vec<(u32, bool, bool, bool)> = browser
-                .tabs
-                .iter()
-                .filter(|tab| self.webviews.contains_key(&tab.id))
-                .map(|tab| (tab.id, tab.pinned, tab.loading, tab.incognito))
-                .collect();
+            let mut meta: Vec<(u32, bool, bool, bool)> = Vec::new();
+            let mut audible_ids: Vec<u32> = Vec::new();
+            for tab in browser.tabs.iter().filter(|tab| self.webviews.contains_key(&tab.id)) {
+                meta.push((tab.id, tab.pinned, tab.loading, tab.incognito));
+                if tab.audible {
+                    audible_ids.push(tab.id);
+                }
+            }
             (
                 browser.active_tab_id(),
                 browser.profile.data.settings.memory_saver_enabled,
                 u64::from(browser.profile.data.settings.tab_sleep_minutes) * 60,
                 meta,
+                audible_ids,
                 browser.tabs.len(),
             )
         };
@@ -3967,6 +4077,7 @@ impl BrowserApp {
         };
 
         crate::hw_accel::protect_split_panes(&mut to_sleep, &self.split_view);
+        crate::hw_accel::protect_audible_tabs(&mut to_sleep, &audible_ids);
         let mut slept = 0usize;
         for tab_id in to_sleep {
             let incognito = tab_meta
@@ -5419,14 +5530,18 @@ impl BrowserApp {
         if let Some(profile_dir) = maybe_install {
             self.ubol_install_running = true;
             let slot = self.pending_ubol_result.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("oxibrowser-ubol-setup".to_string())
                 .spawn(move || {
                     let res = crate::adblock::install_or_update_ubol(&profile_dir);
                     if let Ok(mut guard) = slot.lock() {
                         *guard = Some(res);
                     }
-                });
+                }) {
+                if let Ok(mut guard) = self.pending_ubol_result.lock() {
+                    *guard = Some(Err(format!("uBOL başlatılamadı: {err}")));
+                }
+            }
         }
 
         let finished = match self.pending_ubol_result.lock() {
@@ -5863,7 +5978,27 @@ impl BrowserApp {
             draw_empty_page(pixmap, width, height, top_chrome, page_background, scale);
         }
 
-        if chrome.loading {
+        let loading_anim_active = if chrome.loading {
+            let needs_reset = !matches!(
+                self.loading_anim_started.as_ref(),
+                Some((prev_id, prev_url, _)) if *prev_id == active_tab_id && *prev_url == chrome.url
+            );
+            let started = if needs_reset {
+                self.loading_anim_started = Some((active_tab_id, chrome.url.clone(), now));
+                self.loading_phase = 0.0;
+                now
+            } else {
+                self.loading_anim_started
+                    .as_ref()
+                    .map(|(_, _, t)| *t)
+                    .unwrap_or(now)
+            };
+            crate::hw_accel::loading_animation_remaining(now, started).is_some()
+        } else {
+            self.loading_anim_started = None;
+            false
+        };
+        if loading_anim_active {
             self.loading_phase = (self.loading_phase + dt * 1.4).fract();
         } else {
             self.loading_phase = 0.0;
