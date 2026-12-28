@@ -12,7 +12,7 @@
 [![Edition](https://img.shields.io/badge/Edition-2021-informational)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#kurulum-ve-derleme)
-[![Tests](https://img.shields.io/badge/Tests-295%20Unit%20%2B%2060%20Pentest%20%2B%204%20Compat-brightgreen)](#test-ve-ci-doğrulama)
+[![Tests](https://img.shields.io/badge/Tests-Unit%20%2B%2060%20Pentest%20%2B%204%20Compat-brightgreen)](#test-ve-ci-doğrulama)
 
 [Özellikler](#-özellikler) • [Mühendislik İlkeleri](#-mühendislik-i̇lkeleri-ne--nasıl--neden) • [Kurulum](#-kurulum-ve-derleme) • [Mimari](#-mimari) • [Kısayollar](#-klavye-kısayolları) • [İç Sayfalar](#-i̇ç-sayfalar-about)
 
@@ -156,9 +156,28 @@ cargo run -- https://example.com
 - `F10` menüyü açar. Ok tuşlarıyla seçip Enter ile çalıştırın. Esc menü düğmesine döner.
 - Windows'ta `about:permissions` ile kamera, mikrofon, bildirim ve konumu siteye göre ayarlayabilirsiniz. Gizli tercihler son gizli sekmeyle kapanır.
 
+## Platform desteği ve sınırlamalar
+
+| Özellik | Windows | macOS | Linux | iOS |
+| :--- | :--- | :--- | :--- | :--- |
+| Pano (kopyala/yapıştır) | Win32 `CF_UNICODETEXT` | `/usr/bin/pbcopy`, `/usr/bin/pbpaste` | `wl-copy`/`wl-paste` (Wayland), `xclip` veya `xsel` (X11) | Desteklenmiyor |
+| İndirilen dosyayı klasörde göster | `explorer.exe /select` | `/usr/bin/open -R` | `org.freedesktop.FileManager1.ShowItems`, yoksa üst klasör `xdg-open` | Desteklenmiyor |
+| İndirme klasörü seçici | `IFileOpenDialog` (`FOS_PICKFOLDERS`) | `/usr/bin/osascript` (`choose folder`) | `zenity` veya `kdialog` | Desteklenmiyor |
+| Çerçevesiz DWM / Snap Layouts / `rcWork` yaslama | Destekleniyor | Desteklenmiyor (yalnızca `winit` ekran sınırıyla yaslama) | Desteklenmiyor (yalnızca `winit` ekran sınırıyla yaslama) | Desteklenmiyor |
+| WebView2 uzantı açılır penceresi & `about:permissions` | Destekleniyor | Desteklenmiyor | Desteklenmiyor | Desteklenmiyor |
+
+Not: Linux'ta pano ve klasör seçici için ilgili sistem aracının (`wl-clipboard` veya `xclip`/`xsel`; `zenity` veya `kdialog`) kurulu olması gerekir. `dbus-send` servisi yoksa `xdg-open` yalnızca üst klasörü açar, indirilen dosyayı çalıştırmaz.
+
+### Sekme ve profil ayarları
+
+- `about:settings` üzerinden dikey sekmeleri değiştirmek menü, `Ctrl+Shift+V` ve `Ctrl+K` ile aynı pencere düzenini/animasyonunu günceller.
+- Aktif sekme sabitleme/kaldırma (`pin`/`unpin`) üç nokta menüsünden ve `Ctrl+K` komut paletinden çalışır.
+- Yatay sekme şeridi taştığında `<` / `>` düğmeleri ve tekerlek kaydırmasıyla tüm sekmelere erişilir; aktif sekme otomatik görünür tutulur ve A11y ağacı tüm sekmeleri içerir.
+- OxiShield `enabled` ve `HTTPS-Only` ayarları profilde saklanır; eski profillerde `shield_enabled` eksikse `adblock_ubol_enabled` değeri korunur.
+
 ## 🧪 Test ve CI Doğrulama
 
-Depo, **295 birim testi**, **60 penetrasyon/güvenlik testi** (Suite 1–12) ve **4 site uyumluluk regresyon testi** olmak üzere toplam **359 otomatik test** (ayrıca **3** ayrı TLS, Cloudflare DoH ve eklenti testi) içerir.
+Depo, **birim testleri**, **60 penetrasyon/güvenlik testi** (Suite 1–12) ve **4 site uyumluluk regresyon testi** olmak üzere otomatik testler (ayrıca **3** ayrı TLS, Cloudflare DoH ve eklenti testi) içerir.
 
 ```bash
 # Kütüphane (birim) testleri

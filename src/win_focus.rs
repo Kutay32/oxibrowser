@@ -595,7 +595,283 @@ pub fn install_win11_nchittest_subclass(window: &winit::window::Window) {
     }
 }
 
-/// Sistem panosundan UTF-16 metin okur (Windows). Diğer platformlarda `None` döner.
+/// Unix masaüstü sistemlerde güvenli harici komut yardımcıları (shell kullanılmaz).
+#[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+const MAX_PICKER_OUTPUT_BYTES: usize = 64 * 1024;
+#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
+const FOLDER_PICKER_PROMPT_TR: &str = "İndirme klasörünü seçin";
+
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+fn clipboard_read_candidates(
+    is_macos: bool,
+    has_wayland: bool,
+    has_x11: bool,
+) -> Vec<(&'static str, &'static [&'static str])> {
+    if is_macos {
+        return vec![("/usr/bin/pbpaste", &[])];
+    }
+    let mut list = Vec::new();
+    if has_wayland {
+        list.push(("wl-paste", &["--no-newline"][..]));
+    }
+    if has_x11 {
+        list.push(("xclip", &["-selection", "clipboard", "-o"][..]));
+        list.push(("xsel", &["--clipboard", "--output"][..]));
+    }
+    list
+}
+
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+fn clipboard_write_candidates(
+    is_macos: bool,
+    has_wayland: bool,
+    has_x11: bool,
+) -> Vec<(&'static str, &'static [&'static str])> {
+    if is_macos {
+        return vec![("/usr/bin/pbcopy", &[])];
+    }
+    let mut list = Vec::new();
+    if has_wayland {
+        list.push(("wl-copy", &[][..]));
+    }
+    if has_x11 {
+        list.push(("xclip", &["-selection", "clipboard", "-i"][..]));
+        list.push(("xsel", &["--clipboard", "--input"][..]));
+    }
+    list
+}
+
+/// `dbus-send` `array:string:` ayrıştırıcısının virgül bölmesine karşı `,` -> `%2C` kodlar.
+#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
+fn file_uri_for_dbus_show_items(path: &std::path::Path) -> Option<String> {
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return None;
+    }
+    let url = url::Url::from_file_path(path).ok()?;
+    let encoded = url.as_str().replace(',', "%2C");
+    if encoded.contains('\0') {
+        return None;
+    }
+    Some(encoded)
+}
+
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+fn parse_picker_folder_output(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let path = std::path::PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_osascript_folder_picker_args(
+    initial_dir: Option<&std::path::Path>,
+) -> Vec<std::ffi::OsString> {
+    const SCRIPT: &str = "on run argv\n\
+if (count of argv) > 0 then\n\
+set defaultLoc to POSIX file (item 1 of argv)\n\
+set chosenFolder to choose folder with prompt \"İndirme klasörünü seçin\" default location defaultLoc\n\
+else\n\
+set chosenFolder to choose folder with prompt \"İndirme klasörünü seçin\"\n\
+end if\n\
+return POSIX path of chosenFolder\n\
+end run";
+    let mut args = vec![std::ffi::OsString::from("-e"), std::ffi::OsString::from(SCRIPT)];
+    if let Some(dir) = initial_dir.filter(|p| {
+        p.is_absolute() && !p.to_string_lossy().contains('\0')
+    }) {
+        args.push(std::ffi::OsString::from("--"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    args
+}
+
+#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
+fn build_zenity_folder_picker_args(
+    initial_dir: Option<&std::path::Path>,
+) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("--file-selection"),
+        std::ffi::OsString::from("--directory"),
+        std::ffi::OsString::from(format!("--title={FOLDER_PICKER_PROMPT_TR}")),
+    ];
+    if let Some(dir) = initial_dir.filter(|p| {
+        p.is_absolute() && !p.to_string_lossy().contains('\0')
+    }) {
+        let mut s = dir.to_string_lossy().into_owned();
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        args.push(std::ffi::OsString::from(format!("--filename={s}")));
+    }
+    args
+}
+
+#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
+fn build_kdialog_folder_picker_args(
+    initial_dir: Option<&std::path::Path>,
+) -> Vec<std::ffi::OsString> {
+    let start = initial_dir
+        .filter(|p| p.is_absolute() && !p.to_string_lossy().contains('\0'))
+        .map(|p| p.as_os_str().to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("."));
+    vec![
+        std::ffi::OsString::from("--getexistingdirectory"),
+        start,
+        std::ffi::OsString::from("--title"),
+        std::ffi::OsString::from(FOLDER_PICKER_PROMPT_TR),
+    ]
+}
+
+#[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+mod unix_cmd {
+    use std::io::{ErrorKind, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    pub enum PickerRun {
+        Selected(String),
+        CanceledOrFailed,
+        NotFound,
+    }
+
+    pub fn read_stdout_bounded(
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Option<String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let limit = max_bytes.saturating_add(1) as u64;
+            let _ = stdout.by_ref().take(limit).read_to_end(&mut buf);
+            buf
+        });
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if start.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+            }
+        };
+        let bytes = reader.join().ok()?;
+        if !status.success() || bytes.len() > max_bytes {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }
+
+    pub fn write_stdin_with_timeout(
+        program: &str,
+        args: &[&str],
+        input: &[u8],
+        timeout: Duration,
+    ) -> bool {
+        let mut child = match Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let writer = child.stdin.take().map(|mut stdin| {
+            let payload = input.to_vec();
+            std::thread::spawn(move || {
+                stdin.write_all(&payload).is_ok()
+            })
+        });
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if start.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = writer {
+                        let _ = h.join();
+                    }
+                    return false;
+                }
+            }
+        };
+        writer.is_some_and(|h| h.join().unwrap_or(false)) && status.success()
+    }
+
+    pub fn run_picker(
+        program: &str,
+        args: &[std::ffi::OsString],
+        max_bytes: usize,
+    ) -> PickerRun {
+        let mut child = match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(err) if err.kind() == ErrorKind::NotFound => return PickerRun::NotFound,
+            Err(_) => return PickerRun::CanceledOrFailed,
+        };
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return PickerRun::CanceledOrFailed;
+        };
+        let mut buf = Vec::new();
+        let limit = max_bytes.saturating_add(1) as u64;
+        let read = stdout.by_ref().take(limit).read_to_end(&mut buf);
+        drop(stdout);
+        if read.is_err() || buf.len() > max_bytes {
+            let _ = child.kill();
+            let _ = child.wait();
+            return PickerRun::CanceledOrFailed;
+        }
+        match child.wait() {
+            Ok(status) if status.success() && buf.len() <= max_bytes => {
+                match String::from_utf8(buf) {
+                    Ok(text) => PickerRun::Selected(text),
+                    Err(_) => PickerRun::CanceledOrFailed,
+                }
+            }
+            _ => PickerRun::CanceledOrFailed,
+        }
+    }
+}
+
+/// Sistem panosundan metin okur (Windows: CF_UNICODETEXT, macOS: pbpaste, Linux: wl-paste/xclip/xsel).
+/// Desteklenmeyen platformlarda (örn. iOS) `None` döner.
 pub fn clipboard_get_text() -> Option<String> {
     #[cfg(windows)]
     {
@@ -627,13 +903,28 @@ pub fn clipboard_get_text() -> Option<String> {
             Some(text)
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+    {
+        let is_macos = cfg!(target_os = "macos");
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let timeout = std::time::Duration::from_secs(3);
+        for (prog, args) in clipboard_read_candidates(is_macos, has_wayland, has_x11) {
+            if let Some(text) = unix_cmd::read_stdout_bounded(prog, args, timeout, MAX_CLIPBOARD_BYTES) {
+                return Some(text);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "ios"), not(target_os = "android")))))]
     {
         None
     }
 }
 
-/// Sistem panosuna UTF-16 metin yazar (Windows). Diğer platformlarda `false` döner.
+/// Sistem panosuna metin yazar (Windows: CF_UNICODETEXT, macOS: pbcopy, Linux: wl-copy/xclip/xsel).
+/// Pano içeriği komut argümanı olarak değil, yalnızca stdin üzerinden aktarılır.
+/// Desteklenmeyen platformlarda (örn. iOS) `false` döner.
 pub fn clipboard_set_text(text: &str) -> bool {
     #[cfg(windows)]
     {
@@ -674,7 +965,23 @@ pub fn clipboard_set_text(text: &str) -> bool {
             true
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+    {
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return false;
+        }
+        let is_macos = cfg!(target_os = "macos");
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let timeout = std::time::Duration::from_secs(3);
+        for (prog, args) in clipboard_write_candidates(is_macos, has_wayland, has_x11) {
+            if unix_cmd::write_stdin_with_timeout(prog, args, text.as_bytes(), timeout) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "ios"), not(target_os = "android")))))]
     {
         let _ = text;
         false
@@ -709,8 +1016,20 @@ pub fn validate_existing_file_path(path: &std::path::Path) -> Option<std::path::
     Some(canon)
 }
 
-/// İndirilen dosyayı çalıştırmadan yalnızca dosya yöneticisinde seçili olarak gösterir (Windows).
-/// Diğer platformlarda no-op olarak `false` döner.
+#[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+fn launch_file_manager(command: &mut std::process::Command) -> bool {
+    use std::process::Stdio;
+    let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    std::thread::spawn(move || { let _ = child.wait(); });
+    true
+}
+
+/// İndirilen dosyayı çalıştırmadan yalnızca dosya yöneticisinde seçili olarak gösterir.
+/// Windows: `explorer.exe /select,<yol>`, macOS: `/usr/bin/open -R <yol>`,
+/// Linux: `org.freedesktop.FileManager1.ShowItems` (yoksa üst klasör `xdg-open`).
+/// Desteklenmeyen platformlarda `false` döner.
 pub fn show_in_folder(path: &std::path::Path) -> bool {
     let Some(valid_path) = validate_existing_file_path(path) else {
         return false;
@@ -722,7 +1041,48 @@ pub fn show_in_folder(path: &std::path::Path) -> bool {
             .spawn()
             .is_ok()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if !valid_path.is_absolute() {
+            return false;
+        }
+        launch_file_manager(std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&valid_path))
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        if let Some(uri) = file_uri_for_dbus_show_items(&valid_path) {
+            let item_arg = format!("array:string:{uri}");
+            let args = [
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.FileManager1",
+                "--type=method_call",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                item_arg.as_str(),
+                "string:",
+            ];
+            if unix_cmd::read_stdout_bounded(
+                "dbus-send",
+                &args,
+                std::time::Duration::from_secs(3),
+                MAX_PICKER_OUTPUT_BYTES,
+            )
+            .is_some()
+            {
+                return true;
+            }
+        }
+        // Yalnızca üst dizini açar; indirilen dosya asla çalıştırılmaz.
+        let Some(parent) = valid_path.parent().filter(|p| p.is_dir()) else {
+            return false;
+        };
+        launch_file_manager(std::process::Command::new("xdg-open")
+            .arg(parent))
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "ios"), not(target_os = "android")))))]
     {
         let _ = valid_path;
         false
@@ -772,8 +1132,9 @@ pub fn validate_download_dir(path: &std::path::Path) -> Result<std::path::PathBu
     Ok(canon)
 }
 
-/// Yerel klasör seçici diyalog (Windows: `IFileOpenDialog` / `FOS_PICKFOLDERS`).
-/// İptal edilirse veya desteklenmeyen platformda `None` döner.
+/// Yerel klasör seçici diyalog.
+/// Windows: `IFileOpenDialog` / `FOS_PICKFOLDERS`, macOS: `osascript` (`choose folder` + `argv`),
+/// Linux: `zenity` veya `kdialog`. İptal edilirse veya desteklenmeyen platformda `None` döner.
 pub fn pick_folder_dialog(initial_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
@@ -829,7 +1190,36 @@ pub fn pick_folder_dialog(initial_dir: Option<&std::path::Path>) -> Option<std::
             selected.map(std::path::PathBuf::from)
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let args = build_osascript_folder_picker_args(initial_dir.filter(|p| p.is_dir()));
+        match unix_cmd::run_picker("/usr/bin/osascript", &args, MAX_PICKER_OUTPUT_BYTES) {
+            unix_cmd::PickerRun::Selected(out) => {
+                parse_picker_folder_output(&out).filter(|p| p.is_dir())
+            }
+            unix_cmd::PickerRun::CanceledOrFailed | unix_cmd::PickerRun::NotFound => None,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        let init = initial_dir.filter(|p| p.is_dir());
+        let zenity_args = build_zenity_folder_picker_args(init);
+        match unix_cmd::run_picker("zenity", &zenity_args, MAX_PICKER_OUTPUT_BYTES) {
+            unix_cmd::PickerRun::Selected(out) => {
+                return parse_picker_folder_output(&out).filter(|p| p.is_dir());
+            }
+            unix_cmd::PickerRun::CanceledOrFailed => return None,
+            unix_cmd::PickerRun::NotFound => {}
+        }
+        let kdialog_args = build_kdialog_folder_picker_args(init);
+        match unix_cmd::run_picker("kdialog", &kdialog_args, MAX_PICKER_OUTPUT_BYTES) {
+            unix_cmd::PickerRun::Selected(out) => {
+                parse_picker_folder_output(&out).filter(|p| p.is_dir())
+            }
+            unix_cmd::PickerRun::CanceledOrFailed | unix_cmd::PickerRun::NotFound => None,
+        }
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "ios"), not(target_os = "android")))))]
     {
         let _ = initial_dir;
         None
@@ -1005,5 +1395,60 @@ mod tests {
 
         let pos_packed = ((640_i16 as u16 as u32) | ((480_i16 as u16 as u32) << 16)) as i32 as isize;
         assert_eq!(decode_lparam_screen_coords(pos_packed), (640, 480));
+    }
+
+    #[test]
+    fn unix_clipboard_candidates_prioritize_platform_and_session() {
+        let mac_r = clipboard_read_candidates(true, false, false);
+        assert_eq!(mac_r, vec![("/usr/bin/pbpaste", &[][..])]);
+        let mac_w = clipboard_write_candidates(true, false, false);
+        assert_eq!(mac_w, vec![("/usr/bin/pbcopy", &[][..])]);
+
+        let wl_x11_r = clipboard_read_candidates(false, true, true);
+        assert_eq!(wl_x11_r[0].0, "wl-paste");
+        assert_eq!(wl_x11_r[1].0, "xclip");
+        assert_eq!(wl_x11_r[2].0, "xsel");
+
+        let x11_only_w = clipboard_write_candidates(false, false, true);
+        assert_eq!(x11_only_w[0].0, "xclip");
+        assert_eq!(x11_only_w[1].0, "xsel");
+        assert!(clipboard_read_candidates(false, false, false).is_empty());
+    }
+
+    #[test]
+    fn dbus_file_uri_and_picker_helpers_handle_special_chars_safely() {
+        let dir = std::env::temp_dir().join(format!("oxibrowser-uri-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = TempFileGuard(dir.clone());
+        let file = dir.join("rapor, 1 ş.txt");
+        std::fs::write(&file, b"ok").unwrap();
+        let canon = validate_existing_file_path(&file).expect("dosya doğrulanmalı");
+        let uri = file_uri_for_dbus_show_items(&canon).expect("URI üretilmeli");
+        assert!(uri.starts_with("file:///"));
+        assert!(!uri.contains(','), "virgül dbus-send için %2C olarak kodlanmalı: {uri}");
+        assert!(file_uri_for_dbus_show_items(std::path::Path::new("relative.txt")).is_none());
+
+        assert!(parse_picker_folder_output("").is_none());
+        assert!(parse_picker_folder_output("relative/dir\n").is_none());
+        assert!(parse_picker_folder_output("/tmp/bad\0dir\n").is_none());
+        assert_eq!(
+            parse_picker_folder_output(&format!("{}\r\n", dir.display())),
+            Some(dir.clone())
+        );
+
+        let osa = build_osascript_folder_picker_args(Some(&dir));
+        assert_eq!(osa[0], "-e");
+        assert!(osa[1].to_string_lossy().contains("on run argv"));
+        assert_eq!(osa[2], "--");
+        assert_eq!(osa[3], dir.as_os_str());
+        assert!(build_osascript_folder_picker_args(None).len() == 2);
+
+        let zen = build_zenity_folder_picker_args(Some(&dir));
+        assert!(zen.iter().any(|a| a.to_string_lossy().starts_with("--filename=")));
+        assert!(zen.iter().any(|a| a.to_string_lossy().ends_with('/')));
+
+        let kd = build_kdialog_folder_picker_args(Some(&dir));
+        assert_eq!(kd[0], "--getexistingdirectory");
+        assert_eq!(kd[1], dir.as_os_str());
     }
 }

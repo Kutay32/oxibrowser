@@ -9,6 +9,64 @@ pub const TAB_MAX_WIDTH: f32 = 220.0;
 pub const TAB_DRAG_THRESHOLD_PX: f32 = 6.0;
 pub const NEW_TAB_BTN_SIZE: f32 = 26.0;
 pub const CLOSE_BTN_SIZE: f32 = 16.0;
+pub const TAB_SCROLL_BTN_WIDTH: f32 = 24.0;
+pub const TAB_SCROLL_BTN_GAP: f32 = 2.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabStripLayout {
+    pub slots: Vec<TabSlot>,
+    pub plus_x: f32,
+    pub overflow: bool,
+    pub first_index: usize,
+    pub visible_count: usize,
+    pub max_first: usize,
+    pub viewport_left: f32,
+    pub viewport_right: f32,
+    pub scroll_left_btn: Option<(f32, f32, f32, f32)>,
+    pub scroll_right_btn: Option<(f32, f32, f32, f32)>,
+}
+
+impl TabStripLayout {
+    pub fn can_scroll_left(&self) -> bool {
+        self.overflow && self.first_index > 0
+    }
+
+    pub fn can_scroll_right(&self) -> bool {
+        self.overflow && self.first_index < self.max_first
+    }
+
+    pub fn hit_scroll_left(&self, mx: f32, my: f32) -> bool {
+        let Some((x, y, w, h)) = self.scroll_left_btn else {
+            return false;
+        };
+        mx >= x && mx < x + w && my >= y && my < y + h
+    }
+
+    pub fn hit_scroll_right(&self, mx: f32, my: f32) -> bool {
+        let Some((x, y, w, h)) = self.scroll_right_btn else {
+            return false;
+        };
+        mx >= x && mx < x + w && my >= y && my < y + h
+    }
+
+    pub fn scrolled_first(&self, delta_steps: isize) -> usize {
+        if !self.overflow || self.max_first == 0 {
+            return 0;
+        }
+        let next = self.first_index as isize + delta_steps;
+        next.clamp(0, self.max_first as isize) as usize
+    }
+
+    /// Sürüklenen sekmenin görsel ofsetini görünür sekme alanı içinde sınırlar.
+    pub fn clamp_drag_offset(&self, slot: &TabSlot, offset_px: f32) -> f32 {
+        if !offset_px.is_finite() {
+            return 0.0;
+        }
+        let min_off = (self.viewport_left - slot.x).min(0.0);
+        let max_off = (self.viewport_right - (slot.x + slot.w)).max(0.0);
+        offset_px.clamp(min_off, max_off)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TabSlot {
@@ -81,6 +139,134 @@ pub fn compute_tab_slots(
     let plus_max_x = (logical_width - right_reserved + 10.0).max(TAB_X_START);
     let plus_x = (x + 2.0).min(plus_max_x);
     (slots, plus_x)
+}
+
+/// Taşma (overflow) destekli tek kaynak sekme şeridi yerleşimi.
+/// - Tüm sekmeler sığıyorsa `compute_tab_slots` ile birebir aynı geometriyi üretir.
+/// - Taşmada `<` ve `>` kaydırma düğmeleri ayırır, aktif sekme istenirse görünür alana getirilir,
+///   görünür sekme yuvaları kırpılmadan `[viewport_left, viewport_right]` içine sığdırılır.
+pub fn compute_tab_strip_layout(
+    tab_count: usize,
+    logical_width: f32,
+    right_reserved: f32,
+    first_index: usize,
+    active_index: usize,
+    ensure_active_visible: bool,
+) -> TabStripLayout {
+    let lw = if logical_width.is_finite() && logical_width > 0.0 {
+        logical_width
+    } else {
+        1024.0
+    };
+    let rr = if right_reserved.is_finite() && right_reserved >= 0.0 {
+        right_reserved
+    } else {
+        0.0
+    };
+    let max_x = (lw - rr).max(TAB_X_START + TAB_MIN_WIDTH);
+    let plus_max_x = (lw - rr + 10.0).max(TAB_X_START);
+
+    if tab_count == 0 {
+        return TabStripLayout {
+            slots: Vec::new(),
+            plus_x: TAB_X_START + 2.0,
+            overflow: false,
+            first_index: 0,
+            visible_count: 0,
+            max_first: 0,
+            viewport_left: TAB_X_START,
+            viewport_right: max_x,
+            scroll_left_btn: None,
+            scroll_right_btn: None,
+        };
+    }
+
+    let usable = (max_x - TAB_X_START).max(TAB_MIN_WIDTH);
+    let ideal_w = (lw * 0.22).clamp(120.0, TAB_MAX_WIDTH);
+    let total_gap = TAB_GAP * (tab_count.saturating_sub(1)) as f32;
+    let min_total_w = tab_count as f32 * TAB_MIN_WIDTH + total_gap;
+    let overflow = tab_count > 1 && min_total_w > usable + 0.5;
+
+    if !overflow {
+        let (slots, plus_x) = compute_tab_slots(tab_count, lw, rr);
+        let visible_count = slots.len();
+        return TabStripLayout {
+            slots,
+            plus_x,
+            overflow: false,
+            first_index: 0,
+            visible_count,
+            max_first: 0,
+            viewport_left: TAB_X_START,
+            viewport_right: max_x,
+            scroll_left_btn: None,
+            scroll_right_btn: None,
+        };
+    }
+
+    let min_reserve = 2.0 * (TAB_SCROLL_BTN_WIDTH + TAB_SCROLL_BTN_GAP);
+    let btn_w = if usable < TAB_MIN_WIDTH + min_reserve {
+        ((usable - TAB_MIN_WIDTH) * 0.5 - TAB_SCROLL_BTN_GAP).clamp(16.0, TAB_SCROLL_BTN_WIDTH)
+    } else {
+        TAB_SCROLL_BTN_WIDTH
+    };
+    let btn_h = NEW_TAB_BTN_SIZE;
+    let btn_y = TAB_Y + (TAB_HEIGHT - btn_h) * 0.5;
+    let left_btn = (TAB_X_START, btn_y, btn_w, btn_h);
+    let viewport_left = TAB_X_START + btn_w + TAB_SCROLL_BTN_GAP;
+    let right_btn_x = (max_x - btn_w).max(viewport_left);
+    let right_btn = (right_btn_x, btn_y, btn_w, btn_h);
+    let viewport_right = (right_btn_x - TAB_SCROLL_BTN_GAP).max(viewport_left);
+    let viewport_w = (viewport_right - viewport_left).max(1.0);
+
+    let visible_count = (((viewport_w + TAB_GAP) / (TAB_MIN_WIDTH + TAB_GAP)).floor() as usize)
+        .clamp(1, tab_count);
+    let max_first = tab_count.saturating_sub(visible_count);
+    let mut first = first_index.min(max_first);
+    if ensure_active_visible && active_index < tab_count {
+        if active_index < first {
+            first = active_index;
+        } else if active_index >= first + visible_count {
+            first = active_index + 1 - visible_count;
+        }
+    }
+    first = first.min(max_first);
+
+    let vis_gap = TAB_GAP * visible_count.saturating_sub(1) as f32;
+    let tab_w = ((viewport_w - vis_gap) / visible_count as f32).clamp(1.0, ideal_w);
+    let mut slots = Vec::with_capacity(visible_count);
+    let mut x = viewport_left;
+    for index in first..(first + visible_count) {
+        let w = tab_w.min((viewport_right - x).max(1.0));
+        let close_size = CLOSE_BTN_SIZE.min((w - 4.0).max(0.0));
+        let close_x = (x + w - 22.0).clamp(x, (x + w - close_size).max(x));
+        let close_y = TAB_Y + 9.0;
+        slots.push(TabSlot {
+            index,
+            x,
+            y: TAB_Y,
+            w,
+            h: TAB_HEIGHT,
+            close_x,
+            close_y,
+            close_size,
+        });
+        x += w + TAB_GAP;
+    }
+
+    let plus_x = (max_x + 2.0).min(plus_max_x);
+    TabStripLayout {
+        slots,
+        plus_x,
+        overflow: true,
+        first_index: first,
+        visible_count,
+        max_first,
+        viewport_left,
+        viewport_right,
+        scroll_left_btn: Some(left_btn),
+        scroll_right_btn: Some(right_btn),
+    }
 }
 
 pub fn hit_test_tab_slots(mx: f32, my: f32, slots: &[TabSlot]) -> Option<usize> {
@@ -248,5 +434,57 @@ mod tests {
         assert_eq!(clamp_tab_destination(&pinned, 3, 0), Some(2));
         assert_eq!(clamp_tab_destination(&pinned, 1, 0), Some(0));
         assert_eq!(clamp_tab_destination(&pinned, 10, 0), None);
+    }
+
+    #[test]
+    fn overflow_layout_keeps_active_visible_and_never_overlaps_controls() {
+        let layout = compute_tab_strip_layout(20, 900.0, 182.0, 0, 19, true);
+        assert!(layout.overflow);
+        assert!(layout.can_scroll_left());
+        assert!(!layout.can_scroll_right());
+        assert!(layout.slots.iter().any(|s| s.index == 19), "seçili son sekme görünür olmalı");
+
+        let (lx, _, lw, _) = layout.scroll_left_btn.expect("sol ok olmalı");
+        let (rx, _, rw, _) = layout.scroll_right_btn.expect("sağ ok olmalı");
+        assert!(lx + lw <= layout.viewport_left + 0.01);
+        assert!(layout.viewport_right <= rx + 0.01);
+        assert!(rx + rw <= 900.0 - 182.0 + 0.5);
+        assert!(layout.plus_x >= rx + rw);
+
+        for pair in layout.slots.windows(2) {
+            assert!(pair[0].x + pair[0].w <= pair[1].x + 0.01);
+        }
+        for s in &layout.slots {
+            assert!(s.x >= layout.viewport_left - 0.01);
+            assert!(s.x + s.w <= layout.viewport_right + 0.01);
+        }
+
+        // Kullanıcı sola kaydırınca ilk sekmelere erişilebilir ve aktif sekmeyi takip kapalıysa geri zıplamaz
+        let first_idx = layout.scrolled_first(-(layout.max_first as isize));
+        let at_start = compute_tab_strip_layout(20, 900.0, 182.0, first_idx, 19, false);
+        assert_eq!(at_start.first_index, 0);
+        assert!(at_start.slots.iter().any(|s| s.index == 0));
+        assert!(!at_start.can_scroll_left());
+        assert!(at_start.can_scroll_right());
+
+        // Sürükleme ofseti viewport içinde kırpılır
+        let first_slot = &at_start.slots[0];
+        let clamped_left = at_start.clamp_drag_offset(first_slot, -500.0);
+        assert!(first_slot.x + clamped_left >= at_start.viewport_left - 0.01);
+        let last_slot = at_start.slots.last().unwrap();
+        let clamped_right = at_start.clamp_drag_offset(last_slot, 500.0);
+        assert!(last_slot.x + last_slot.w + clamped_right <= at_start.viewport_right + 0.01);
+    }
+
+    #[test]
+    fn overflow_layout_matches_compute_tab_slots_when_not_overflowing() {
+        let (expected_slots, expected_plus) = compute_tab_slots(4, 1200.0, 182.0);
+        let layout = compute_tab_strip_layout(4, 1200.0, 182.0, 3, 2, true);
+        assert!(!layout.overflow);
+        assert_eq!(layout.first_index, 0);
+        assert_eq!(layout.slots, expected_slots);
+        assert_eq!(layout.plus_x, expected_plus);
+        assert!(layout.scroll_left_btn.is_none());
+        assert!(layout.scroll_right_btn.is_none());
     }
 }
