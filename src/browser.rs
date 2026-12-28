@@ -587,7 +587,10 @@ pub struct Browser {
 
 impl Browser {
     pub fn new() -> Self {
-        Self::with_profile(ProfileStore::load_default())
+        let startup_metrics = crate::telemetry::StartupMetrics::new();
+        let mut browser = Self::with_profile(ProfileStore::load_default());
+        browser.startup_metrics = startup_metrics;
+        browser
     }
 
     pub fn with_profile(profile: ProfileStore) -> Self {
