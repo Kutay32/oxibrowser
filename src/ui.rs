@@ -282,6 +282,7 @@ impl BrowserUI {
             palette_open: false,
             palette_query: String::new(),
             palette_items: Vec::new(),
+            palette_index: None,
             palette_selected: None,
             palette_window: None,
             palette_surface: None,
@@ -434,6 +435,7 @@ struct BrowserApp {
     palette_open: bool,
     palette_query: String,
     palette_items: Vec<CommandItem>,
+    palette_index: Option<command_palette::PaletteIndex>,
     palette_selected: Option<usize>,
     palette_window: Option<Arc<Window>>,
     palette_surface: Option<Surface<Arc<Window>, Arc<Window>>>,
@@ -980,10 +982,13 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 if self.split_dragging && self.mouse_down {
                     let sidebar_w = self.current_sidebar_width();
                     let usable_w = (logical_width - sidebar_w - 4.0).max(1.0);
+                    let prev_ratio = self.split_view.ratio;
                     let new_ratio = (logical_mx - sidebar_w) / usable_w;
                     self.split_view.set_ratio(new_ratio);
-                    self.update_webview_bounds();
-                    self.request_redraw();
+                    if (self.split_view.ratio - prev_ratio).abs() > f32::EPSILON {
+                        self.update_webview_bounds();
+                        self.request_redraw();
+                    }
                     return;
                 }
 
@@ -2624,6 +2629,88 @@ fn plan_webview_sync(
     }
 }
 
+fn should_focus_webview_on_sync(
+    apply_visible: Option<bool>,
+    prev_split_focused: Option<u32>,
+    active_id: Option<u32>,
+    split_active: bool,
+) -> bool {
+    apply_visible == Some(true) || (split_active && prev_split_focused != active_id)
+}
+
+#[cfg(any(windows, test))]
+fn should_close_extension_popup_on_sync(
+    tab_removed: bool,
+    created_any: bool,
+    split_changed: bool,
+    visibility_changed: bool,
+    split_focus_changed: bool,
+) -> bool {
+    tab_removed || created_any || split_changed || visibility_changed || split_focus_changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_webview_geometry_updates(
+    split_view: &SplitViewState,
+    active_id: Option<u32>,
+    fullscreen: bool,
+    size_width: u32,
+    size_height: u32,
+    scale: f64,
+    top_chrome: f32,
+    sidebar_w: f32,
+) -> Vec<(u32, WryRect, WebViewBoundsKey)> {
+    if size_width == 0 || size_height == 0 || !scale.is_finite() || scale <= 0.0 {
+        return Vec::new();
+    }
+    let effective_top = if fullscreen { 0.0 } else { top_chrome };
+    let logical_w = size_width as f32 / scale as f32;
+    let logical_h = size_height as f32 / scale as f32;
+    if !fullscreen {
+        if let Some((lrect, rrect, _)) =
+            split_view.compute_split_bounds(logical_w, logical_h, effective_top, sidebar_w)
+        {
+            let mut updates = Vec::with_capacity(2);
+            for (maybe_id, rect) in [
+                (split_view.left_tab_id, lrect),
+                (split_view.right_tab_id, rrect),
+            ] {
+                if let Some(id) = maybe_id {
+                    if updates.iter().any(|(existing, _, _)| *existing == id) {
+                        continue;
+                    }
+                    let (x, y, w, h) = (
+                        rect.0 as f64,
+                        rect.1 as f64,
+                        rect.2.max(1.0) as f64,
+                        rect.3.max(1.0) as f64,
+                    );
+                    updates.push((
+                        id,
+                        WryRect {
+                            position: WryLogicalPosition::new(x, y).into(),
+                            size: WryLogicalSize::new(w, h).into(),
+                        },
+                        WebViewBoundsKey::from_logical(x, y, w, h, scale),
+                    ));
+                }
+            }
+            return updates;
+        }
+    }
+    if let Some(aid) = active_id {
+        let (rect, key) = BrowserApp::webview_bounds_and_key_for(
+            size_width,
+            size_height,
+            scale,
+            effective_top as f64,
+            sidebar_w as f64,
+        );
+        return vec![(aid, rect, key)];
+    }
+    Vec::new()
+}
+
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemoryTargetOutcome {
@@ -2960,6 +3047,55 @@ mod webview_sync_tests {
     }
 
     #[test]
+    fn split_geometry_only_updates_preserve_hidden_zoom_dpi_selection_and_focus() {
+        let mut split = SplitViewState {
+            active: true,
+            left_tab_id: Some(10),
+            right_tab_id: Some(20),
+            focused: Some(20),
+            ratio: 0.4,
+        };
+        let updates_1x =
+            plan_webview_geometry_updates(&split, Some(20), false, 1200, 800, 1.0, CHROME_HEIGHT, 0.0);
+        assert_eq!(updates_1x.len(), 2);
+        assert_eq!(updates_1x[0].0, 10);
+        assert_eq!(updates_1x[1].0, 20);
+        // DPI değişimi farklı WebViewBoundsKey üretir.
+        let updates_15x =
+            plan_webview_geometry_updates(&split, Some(20), false, 1800, 1200, 1.5, CHROME_HEIGHT, 0.0);
+        assert_ne!(updates_1x[0].2, updates_15x[0].2);
+        // Gizli veya değişmemiş sekmelere yeniden set_bounds uygulanmaz; zoom/selection korunur.
+        assert!(!should_apply_bounds(Some(false), Some(updates_1x[0].2), updates_15x[0].2));
+        assert!(!should_apply_bounds(Some(true), Some(updates_1x[0].2), updates_1x[0].2));
+        assert!(should_apply_bounds(Some(true), Some(updates_1x[0].2), updates_15x[0].2));
+        assert_eq!(split.focused, Some(20));
+
+        // Dar pencerede split fallback tek aktif paneli döndürür, split seçimini bozmaz.
+        let narrow =
+            plan_webview_geometry_updates(&split, Some(20), false, 180, 600, 1.0, CHROME_HEIGHT, 0.0);
+        assert_eq!(narrow.len(), 1);
+        assert_eq!(narrow[0].0, 20);
+        assert!(split.active);
+        assert_eq!(split.focused, Some(20));
+
+        // Tam ekranda top_chrome=0 kullanılır ve 0x0 veya NaN scale için güncelleme üretilmez.
+        let fs = plan_webview_geometry_updates(&split, Some(20), true, 1200, 800, 1.0, CHROME_HEIGHT, 0.0);
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].2.y_bits, 0.0_f64.to_bits());
+        assert!(plan_webview_geometry_updates(&split, Some(20), false, 0, 800, 1.0, CHROME_HEIGHT, 0.0).is_empty());
+        assert!(plan_webview_geometry_updates(&split, Some(20), false, 1200, 800, f64::NAN, CHROME_HEIGHT, 0.0).is_empty());
+
+        // Yalnız geometri değişikliklerinde sync_webviews odak çalmaz ve eklenti popup'ını kapatmaz.
+        split.set_ratio(0.6);
+        assert!(!should_focus_webview_on_sync(None, Some(20), Some(20), true));
+        assert!(should_focus_webview_on_sync(Some(true), Some(20), Some(20), true));
+        assert!(should_focus_webview_on_sync(None, Some(10), Some(20), true));
+        assert!(!should_close_extension_popup_on_sync(false, false, false, false, false));
+        assert!(should_close_extension_popup_on_sync(false, false, false, true, false));
+        assert!(should_close_extension_popup_on_sync(false, false, false, false, true));
+    }
+
+    #[test]
     fn audio_queue_coalesces_per_source_and_clears_stale_dom_events() {
         let queue = Arc::new(Mutex::new(Vec::new()));
         enqueue_audio_signal(&queue, 1, true, false);
@@ -3164,89 +3300,172 @@ impl BrowserApp {
         self.sidebar_anim.value().clamp(0.0, VERTICAL_SIDEBAR_WIDTH)
     }
 
-    fn sync_a11y_tree(&mut self, chrome: &ChromeSnapshot, logical_width: f32, logical_height: f32) {
+    fn sync_a11y_tree(
+        &mut self,
+        chrome: &ChromeSnapshot,
+        tab_layout: &tab_drag::TabStripLayout,
+        logical_width: f32,
+        logical_height: f32,
+    ) {
         let toolbar_y = TAB_STRIP_HEIGHT as f64;
         let lw = logical_width as f64;
         let url_x = 194.0_f64;
         let url_right = url_bar_right_edge(logical_width, chrome.toolbar_extensions.len()) as f64;
-        let tab_layout = horizontal_tab_layout(
-            chrome.tabs.len(),
-            chrome.active_tab_index,
-            logical_width,
-            self.tab_scroll_first,
-            false,
-        );
         let top = self.top_chrome_height();
         let width = self.current_sidebar_width();
-        let tabs = if chrome.vertical_tabs {
-            build_vertical_a11y_tabs(
-                &chrome.tabs,
-                chrome.active_tab_index,
-                &self.tab_groups,
-                width,
-                top,
-                logical_height,
-                self.sidebar_scroll_y,
+        let window_title = if self.last_window_title.is_empty() {
+            "OxiBrowser"
+        } else {
+            self.last_window_title.as_str()
+        };
+        let url_value = if chrome.url_bar_focused {
+            chrome.url_bar_text.as_str()
+        } else {
+            chrome.url.as_str()
+        };
+        let url_bounds = (url_x, toolbar_y + 7.0, url_right - url_x, 32.0);
+        let back_bounds = (12.0, toolbar_y + 8.0, 30.0, 30.0);
+        let forward_bounds = (48.0, toolbar_y + 8.0, 30.0, 30.0);
+        let reload_bounds = (84.0, toolbar_y + 8.0, 30.0, 30.0);
+        let home_bounds = (120.0, toolbar_y + 8.0, 30.0, 30.0);
+        let new_tab_bounds = if chrome.vertical_tabs {
+            (6.0, (top + 6.0) as f64, (width - 12.0).max(0.0) as f64, 30.0)
+        } else {
+            (
+                tab_layout.plus_x as f64,
+                8.0,
+                tab_drag::NEW_TAB_BTN_SIZE as f64,
+                tab_drag::NEW_TAB_BTN_SIZE as f64,
+            )
+        };
+        let menu_bounds = (lw - 42.0, toolbar_y + 8.0, 30.0, 30.0);
+        let tablist_bounds = if chrome.vertical_tabs {
+            (
+                0.0,
+                (top + 42.0) as f64,
+                width as f64,
+                (logical_height - top - 42.0).max(0.0) as f64,
             )
         } else {
-            build_horizontal_a11y_tabs(&chrome.tabs, chrome.active_tab_index, &tab_layout)
+            (
+                tab_layout.viewport_left as f64,
+                0.0,
+                (tab_layout.viewport_right - tab_layout.viewport_left).max(0.0) as f64,
+                toolbar_y,
+            )
         };
-        let tab_scroll = build_horizontal_a11y_scroll_controls(chrome.vertical_tabs, &tab_layout);
+        let tab_scroll = build_horizontal_a11y_scroll_controls(chrome.vertical_tabs, tab_layout);
+        let vertical_ctx = if chrome.vertical_tabs {
+            let ids: Vec<u32> = chrome.tabs.iter().map(|t| t.id).collect();
+            let active_id = ids.get(chrome.active_tab_index).copied();
+            let entries = self.tab_groups.sidebar_entries(&ids, active_id);
+            let list_top = top + 42.0;
+            let list_bottom = logical_height.max(list_top);
+            let content_h = (list_bottom - list_top).max(0.0);
+            let safe_scroll = TabGroupRegistry::resolve_sidebar_scroll(
+                &entries,
+                active_id,
+                content_h,
+                self.sidebar_scroll_y,
+                false,
+            );
+            Some((entries, list_top, list_bottom, safe_scroll))
+        } else {
+            None
+        };
+
+        let unchanged = {
+            let guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            let snap = &guard.snapshot;
+            snap.scale == self.scale_factor
+                && snap.menu_focused == self.menu_focused
+                && snap.window_title == window_title
+                && snap.url_value == url_value
+                && snap.url_focused == chrome.url_bar_focused
+                && snap.url_bounds == url_bounds
+                && snap.back_bounds == back_bounds
+                && snap.forward_bounds == forward_bounds
+                && snap.reload_bounds == reload_bounds
+                && snap.home_bounds == home_bounds
+                && snap.new_tab_bounds == new_tab_bounds
+                && snap.menu_bounds == menu_bounds
+                && snap.tablist_bounds == tablist_bounds
+                && guard.tab_scroll == tab_scroll
+                && match &vertical_ctx {
+                    Some((entries, list_top, list_bottom, safe_scroll)) => {
+                        a11y_tabs_match_vertical(
+                            &snap.tabs,
+                            &chrome.tabs,
+                            chrome.active_tab_index,
+                            &self.tab_groups,
+                            entries,
+                            width,
+                            *list_top,
+                            *list_bottom,
+                            *safe_scroll,
+                        )
+                    }
+                    None => a11y_tabs_match_horizontal(
+                        &snap.tabs,
+                        &chrome.tabs,
+                        chrome.active_tab_index,
+                        tab_layout,
+                    ),
+                }
+        };
+        if unchanged {
+            return;
+        }
+
+        let tabs = match vertical_ctx {
+            Some((entries, list_top, list_bottom, safe_scroll)) => {
+                build_vertical_a11y_tabs_from_entries(
+                    &chrome.tabs,
+                    chrome.active_tab_index,
+                    &self.tab_groups,
+                    &entries,
+                    width,
+                    list_top,
+                    list_bottom,
+                    safe_scroll,
+                )
+            }
+            None => build_horizontal_a11y_tabs(&chrome.tabs, chrome.active_tab_index, tab_layout),
+        };
         let next_state = crate::a11y::ChromeA11yState {
             snapshot: crate::a11y::ChromeA11ySnapshot {
                 scale: self.scale_factor,
                 menu_focused: self.menu_focused,
-                window_title: if self.last_window_title.is_empty() {
-                    "OxiBrowser".to_string()
-                } else {
-                    self.last_window_title.clone()
-                },
-                url_value: if chrome.url_bar_focused { chrome.url_bar_text.clone() } else { chrome.url.clone() },
+                window_title: window_title.to_string(),
+                url_value: url_value.to_string(),
                 url_focused: chrome.url_bar_focused,
-                url_bounds: (url_x, toolbar_y + 7.0, url_right - url_x, 32.0),
+                url_bounds,
                 tabs,
-                back_bounds: (12.0, toolbar_y + 8.0, 30.0, 30.0),
-                forward_bounds: (48.0, toolbar_y + 8.0, 30.0, 30.0),
-                reload_bounds: (84.0, toolbar_y + 8.0, 30.0, 30.0),
-                home_bounds: (120.0, toolbar_y + 8.0, 30.0, 30.0),
-                new_tab_bounds: if chrome.vertical_tabs { (6.0, (top + 6.0) as f64, (width - 12.0).max(0.0) as f64, 30.0) } else { (
-                    tab_layout.plus_x as f64,
-                    8.0,
-                    tab_drag::NEW_TAB_BTN_SIZE as f64,
-                    tab_drag::NEW_TAB_BTN_SIZE as f64,
-                ) },
-                menu_bounds: (lw - 42.0, toolbar_y + 8.0, 30.0, 30.0),
-                tablist_bounds: if chrome.vertical_tabs {
-                    (0.0, (top + 42.0) as f64, width as f64, (logical_height - top - 42.0).max(0.0) as f64)
-                } else {
-                    (
-                        tab_layout.viewport_left as f64,
-                        0.0,
-                        (tab_layout.viewport_right - tab_layout.viewport_left).max(0.0) as f64,
-                        toolbar_y,
-                    )
-                },
+                back_bounds,
+                forward_bounds,
+                reload_bounds,
+                home_bounds,
+                new_tab_bounds,
+                menu_bounds,
+                tablist_bounds,
             },
             tab_scroll,
         };
-        let changed = {
+        if let Some(ref mut adapter) = self.a11y_adapter {
+            let state_for_tree = next_state.clone();
+            {
+                let mut guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
+                *guard = next_state;
+            }
+            adapter.update_if_active(|| {
+                crate::a11y::build_chrome_a11y_tree_with_scroll(
+                    &state_for_tree.snapshot,
+                    &state_for_tree.tab_scroll,
+                )
+            });
+        } else {
             let mut guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
-            if should_publish_a11y_state(&guard, &next_state) {
-                *guard = next_state.clone();
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            if let Some(ref mut adapter) = self.a11y_adapter {
-                adapter.update_if_active(|| {
-                    crate::a11y::build_chrome_a11y_tree_with_scroll(
-                        &next_state.snapshot,
-                        &next_state.tab_scroll,
-                    )
-                });
-            }
+            *guard = next_state;
         }
     }
 
@@ -3859,43 +4078,63 @@ impl BrowserApp {
         self.close_menu_popup(false);
         self.close_omnibox();
         self.palette_query.clear();
+        self.palette_index = None;
         self.refresh_palette_items();
         self.palette_needs_open = true;
     }
 
     fn refresh_palette_items(&mut self) {
         let items = {
-            let browser = self.lock_browser();
-            let tabs: Vec<(u32, String, String)> = browser
+            let browser = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+            let tabs: Vec<(u32, &str, &str)> = browser
                 .tabs
                 .iter()
-                .map(|t| (t.id, t.title.clone(), t.url.clone()))
+                .map(|t| (t.id, t.title.as_str(), t.url.as_str()))
                 .collect();
-            let bookmarks: Vec<(String, String)> = browser
-                .profile
-                .data
-                .bookmarks
-                .iter()
-                .map(|b| (b.title.clone(), b.url.clone()))
-                .collect();
-            let history: Vec<(String, String)> = browser
-                .profile
-                .data
-                .history
-                .iter()
-                .rev()
-                .take(100)
-                .map(|h| (h.title.clone(), h.url.clone()))
-                .collect();
-            let mut actions = command_palette::group_commands(&self.palette_query,
-                browser.tab_groups.groups(), browser.active_tab().and_then(|t| t.group_id));
-            actions.extend(command_palette::filter_commands(
+            let mut actions = command_palette::group_commands(
                 &self.palette_query,
-                &tabs,
-                &bookmarks,
-                &history,
-                PALETTE_MAX_ITEMS,
-            ));
+                browser.tab_groups.groups(),
+                browser.active_tab().and_then(|t| t.group_id),
+            );
+            if actions.len() < PALETTE_MAX_ITEMS {
+                let remaining = PALETTE_MAX_ITEMS - actions.len();
+                if !command_palette::query_needs_history_and_bookmarks(&self.palette_query) {
+                    actions.extend(command_palette::filter_quick_and_tabs(
+                        &self.palette_query,
+                        &tabs,
+                        remaining,
+                    ));
+                } else {
+                    let bookmarks = &browser.profile.data.bookmarks;
+                    let history = &browser.profile.data.history;
+                    let hist_len = history.len().min(100);
+                    let bm_at = |i: usize| (bookmarks[i].title.as_str(), bookmarks[i].url.as_str());
+                    let hist_at = |i: usize| {
+                        let h = &history[history.len() - 1 - i];
+                        (h.title.as_str(), h.url.as_str())
+                    };
+                    let needs_rebuild = !self.palette_index.as_ref().is_some_and(|idx| {
+                        idx.is_valid_for(bookmarks.len(), &bm_at, hist_len, &hist_at)
+                    });
+                    if needs_rebuild {
+                        self.palette_index = Some(command_palette::PaletteIndex::build(
+                            bookmarks.len(),
+                            &bm_at,
+                            hist_len,
+                            &hist_at,
+                        ));
+                    }
+                    if let Some(ref idx) = self.palette_index {
+                        actions.extend(idx.filter(
+                            &self.palette_query,
+                            &tabs,
+                            &bm_at,
+                            &hist_at,
+                            remaining,
+                        ));
+                    }
+                }
+            }
             let active_pinned = browser.active_tab().is_some_and(|t| t.pinned);
             for item in &mut actions {
                 if item.action == CommandAction::TogglePinActiveTab {
@@ -3928,6 +4167,7 @@ impl BrowserApp {
         self.palette_window = None;
         self.palette_query.clear();
         self.palette_items.clear();
+        self.palette_index = None;
         self.palette_selected = None;
         if was_open && record_timestamp {
             self.palette_closed_at = Some(Instant::now());
@@ -4847,13 +5087,17 @@ impl BrowserApp {
     }
 
     fn sync_webviews(&mut self) {
-        #[cfg(windows)]
-        { self.extension_ui.popup = None; }
         let Some(window) = self.window.clone() else {
             let groups = self.lock_browser().tab_groups.clone();
             self.tab_groups = groups;
             return;
         };
+
+        let prev_split_active = self.split_view.active;
+        let prev_split_focused = self.split_view.focused;
+        let prev_webview_count = self.webviews.len();
+        let mut created_any = false;
+        let mut visibility_changed = false;
 
         let (tabs, open_ids, active_id, url_bar_focused, groups) = {
             let browser = self.lock_browser();
@@ -4872,6 +5116,7 @@ impl BrowserApp {
         self.tab_groups = groups;
 
         self.webviews.retain(|id, _| open_ids.contains(id));
+        let tab_removed = self.webviews.len() < prev_webview_count;
         self.webview_states.retain(|id, _| open_ids.contains(id));
         self.tab_last_active.retain(|id, _| open_ids.contains(id));
 
@@ -4927,6 +5172,7 @@ impl BrowserApp {
                         }
                         self.webview_states.insert(id, state);
                         self.tab_last_active.insert(id, now);
+                        created_any = true;
                     }
                     Err(err) => {
                         let mut browser = self.lock_browser();
@@ -5028,15 +5274,25 @@ impl BrowserApp {
                     if let Some(next_visible) = plan.apply_visible {
                         if webview.set_visible(next_visible).is_ok() {
                             state.visible = Some(next_visible);
+                            visibility_changed = true;
                         }
                     }
-                    if active_id == Some(tab.id) && !url_bar_focused {
+                    if active_id == Some(tab.id)
+                        && !url_bar_focused
+                        && should_focus_webview_on_sync(
+                            plan.apply_visible,
+                            prev_split_focused,
+                            active_id,
+                            self.split_view.active,
+                        )
+                    {
                         let _ = webview.focus();
                     }
                 } else {
                     if let Some(next_visible) = plan.apply_visible {
                         if webview.set_visible(next_visible).is_ok() {
                             state.visible = Some(next_visible);
+                            visibility_changed = true;
                         }
                     }
                     if state.visible == Some(false) {
@@ -5045,6 +5301,18 @@ impl BrowserApp {
                 }
             }
         }
+        #[cfg(windows)]
+        if should_close_extension_popup_on_sync(
+            tab_removed,
+            created_any,
+            self.split_view.active != prev_split_active,
+            visibility_changed,
+            self.split_view.active && self.split_view.focused != prev_split_focused,
+        ) {
+            self.extension_ui.popup = None;
+        }
+        #[cfg(not(windows))]
+        let _ = (prev_split_active, tab_removed, created_any, visibility_changed);
     }
 
     fn sleep_tabs(&mut self, force_all_background: bool) -> usize {
@@ -5591,13 +5859,30 @@ impl BrowserApp {
     }
 
     fn update_webview_bounds(&mut self) {
-        if self.split_view.active {
-            self.sync_webviews();
-            return;
-        }
-        let (bounds, bounds_key) = self.current_webview_bounds_with_key();
+        let size = self
+            .window
+            .as_ref()
+            .map(|window| window.inner_size())
+            .unwrap_or_else(|| winit::dpi::PhysicalSize::new(1024, 768));
         let active_id = self.lock_browser().active_tab_id();
-        if let Some(tab_id) = active_id {
+        let fullscreen = self.fullscreen.is_active();
+        let top_chrome = if fullscreen {
+            0.0
+        } else {
+            self.top_chrome_height()
+        };
+        let sidebar_w = self.current_sidebar_width();
+        let updates = plan_webview_geometry_updates(
+            &self.split_view,
+            active_id,
+            fullscreen,
+            size.width,
+            size.height,
+            self.scale_factor,
+            top_chrome,
+            sidebar_w,
+        );
+        for (tab_id, bounds, bounds_key) in updates {
             if let Some(webview) = self.webviews.get(&tab_id) {
                 let state = self.webview_states.entry(tab_id).or_default();
                 if should_apply_bounds(state.visible, state.bounds, bounds_key)
@@ -7171,18 +7456,6 @@ impl BrowserApp {
         self.apply_themed_window_style_if_changed(&palette);
         self.sync_nchittest_geometry();
 
-        let tab_favicons: Vec<Option<Arc<Pixmap>>> = chrome
-            .tabs
-            .iter()
-            .map(|t| {
-                if t.incognito || t.host.is_empty() {
-                    None
-                } else {
-                    self.favicon_cache.get(&t.host)
-                }
-            })
-            .collect();
-
         let ext_icons: Vec<Option<Arc<Pixmap>>> = chrome
             .toolbar_extensions
             .iter()
@@ -7218,32 +7491,70 @@ impl BrowserApp {
             self.update_webview_bounds();
         }
 
-        let Some(pixmap) = &mut self.pixmap else {
-            return;
-        };
-
         let logical_width = width as f32 / scale;
         let logical_height = height as f32 / scale;
-        if chrome.vertical_tabs {
+        let sidebar_list = if chrome.vertical_tabs {
             let ids: Vec<_> = chrome.tabs.iter().map(|t| t.id).collect();
             let follow = self.sidebar_scroll_follow_active;
             let content_h = (logical_height - (top_chrome + 42.0)).max(0.0);
-            self.sidebar_scroll_y = self
-                .tab_groups
-                .sidebar_with_options(
-                    &ids,
-                    active_tab_id,
-                    sidebar_w,
-                    top_chrome,
-                    logical_height,
-                    self.sidebar_scroll_y,
-                    follow,
-                )
-                .scroll;
+            let list = self.tab_groups.sidebar_with_options(
+                &ids,
+                active_tab_id,
+                sidebar_w,
+                top_chrome,
+                logical_height,
+                self.sidebar_scroll_y,
+                follow,
+            );
+            self.sidebar_scroll_y = list.scroll;
             if follow && !self.fullscreen.is_active() && content_h > 0.0 {
                 self.sidebar_scroll_follow_active = false;
             }
+            Some(list)
+        } else {
+            None
+        };
+
+        let tab_layout = horizontal_tab_layout(
+            chrome.tabs.len(),
+            chrome.active_tab_index,
+            logical_width,
+            self.tab_scroll_first,
+            self.tab_scroll_follow_active,
+        );
+        self.tab_scroll_first = tab_layout.first_index;
+        self.tab_scroll_follow_active = false;
+
+        let mut tab_favicons: Vec<Option<Arc<Pixmap>>> = vec![None; chrome.tabs.len()];
+        if !self.fullscreen.is_active() {
+            if chrome.vertical_tabs {
+                if sidebar_w >= 60.0 {
+                    if let Some(ref list) = sidebar_list {
+                        for row in &list.rows {
+                            if let Some(idx) = row.index {
+                                if let Some(t) = chrome.tabs.get(idx) {
+                                    if !t.incognito && !t.host.is_empty() {
+                                        tab_favicons[idx] = self.favicon_cache.peek(&t.host);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for slot in &tab_layout.slots {
+                    if let Some(t) = chrome.tabs.get(slot.index) {
+                        if !t.incognito && !t.host.is_empty() {
+                            tab_favicons[slot.index] = self.favicon_cache.peek(&t.host);
+                        }
+                    }
+                }
+            }
         }
+
+        let Some(pixmap) = &mut self.pixmap else {
+            return;
+        };
         let page_area_top = (top_chrome * scale) as u32;
 
         if let Some(page_pixmap) = page_pixmap {
@@ -7300,16 +7611,6 @@ impl BrowserApp {
         if (self.close_hover_alpha - close_target).abs() <= 0.005 {
             self.close_hover_alpha = close_target;
         }
-
-        let tab_layout = horizontal_tab_layout(
-            chrome.tabs.len(),
-            chrome.active_tab_index,
-            logical_width,
-            self.tab_scroll_first,
-            self.tab_scroll_follow_active,
-        );
-        self.tab_scroll_first = tab_layout.first_index;
-        self.tab_scroll_follow_active = false;
 
         let drag_offset = self
             .tab_drag
@@ -7506,8 +7807,93 @@ impl BrowserApp {
                 }
             }
         }
-        self.sync_a11y_tree(&chrome, logical_width, logical_height);
+        self.sync_a11y_tree(&chrome, &tab_layout, logical_width, logical_height);
         self.needs_redraw = false;
+    }
+}
+
+fn extract_tab_host_fast(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let rest = if let Some((scheme, after)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            after
+        } else if scheme.eq_ignore_ascii_case("about")
+            || scheme.eq_ignore_ascii_case("data")
+            || scheme.eq_ignore_ascii_case("file")
+        {
+            return String::new();
+        } else {
+            return url::Url::parse(trimmed)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                .unwrap_or_default();
+        }
+    } else {
+        if trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("about:"))
+            || trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+            || trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+        {
+            return String::new();
+        }
+        return url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+            .unwrap_or_default();
+    };
+    let auth_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty()
+        || !authority.is_ascii()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'@' | b'%' | b'[' | b']') || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+            .unwrap_or_default();
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if !port.is_empty()
+                && (!port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err())
+            {
+                return url::Url::parse(trimmed)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                    .unwrap_or_default();
+            }
+            h
+        }
+        None => authority,
+    };
+    let bare = host.trim_end_matches('.');
+    let is_simple_dns = !bare.is_empty()
+        && !bare.starts_with('.')
+        && !bare.contains("..")
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && bare
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.as_bytes().first().is_some_and(u8::is_ascii_alphabetic));
+    if is_simple_dns {
+        host.to_ascii_lowercase()
+    } else {
+        url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+            .unwrap_or_default()
     }
 }
 
@@ -7542,10 +7928,7 @@ impl ChromeSnapshot {
             .tabs
             .iter()
             .map(|tab| {
-                let host = url::Url::parse(&tab.url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
-                    .unwrap_or_default();
+                let host = extract_tab_host_fast(&tab.url);
                 TabInfo {
                     id: tab.id,
                     title: if tab.title.trim().is_empty() {
@@ -8742,38 +9125,78 @@ fn horizontal_tab_layout(
     )
 }
 
+fn horizontal_a11y_tab_bounds(
+    idx: usize,
+    slot: Option<&tab_drag::TabSlot>,
+    tab_layout: &tab_drag::TabStripLayout,
+) -> (f64, f64, f64, f64) {
+    if let Some(slot) = slot {
+        (slot.x as f64, slot.y as f64, slot.w as f64, slot.h as f64)
+    } else if idx < tab_layout.first_index {
+        (
+            tab_layout.viewport_left as f64,
+            tab_drag::TAB_Y as f64,
+            0.0,
+            tab_drag::TAB_HEIGHT as f64,
+        )
+    } else if idx >= tab_layout.first_index.saturating_add(tab_layout.visible_count) {
+        (
+            tab_layout.viewport_right as f64,
+            tab_drag::TAB_Y as f64,
+            0.0,
+            tab_drag::TAB_HEIGHT as f64,
+        )
+    } else {
+        (
+            tab_layout.viewport_left as f64,
+            tab_drag::TAB_Y as f64,
+            0.0,
+            tab_drag::TAB_HEIGHT as f64,
+        )
+    }
+}
+
+fn a11y_tabs_match_horizontal(
+    existing: &[crate::a11y::A11yTabSnapshot],
+    tabs: &[TabInfo],
+    active_tab_index: usize,
+    tab_layout: &tab_drag::TabStripLayout,
+) -> bool {
+    if existing.len() != tabs.len() {
+        return false;
+    }
+    let mut slot_cursor = 0_usize;
+    for (idx, (prev, tab)) in existing.iter().zip(tabs.iter()).enumerate() {
+        while slot_cursor < tab_layout.slots.len() && tab_layout.slots[slot_cursor].index < idx {
+            slot_cursor += 1;
+        }
+        let slot = tab_layout.slots.get(slot_cursor).filter(|s| s.index == idx);
+        let bounds = horizontal_a11y_tab_bounds(idx, slot, tab_layout);
+        if prev.is_group
+            || prev.id != tab.id
+            || prev.selected != (idx == active_tab_index)
+            || prev.bounds != bounds
+            || prev.title != tab.title
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn build_horizontal_a11y_tabs(
     tabs: &[TabInfo],
     active_tab_index: usize,
     tab_layout: &tab_drag::TabStripLayout,
 ) -> Vec<crate::a11y::A11yTabSnapshot> {
     let mut out = Vec::with_capacity(tabs.len());
-    let visible_end = tab_layout.first_index.saturating_add(tab_layout.visible_count);
+    let mut slot_cursor = 0_usize;
     for (idx, tab) in tabs.iter().enumerate() {
-        let bounds = if let Some(slot) = tab_layout.slots.iter().find(|s| s.index == idx) {
-            (slot.x as f64, slot.y as f64, slot.w as f64, slot.h as f64)
-        } else if idx < tab_layout.first_index {
-            (
-                tab_layout.viewport_left as f64,
-                tab_drag::TAB_Y as f64,
-                0.0,
-                tab_drag::TAB_HEIGHT as f64,
-            )
-        } else if idx >= visible_end {
-            (
-                tab_layout.viewport_right as f64,
-                tab_drag::TAB_Y as f64,
-                0.0,
-                tab_drag::TAB_HEIGHT as f64,
-            )
-        } else {
-            (
-                tab_layout.viewport_left as f64,
-                tab_drag::TAB_Y as f64,
-                0.0,
-                tab_drag::TAB_HEIGHT as f64,
-            )
-        };
+        while slot_cursor < tab_layout.slots.len() && tab_layout.slots[slot_cursor].index < idx {
+            slot_cursor += 1;
+        }
+        let slot = tab_layout.slots.get(slot_cursor).filter(|s| s.index == idx);
+        let bounds = horizontal_a11y_tab_bounds(idx, slot, tab_layout);
         out.push(crate::a11y::A11yTabSnapshot {
             id: tab.id,
             title: tab.title.clone(),
@@ -8785,43 +9208,98 @@ fn build_horizontal_a11y_tabs(
     out
 }
 
-fn build_vertical_a11y_tabs(
+fn vertical_a11y_row_bounds(
+    entry_idx: usize,
+    pad_x: f32,
+    slot_w: f32,
+    list_top: f32,
+    list_bottom: f32,
+    safe_scroll: f32,
+) -> (f64, f64, f64, f64) {
+    let row_h = crate::tab_groups::VERTICAL_TAB_HEIGHT;
+    let row_y = list_top + entry_idx as f32 * row_h - safe_scroll;
+    if row_y + row_h <= list_top {
+        (pad_x as f64, list_top as f64, slot_w as f64, 0.0)
+    } else if row_y >= list_bottom {
+        (pad_x as f64, list_bottom as f64, slot_w as f64, 0.0)
+    } else {
+        let clamped_top = row_y.max(list_top);
+        let clamped_bottom = (row_y + row_h).min(list_bottom);
+        (
+            pad_x as f64,
+            clamped_top as f64,
+            slot_w as f64,
+            (clamped_bottom - clamped_top).max(0.0) as f64,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn a11y_tabs_match_vertical(
+    existing: &[crate::a11y::A11yTabSnapshot],
     tabs: &[TabInfo],
     active_tab_index: usize,
     tab_groups: &TabGroupRegistry,
+    entries: &[crate::tab_groups::SidebarEntry],
     sidebar_w: f32,
-    top_chrome: f32,
-    logical_height: f32,
-    scroll_y: f32,
-) -> Vec<crate::a11y::A11yTabSnapshot> {
-    let ids: Vec<u32> = tabs.iter().map(|t| t.id).collect();
-    let active_id = ids.get(active_tab_index).copied();
-    let entries = tab_groups.sidebar_entries(&ids, active_id);
-    let list_top = top_chrome + 42.0;
-    let list_bottom = logical_height.max(list_top);
-    let content_h = (list_bottom - list_top).max(0.0);
+    list_top: f32,
+    list_bottom: f32,
+    safe_scroll: f32,
+) -> bool {
     let pad_x = 6.0_f32;
     let slot_w = (sidebar_w - pad_x * 2.0).max(0.0);
-    let safe_scroll = TabGroupRegistry::resolve_sidebar_scroll(&entries, active_id, content_h, scroll_y, false);
-    let row_h = crate::tab_groups::VERTICAL_TAB_HEIGHT;
+    let mut existing_idx = 0_usize;
+    for (entry_idx, entry) in entries.iter().enumerate() {
+        let bounds = vertical_a11y_row_bounds(entry_idx, pad_x, slot_w, list_top, list_bottom, safe_scroll);
+        if let Some(group) = entry.header.and_then(|id| tab_groups.group(id)) {
+            let Some(prev) = existing.get(existing_idx) else {
+                return false;
+            };
+            existing_idx += 1;
+            if !prev.is_group
+                || prev.id != group.id
+                || prev.selected != !group.collapsed
+                || prev.bounds != bounds
+                || prev.title != group.title
+            {
+                return false;
+            }
+        } else if let Some(idx) = entry.index {
+            if let Some(tab) = tabs.get(idx) {
+                let Some(prev) = existing.get(existing_idx) else {
+                    return false;
+                };
+                existing_idx += 1;
+                if prev.is_group
+                    || prev.id != tab.id
+                    || prev.selected != (idx == active_tab_index)
+                    || prev.bounds != bounds
+                    || prev.title != tab.title
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    existing_idx == existing.len()
+}
 
+#[allow(clippy::too_many_arguments)]
+fn build_vertical_a11y_tabs_from_entries(
+    tabs: &[TabInfo],
+    active_tab_index: usize,
+    tab_groups: &TabGroupRegistry,
+    entries: &[crate::tab_groups::SidebarEntry],
+    sidebar_w: f32,
+    list_top: f32,
+    list_bottom: f32,
+    safe_scroll: f32,
+) -> Vec<crate::a11y::A11yTabSnapshot> {
+    let pad_x = 6.0_f32;
+    let slot_w = (sidebar_w - pad_x * 2.0).max(0.0);
     let mut out = Vec::with_capacity(entries.len());
     for (entry_idx, entry) in entries.iter().enumerate() {
-        let row_y = list_top + entry_idx as f32 * row_h - safe_scroll;
-        let bounds = if row_y + row_h <= list_top {
-            (pad_x as f64, list_top as f64, slot_w as f64, 0.0)
-        } else if row_y >= list_bottom {
-            (pad_x as f64, list_bottom as f64, slot_w as f64, 0.0)
-        } else {
-            let clamped_top = row_y.max(list_top);
-            let clamped_bottom = (row_y + row_h).min(list_bottom);
-            (
-                pad_x as f64,
-                clamped_top as f64,
-                slot_w as f64,
-                (clamped_bottom - clamped_top).max(0.0) as f64,
-            )
-        };
+        let bounds = vertical_a11y_row_bounds(entry_idx, pad_x, slot_w, list_top, list_bottom, safe_scroll);
         if let Some(group) = entry.header.and_then(|id| tab_groups.group(id)) {
             out.push(crate::a11y::A11yTabSnapshot {
                 id: group.id,
@@ -8843,6 +9321,35 @@ fn build_vertical_a11y_tabs(
         }
     }
     out
+}
+
+#[cfg(test)]
+fn build_vertical_a11y_tabs(
+    tabs: &[TabInfo],
+    active_tab_index: usize,
+    tab_groups: &TabGroupRegistry,
+    sidebar_w: f32,
+    top_chrome: f32,
+    logical_height: f32,
+    scroll_y: f32,
+) -> Vec<crate::a11y::A11yTabSnapshot> {
+    let ids: Vec<u32> = tabs.iter().map(|t| t.id).collect();
+    let active_id = ids.get(active_tab_index).copied();
+    let entries = tab_groups.sidebar_entries(&ids, active_id);
+    let list_top = top_chrome + 42.0;
+    let list_bottom = logical_height.max(list_top);
+    let content_h = (list_bottom - list_top).max(0.0);
+    let safe_scroll = TabGroupRegistry::resolve_sidebar_scroll(&entries, active_id, content_h, scroll_y, false);
+    build_vertical_a11y_tabs_from_entries(
+        tabs,
+        active_tab_index,
+        tab_groups,
+        &entries,
+        sidebar_w,
+        list_top,
+        list_bottom,
+        safe_scroll,
+    )
 }
 
 fn build_horizontal_a11y_scroll_controls(
@@ -8868,6 +9375,7 @@ fn build_horizontal_a11y_scroll_controls(
     }
 }
 
+#[cfg(test)]
 fn should_publish_a11y_state(
     previous: &crate::a11y::ChromeA11yState,
     next: &crate::a11y::ChromeA11yState,
@@ -11492,6 +12000,93 @@ mod tests {
         let mut s2 = s1.clone();
         s2.tab_scroll.right.as_mut().unwrap().enabled = true;
         assert!(should_publish_a11y_state(&s1, &s2));
+    }
+
+    #[test]
+    fn extract_tab_host_fast_matches_url_parse_and_a11y_matchers_detect_changes() {
+        let urls = [
+            "",
+            "about:welcome",
+            "about:blank",
+            "ABOUT:SETTINGS",
+            "data:text/html,<h1>Hi</h1>",
+            "file:///C:/temp/index.html",
+            "https://EXAMPLE.COM/Doc?A=1",
+            "https://example.com:8443/path",
+            "https://example.com./a",
+            "https://example.com:/a",
+            "https://localhost:3000/",
+            "https://127.0.0.1:8080/x",
+            "https://[::1]:8080/x",
+            "https://user:pass@EXAMPLE.COM/x",
+            "https://example.com:99999/bad",
+            "https://münchen.de/",
+            "not a url",
+        ];
+        for raw in urls {
+            let expected = url::Url::parse(raw)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                .unwrap_or_default();
+            assert_eq!(extract_tab_host_fast(raw), expected, "host mismatch for {raw:?}");
+        }
+
+        let mut tabs: Vec<TabInfo> = (0..20)
+            .map(|i| TabInfo {
+                id: (i + 1) as u32,
+                title: format!("Sekme {i}"),
+                host: "example.com".to_string(),
+                loading: false,
+                incognito: false,
+                pinned: false,
+                audible: false,
+                muted: false,
+            })
+            .collect();
+        let layout = horizontal_tab_layout(tabs.len(), 19, 900.0, 0, true);
+        let built_h = build_horizontal_a11y_tabs(&tabs, 19, &layout);
+        assert!(a11y_tabs_match_horizontal(&built_h, &tabs, 19, &layout));
+        assert!(!a11y_tabs_match_horizontal(&built_h, &tabs, 18, &layout));
+        tabs[0].title = "Değişti".to_string();
+        assert!(!a11y_tabs_match_horizontal(&built_h, &tabs, 19, &layout));
+
+        let mut groups = TabGroupRegistry::default();
+        let gid = groups.create_group("Grup", TabGroupColor::Teal);
+        groups.assign_tab(1, gid);
+        let ids: Vec<u32> = tabs.iter().map(|t| t.id).collect();
+        let entries = groups.sidebar_entries(&ids, Some(20));
+        let built_v = build_vertical_a11y_tabs_from_entries(
+            &tabs,
+            19,
+            &groups,
+            &entries,
+            VERTICAL_SIDEBAR_WIDTH,
+            128.0,
+            500.0,
+            120.0,
+        );
+        assert!(a11y_tabs_match_vertical(
+            &built_v,
+            &tabs,
+            19,
+            &groups,
+            &entries,
+            VERTICAL_SIDEBAR_WIDTH,
+            128.0,
+            500.0,
+            120.0,
+        ));
+        assert!(!a11y_tabs_match_vertical(
+            &built_v,
+            &tabs,
+            19,
+            &groups,
+            &entries,
+            VERTICAL_SIDEBAR_WIDTH,
+            128.0,
+            500.0,
+            140.0,
+        ));
     }
 
     #[test]

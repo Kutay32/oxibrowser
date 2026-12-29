@@ -1,5 +1,6 @@
 //! Güvenli favicon URL doğrulama, PNG/ICO çözümleme, sınırlı LRU önbellek ve monogram çizimi.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -258,17 +259,40 @@ impl FaviconCache {
         host.trim().trim_end_matches('.').to_ascii_lowercase()
     }
 
+    fn normalize_host_cow(host: &str) -> Cow<'_, str> {
+        let trimmed = host.trim().trim_end_matches('.');
+        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Borrowed(trimmed)
+        } else {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        }
+    }
+
     fn remove_from_order(order: &mut VecDeque<String>, key: &str) {
         if let Some(pos) = order.iter().position(|k| k == key) {
             order.remove(pos);
         }
     }
 
+    /// LRU sırasını değiştirmeden ve doğrusal liste yürüyüşü yapmadan önbellekten okur.
+    pub fn peek(&self, host: &str) -> Option<Arc<Pixmap>> {
+        let key = Self::normalize_host_cow(host);
+        self.entries.get(key.as_ref()).cloned()
+    }
+
     pub fn get(&mut self, host: &str) -> Option<Arc<Pixmap>> {
-        let key = Self::normalize_host(host);
-        let value = self.entries.get(&key).cloned()?;
-        Self::remove_from_order(&mut self.order, &key);
-        self.order.push_back(key);
+        let key = Self::normalize_host_cow(host);
+        let key_str = key.as_ref();
+        let value = self.entries.get(key_str).cloned()?;
+        if self.order.back().map(String::as_str) != Some(key_str) {
+            if let Some(pos) = self.order.iter().position(|k| k == key_str) {
+                if let Some(owned) = self.order.remove(pos) {
+                    self.order.push_back(owned);
+                }
+            } else {
+                self.order.push_back(key.into_owned());
+            }
+        }
         Some(value)
     }
 
@@ -798,6 +822,26 @@ mod tests {
 
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn peek_preserves_lru_order_and_get_short_circuits_mru() {
+        let mut cache = FaviconCache::new();
+        let icon = Arc::new(Pixmap::new(16, 16).unwrap());
+        for i in 0..MAX_CACHED_FAVICONS {
+            cache.insert(&format!("site{i}.example"), Arc::clone(&icon));
+        }
+
+        // peek() site0'ı MRU'ya taşımamalı; yeni kayıt eklendiğinde site0 düşmeli.
+        assert!(cache.peek("SITE0.EXAMPLE.").is_some());
+        cache.insert("after-peek.example", Arc::clone(&icon));
+        assert!(cache.peek("site0.example").is_none());
+        assert!(cache.peek("site1.example").is_some());
+
+        // MRU ucundaki kayıt üzerinde get() sırayı değiştirmeden dönmeli.
+        let mru_before = cache.order.back().cloned();
+        assert!(cache.get("AFTER-PEEK.EXAMPLE.").is_some());
+        assert_eq!(cache.order.back().cloned(), mru_before);
     }
 
     #[test]

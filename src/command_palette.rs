@@ -2,7 +2,10 @@
 //!
 //! `theme` modülüne bağımlı değildir; renkler `is_dark` bayrağına göre doğrudan üretilir.
 
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
 use crate::render::{draw_ui_text, fill_rounded_rect, fit_text_exact, stroke_rounded_rect};
 use crate::types::{Color, TextAlign};
@@ -103,130 +106,231 @@ pub fn group_commands(query: &str, groups: &[crate::tab_groups::TabGroup], curre
     items
 }
 
-fn quick_actions() -> Vec<CommandItem> {
-    vec![
-        CommandItem {
-            title: "Yeni sekme".to_string(),
-            subtitle: "Boş bir sekme aç".to_string(),
-            shortcut: "Ctrl+T".to_string(),
-            badge: "Komut".to_string(),
-            action: CommandAction::NewTab,
-            score: 100,
-        },
-        CommandItem {
-            title: "Gizli pencere/sekme".to_string(),
-            subtitle: "Geçmiş tutmayan gizli sekme aç".to_string(),
-            shortcut: "Ctrl+Shift+N".to_string(),
-            badge: "Komut".to_string(),
-            action: CommandAction::IncognitoTab,
-            score: 95,
-        },
-        CommandItem {
-            title: "Temayı değiştir".to_string(),
-            subtitle: "Açık ve koyu tema arasında geçiş yap".to_string(),
-            shortcut: String::new(),
-            badge: "Görünüm".to_string(),
-            action: CommandAction::ToggleTheme,
-            score: 92,
-        },
-        CommandItem {
-            title: "Dikey sekmeler".to_string(),
-            subtitle: "Sol kenar dikey sekme şeridini aç/kapat".to_string(),
-            shortcut: String::new(),
-            badge: "Görünüm".to_string(),
-            action: CommandAction::ToggleVerticalTabs,
-            score: 90,
-        },
-        CommandItem {
-            title: "Bölünmüş görünüm".to_string(),
-            subtitle: "İki sekmeyi yan yana görüntüle".to_string(),
-            shortcut: String::new(),
-            badge: "Görünüm".to_string(),
-            action: CommandAction::ToggleSplitView,
-            score: 88,
-        },
-        CommandItem {
-            title: "Sola yasla".to_string(),
-            subtitle: "Pencereyi ekranın sol yarısına yasla".to_string(),
-            shortcut: String::new(),
-            badge: "Pencere".to_string(),
-            action: CommandAction::SnapLeft,
-            score: 84,
-        },
-        CommandItem {
-            title: "Sağa yasla".to_string(),
-            subtitle: "Pencereyi ekranın sağ yarısına yasla".to_string(),
-            shortcut: String::new(),
-            badge: "Pencere".to_string(),
-            action: CommandAction::SnapRight,
-            score: 83,
-        },
-        CommandItem {
-            title: "Tam ekran".to_string(),
-            subtitle: "Tam ekran modunu aç/kapat".to_string(),
-            shortcut: "F11".to_string(),
-            badge: "Pencere".to_string(),
-            action: CommandAction::ToggleFullscreen,
-            score: 82,
-        },
-        CommandItem {
-            title: "Sekmeyi sabitle / kaldır".to_string(),
-            subtitle: "Aktif sekmeyi sabitle veya sabitlemeyi kaldır (pin/unpin)".to_string(),
-            shortcut: String::new(),
-            badge: "Sekme".to_string(),
-            action: CommandAction::TogglePinActiveTab,
-            score: 81,
-        },
-        CommandItem {
-            title: "Aktif sekmeyi grupla".to_string(),
-            subtitle: "Grup oluştur veya daralt · grup ekle · grup ad <isim> · grup renk".to_string(),
-            shortcut: String::new(),
-            badge: "Sekme".to_string(),
-            action: CommandAction::GroupActiveTab,
-            score: 80,
-        },
-        CommandItem {
-            title: "Ayarlar".to_string(),
-            subtitle: "Tarayıcı ayarlarını aç".to_string(),
-            shortcut: String::new(),
-            badge: "Sayfa".to_string(),
-            action: CommandAction::OpenSettings,
-            score: 78,
-        },
-        CommandItem {
-            title: "Geçmiş".to_string(),
-            subtitle: "Gezinme geçmişini aç".to_string(),
-            shortcut: "Ctrl+H".to_string(),
-            badge: "Sayfa".to_string(),
-            action: CommandAction::OpenHistory,
-            score: 76,
-        },
-        CommandItem {
-            title: "İndirilenler".to_string(),
-            subtitle: "İndirme listesini görüntüle".to_string(),
-            shortcut: "Ctrl+J".to_string(),
-            badge: "Sayfa".to_string(),
-            action: CommandAction::OpenDownloads,
-            score: 74,
-        },
-        CommandItem {
-            title: "OxiVault".to_string(),
-            subtitle: "Şifreli parola kasasını aç".to_string(),
-            shortcut: "Ctrl+Shift+L".to_string(),
-            badge: "Güvenlik".to_string(),
-            action: CommandAction::OpenVault,
-            score: 72,
-        },
-    ]
+#[derive(Clone, Copy)]
+enum QuickActionKind {
+    NewTab,
+    IncognitoTab,
+    ToggleTheme,
+    ToggleVerticalTabs,
+    ToggleSplitView,
+    SnapLeft,
+    SnapRight,
+    ToggleFullscreen,
+    TogglePinActiveTab,
+    GroupActiveTab,
+    OpenSettings,
+    OpenHistory,
+    OpenDownloads,
+    OpenVault,
 }
 
+impl QuickActionKind {
+    fn into_action(self) -> CommandAction {
+        match self {
+            QuickActionKind::NewTab => CommandAction::NewTab,
+            QuickActionKind::IncognitoTab => CommandAction::IncognitoTab,
+            QuickActionKind::ToggleTheme => CommandAction::ToggleTheme,
+            QuickActionKind::ToggleVerticalTabs => CommandAction::ToggleVerticalTabs,
+            QuickActionKind::ToggleSplitView => CommandAction::ToggleSplitView,
+            QuickActionKind::SnapLeft => CommandAction::SnapLeft,
+            QuickActionKind::SnapRight => CommandAction::SnapRight,
+            QuickActionKind::ToggleFullscreen => CommandAction::ToggleFullscreen,
+            QuickActionKind::TogglePinActiveTab => CommandAction::TogglePinActiveTab,
+            QuickActionKind::GroupActiveTab => CommandAction::GroupActiveTab,
+            QuickActionKind::OpenSettings => CommandAction::OpenSettings,
+            QuickActionKind::OpenHistory => CommandAction::OpenHistory,
+            QuickActionKind::OpenDownloads => CommandAction::OpenDownloads,
+            QuickActionKind::OpenVault => CommandAction::OpenVault,
+        }
+    }
+}
+
+struct QuickActionDef {
+    title: &'static str,
+    title_lower: &'static str,
+    subtitle: &'static str,
+    subtitle_lower: &'static str,
+    shortcut: &'static str,
+    badge: &'static str,
+    kind: QuickActionKind,
+    score: u16,
+}
+
+impl QuickActionDef {
+    fn to_item(&self, score: u16) -> CommandItem {
+        CommandItem {
+            title: self.title.to_string(),
+            subtitle: self.subtitle.to_string(),
+            shortcut: self.shortcut.to_string(),
+            badge: self.badge.to_string(),
+            action: self.kind.into_action(),
+            score,
+        }
+    }
+}
+
+const QUICK_ACTIONS: &[QuickActionDef] = &[
+    QuickActionDef {
+        title: "Yeni sekme",
+        title_lower: "yeni sekme",
+        subtitle: "Boş bir sekme aç",
+        subtitle_lower: "boş bir sekme aç",
+        shortcut: "Ctrl+T",
+        badge: "Komut",
+        kind: QuickActionKind::NewTab,
+        score: 100,
+    },
+    QuickActionDef {
+        title: "Gizli pencere/sekme",
+        title_lower: "gizli pencere/sekme",
+        subtitle: "Geçmiş tutmayan gizli sekme aç",
+        subtitle_lower: "geçmiş tutmayan gizli sekme aç",
+        shortcut: "Ctrl+Shift+N",
+        badge: "Komut",
+        kind: QuickActionKind::IncognitoTab,
+        score: 95,
+    },
+    QuickActionDef {
+        title: "Temayı değiştir",
+        title_lower: "temayı değiştir",
+        subtitle: "Açık ve koyu tema arasında geçiş yap",
+        subtitle_lower: "açık ve koyu tema arasında geçiş yap",
+        shortcut: "",
+        badge: "Görünüm",
+        kind: QuickActionKind::ToggleTheme,
+        score: 92,
+    },
+    QuickActionDef {
+        title: "Dikey sekmeler",
+        title_lower: "dikey sekmeler",
+        subtitle: "Sol kenar dikey sekme şeridini aç/kapat",
+        subtitle_lower: "sol kenar dikey sekme şeridini aç/kapat",
+        shortcut: "",
+        badge: "Görünüm",
+        kind: QuickActionKind::ToggleVerticalTabs,
+        score: 90,
+    },
+    QuickActionDef {
+        title: "Bölünmüş görünüm",
+        title_lower: "bölünmüş görünüm",
+        subtitle: "İki sekmeyi yan yana görüntüle",
+        subtitle_lower: "iki sekmeyi yan yana görüntüle",
+        shortcut: "",
+        badge: "Görünüm",
+        kind: QuickActionKind::ToggleSplitView,
+        score: 88,
+    },
+    QuickActionDef {
+        title: "Sola yasla",
+        title_lower: "sola yasla",
+        subtitle: "Pencereyi ekranın sol yarısına yasla",
+        subtitle_lower: "pencereyi ekranın sol yarısına yasla",
+        shortcut: "",
+        badge: "Pencere",
+        kind: QuickActionKind::SnapLeft,
+        score: 84,
+    },
+    QuickActionDef {
+        title: "Sağa yasla",
+        title_lower: "sağa yasla",
+        subtitle: "Pencereyi ekranın sağ yarısına yasla",
+        subtitle_lower: "pencereyi ekranın sağ yarısına yasla",
+        shortcut: "",
+        badge: "Pencere",
+        kind: QuickActionKind::SnapRight,
+        score: 83,
+    },
+    QuickActionDef {
+        title: "Tam ekran",
+        title_lower: "tam ekran",
+        subtitle: "Tam ekran modunu aç/kapat",
+        subtitle_lower: "tam ekran modunu aç/kapat",
+        shortcut: "F11",
+        badge: "Pencere",
+        kind: QuickActionKind::ToggleFullscreen,
+        score: 82,
+    },
+    QuickActionDef {
+        title: "Sekmeyi sabitle / kaldır",
+        title_lower: "sekmeyi sabitle / kaldır",
+        subtitle: "Aktif sekmeyi sabitle veya sabitlemeyi kaldır (pin/unpin)",
+        subtitle_lower: "aktif sekmeyi sabitle veya sabitlemeyi kaldır (pin/unpin)",
+        shortcut: "",
+        badge: "Sekme",
+        kind: QuickActionKind::TogglePinActiveTab,
+        score: 81,
+    },
+    QuickActionDef {
+        title: "Aktif sekmeyi grupla",
+        title_lower: "aktif sekmeyi grupla",
+        subtitle: "Grup oluştur veya daralt · grup ekle · grup ad <isim> · grup renk",
+        subtitle_lower: "grup oluştur veya daralt · grup ekle · grup ad <isim> · grup renk",
+        shortcut: "",
+        badge: "Sekme",
+        kind: QuickActionKind::GroupActiveTab,
+        score: 80,
+    },
+    QuickActionDef {
+        title: "Ayarlar",
+        title_lower: "ayarlar",
+        subtitle: "Tarayıcı ayarlarını aç",
+        subtitle_lower: "tarayıcı ayarlarını aç",
+        shortcut: "",
+        badge: "Sayfa",
+        kind: QuickActionKind::OpenSettings,
+        score: 78,
+    },
+    QuickActionDef {
+        title: "Geçmiş",
+        title_lower: "geçmiş",
+        subtitle: "Gezinme geçmişini aç",
+        subtitle_lower: "gezinme geçmişini aç",
+        shortcut: "Ctrl+H",
+        badge: "Sayfa",
+        kind: QuickActionKind::OpenHistory,
+        score: 76,
+    },
+    QuickActionDef {
+        title: "İndirilenler",
+        title_lower: "indirilenler",
+        subtitle: "İndirme listesini görüntüle",
+        subtitle_lower: "indirme listesini görüntüle",
+        shortcut: "Ctrl+J",
+        badge: "Sayfa",
+        kind: QuickActionKind::OpenDownloads,
+        score: 74,
+    },
+    QuickActionDef {
+        title: "OxiVault",
+        title_lower: "oxivault",
+        subtitle: "Şifreli parola kasasını aç",
+        subtitle_lower: "şifreli parola kasasını aç",
+        shortcut: "Ctrl+Shift+L",
+        badge: "Güvenlik",
+        kind: QuickActionKind::OpenVault,
+        score: 72,
+    },
+];
+
 /// Türkçe büyük/küçük harf kurallarına uygun küçük harfe çevirme (`İ` -> `i`, `I` -> `ı`).
-fn tr_lowercase(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn tr_lowercase_append(s: &str, out: &mut String) -> (usize, usize) {
+    let start = out.len();
+    out.reserve(s.len());
+    if s.is_ascii() {
+        for &b in s.as_bytes() {
+            if b == b'I' {
+                out.push('ı');
+            } else {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        return (start, out.len());
+    }
     for ch in s.chars() {
         match ch {
             'İ' => out.push('i'),
             'I' => out.push('ı'),
+            _ if ch.is_ascii() => out.push(ch.to_ascii_lowercase()),
             _ => {
                 for lc in ch.to_lowercase() {
                     out.push(lc);
@@ -234,36 +338,637 @@ fn tr_lowercase(s: &str) -> String {
             }
         }
     }
+    (start, out.len())
+}
+
+fn tr_lowercase_into(s: &str, out: &mut String) {
+    out.clear();
+    tr_lowercase_append(s, out);
+}
+
+#[cfg(test)]
+fn tr_lowercase(s: &str) -> String {
+    let mut out = String::new();
+    tr_lowercase_into(s, &mut out);
     out
 }
 
-fn match_score(needle: &str, title: &str, secondary: &str, base_bonus: u16) -> Option<u16> {
+fn is_valid_url_scheme(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// URL tekilleştirme anahtarı: şema ve host ASCII küçük harfe indirgenir,
+/// userinfo/path/query/fragment büyük-küçük harf duyarlı korunur (`/Doc` != `/doc`).
+pub fn url_dedup_key(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("");
+    }
+    if let Some(scheme_end) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_end];
+        if is_valid_url_scheme(scheme) {
+            let after_scheme = &trimmed[scheme_end + 3..];
+            let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..auth_end];
+            let tail = &after_scheme[auth_end..];
+            let (userinfo, host_port) = match authority.rfind('@') {
+                Some(at) => (&authority[..=at], &authority[at + 1..]),
+                None => ("", authority),
+            };
+            if !scheme.bytes().any(|b| b.is_ascii_uppercase())
+                && !host_port.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                return Cow::Borrowed(trimmed);
+            }
+            let mut out = String::with_capacity(trimmed.len());
+            out.push_str(&scheme.to_ascii_lowercase());
+            out.push_str("://");
+            out.push_str(userinfo);
+            out.push_str(&host_port.to_ascii_lowercase());
+            out.push_str(tail);
+            return Cow::Owned(out);
+        }
+    } else if let Some(colon) = trimmed.find(':') {
+        let scheme = &trimmed[..colon];
+        if !scheme.contains(['/', '?', '#']) && is_valid_url_scheme(scheme) {
+            if !scheme.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Cow::Borrowed(trimmed);
+            }
+            let mut out = String::with_capacity(trimmed.len());
+            out.push_str(&scheme.to_ascii_lowercase());
+            out.push_str(&trimmed[colon..]);
+            return Cow::Owned(out);
+        }
+    }
+    Cow::Borrowed(trimmed)
+}
+
+fn parse_query_mode<'a>(trimmed: &str, lowered_buf: &'a mut String) -> (bool, &'a str) {
+    let truncated = truncate_chars(trimmed, MAX_QUERY_CHARS);
+    tr_lowercase_into(truncated, lowered_buf);
+    let lowered = lowered_buf.as_str();
+    // `@sekme` veya `@tab` öneki yalnızca tam eşleşme veya hemen ardından boşluk varsa tetiklenir
+    if lowered == "@sekme" || lowered == "@tab" {
+        (true, "")
+    } else if let Some(rest) = lowered.strip_prefix("@sekme") {
+        if rest.starts_with(char::is_whitespace) {
+            (true, rest.trim())
+        } else {
+            (false, lowered)
+        }
+    } else if let Some(rest) = lowered.strip_prefix("@tab") {
+        if rest.starts_with(char::is_whitespace) {
+            (true, rest.trim())
+        } else {
+            (false, lowered)
+        }
+    } else {
+        (false, lowered)
+    }
+}
+
+/// Sorgu yer imleri ve geçmiş taramasını gerektiriyorsa `true` döndürür.
+pub fn query_needs_history_and_bookmarks(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut lowered_buf = String::new();
+    let (tabs_only, needle) = parse_query_mode(trimmed, &mut lowered_buf);
+    !tabs_only && !needle.is_empty()
+}
+
+#[inline]
+fn contains_fast(haystack: &str, needle: &str, needle_bytes: &[u8]) -> bool {
+    if needle_bytes.len() == 1 {
+        haystack.as_bytes().contains(&needle_bytes[0])
+    } else {
+        haystack.contains(needle)
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn match_score_precomputed(
+    needle: &str,
+    needle_bytes: &[u8],
+    needle_first: u8,
+    title_lower: &str,
+    title_first: u8,
+    sec_lower: &str,
+    base_bonus: u16,
+    can_exact: bool,
+    can_prefix: bool,
+    can_title: bool,
+    can_sec: bool,
+) -> Option<u16> {
     if needle.is_empty() {
         return Some(base_bonus);
     }
-    let title_l = tr_lowercase(title);
-    let sec_l = tr_lowercase(secondary);
-
-    if title_l == needle {
+    if !can_exact {
+        return None;
+    }
+    if title_first == needle_first && title_lower.len() == needle.len() && title_lower == needle {
         return Some(base_bonus.saturating_add(400));
     }
-    if title_l.starts_with(needle) {
+    if can_prefix && title_first == needle_first && title_lower.starts_with(needle) {
         return Some(base_bonus.saturating_add(300));
     }
-    if title_l.contains(needle) {
+    if can_title && contains_fast(title_lower, needle, needle_bytes) {
         return Some(base_bonus.saturating_add(200));
     }
-    if sec_l.contains(needle) {
+    if can_sec && contains_fast(sec_lower, needle, needle_bytes) {
         return Some(base_bonus.saturating_add(100));
     }
     None
+}
+
+/// Sabit boyutlu, kararlı (eşit puanda geliş sırasını koruyan) en yüksek puanlı sonuç toplayıcı.
+struct TopMatches<T> {
+    cap: usize,
+    items: Vec<(u16, T)>,
+}
+
+impl<T> TopMatches<T> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            items: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn can_accept(&self, score: u16) -> bool {
+        self.items.len() < self.cap || score > self.items[self.cap - 1].0
+    }
+
+    #[inline]
+    fn push(&mut self, score: u16, value: T) {
+        if self.cap == 0 || !self.can_accept(score) {
+            return;
+        }
+        let pos = self.items.partition_point(|(s, _)| *s >= score);
+        if self.items.len() == self.cap {
+            self.items.pop();
+        }
+        self.items.insert(pos, (score, value));
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IndexedEntry {
+    source_idx: usize,
+    title_start: usize,
+    title_len: usize,
+    url_start: usize,
+    url_len: usize,
+    title_first: u8,
+}
+
+fn full_collection_sig<'a, F>(len: usize, get: &F) -> u64
+where
+    F: Fn(usize) -> (&'a str, &'a str),
+{
+    let mut hasher = DefaultHasher::new();
+    len.hash(&mut hasher);
+    for idx in 0..len {
+        let (title, url) = get(idx);
+        title.hash(&mut hasher);
+        url.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Yer imleri ve geçmiş için önceden küçültülmüş, URL tekilleştirilmiş ve bitişik bellekli dizin.
+#[derive(Debug, Clone, Default)]
+pub struct PaletteIndex {
+    arena: String,
+    bookmarks: Vec<IndexedEntry>,
+    history: Vec<IndexedEntry>,
+    bookmarks_len: usize,
+    bookmarks_sig: u64,
+    history_len: usize,
+    history_sig: u64,
+}
+
+impl PaletteIndex {
+    pub fn build<'a, B, H>(
+        bookmark_len: usize,
+        bookmark_at: B,
+        history_len: usize,
+        history_at: H,
+    ) -> Self
+    where
+        B: Fn(usize) -> (&'a str, &'a str),
+        H: Fn(usize) -> (&'a str, &'a str),
+    {
+        let mut arena = String::new();
+        let mut bookmarks = Vec::new();
+        let mut history = Vec::new();
+        let mut seen_urls: HashSet<Cow<'a, str>> =
+            HashSet::with_capacity(bookmark_len.saturating_add(history_len));
+
+        for idx in 0..bookmark_len {
+            let (title, url) = bookmark_at(idx);
+            let key = url_dedup_key(url);
+            if key.is_empty() || !seen_urls.insert(key) {
+                continue;
+            }
+            let (url_start, url_end) = tr_lowercase_append(url, &mut arena);
+            let (title_start, title_end) = if title.trim().is_empty() {
+                (url_start, url_end)
+            } else {
+                tr_lowercase_append(title, &mut arena)
+            };
+            let title_first = arena.as_bytes().get(title_start).copied().unwrap_or(0);
+            bookmarks.push(IndexedEntry {
+                source_idx: idx,
+                title_start,
+                title_len: title_end - title_start,
+                url_start,
+                url_len: url_end - url_start,
+                title_first,
+            });
+        }
+
+        for idx in 0..history_len {
+            let (title, url) = history_at(idx);
+            let key = url_dedup_key(url);
+            if key.is_empty() || !seen_urls.insert(key) {
+                continue;
+            }
+            let (url_start, url_end) = tr_lowercase_append(url, &mut arena);
+            let (title_start, title_end) = if title.trim().is_empty() {
+                (url_start, url_end)
+            } else {
+                tr_lowercase_append(title, &mut arena)
+            };
+            let title_first = arena.as_bytes().get(title_start).copied().unwrap_or(0);
+            history.push(IndexedEntry {
+                source_idx: idx,
+                title_start,
+                title_len: title_end - title_start,
+                url_start,
+                url_len: url_end - url_start,
+                title_first,
+            });
+        }
+
+        let bookmarks_sig = full_collection_sig(bookmark_len, &bookmark_at);
+        let history_sig = full_collection_sig(history_len, &history_at);
+
+        Self {
+            arena,
+            bookmarks,
+            history,
+            bookmarks_len: bookmark_len,
+            bookmarks_sig,
+            history_len,
+            history_sig,
+        }
+    }
+
+    pub fn is_valid_for<'a, B, H>(
+        &self,
+        bookmark_len: usize,
+        bookmark_at: B,
+        history_len: usize,
+        history_at: H,
+    ) -> bool
+    where
+        B: Fn(usize) -> (&'a str, &'a str),
+        H: Fn(usize) -> (&'a str, &'a str),
+    {
+        self.bookmarks_len == bookmark_len
+            && self.history_len == history_len
+            && self.bookmarks_sig == full_collection_sig(bookmark_len, &bookmark_at)
+            && self.history_sig == full_collection_sig(history_len, &history_at)
+    }
+
+    pub fn filter<'a, B, H>(
+        &self,
+        query: &str,
+        open_tabs: &[(u32, &'a str, &'a str)],
+        bookmark_at: B,
+        history_at: H,
+        limit: usize,
+    ) -> Vec<CommandItem>
+    where
+        B: Fn(usize) -> (&'a str, &'a str),
+        H: Fn(usize) -> (&'a str, &'a str),
+    {
+        let cap = limit.min(PALETTE_MAX_ITEMS);
+        if cap == 0 {
+            return Vec::new();
+        }
+
+        let mut lowered_buf = String::new();
+        let (tabs_only, needle) = parse_query_mode(query.trim(), &mut lowered_buf);
+        if tabs_only || needle.is_empty() {
+            return filter_quick_and_tabs_parsed(tabs_only, needle, open_tabs, cap);
+        }
+
+        enum HitRef {
+            QuickAction(usize),
+            Tab(usize),
+            Bookmark(usize),
+            History(usize),
+        }
+
+        let needle_bytes = needle.as_bytes();
+        let needle_first = needle_bytes[0];
+        let mut top: TopMatches<HitRef> = TopMatches::new(cap);
+
+        for (idx, def) in QUICK_ACTIONS.iter().enumerate() {
+            let title_first = def.title_lower.as_bytes().first().copied().unwrap_or(0);
+            if let Some(score) = match_score_precomputed(
+                needle,
+                needle_bytes,
+                needle_first,
+                def.title_lower,
+                title_first,
+                def.subtitle_lower,
+                160,
+                top.can_accept(560),
+                top.can_accept(460),
+                top.can_accept(360),
+                top.can_accept(260),
+            ) {
+                top.push(score, HitRef::QuickAction(idx));
+            }
+        }
+
+        let mut title_buf = String::new();
+        let mut sec_buf = String::new();
+        for (idx, &(_, title, url)) in open_tabs.iter().enumerate() {
+            if !top.can_accept(540) {
+                break;
+            }
+            let display_title = if title.trim().is_empty() { url } else { title };
+            tr_lowercase_into(display_title, &mut title_buf);
+            let can_sec = top.can_accept(240);
+            if can_sec {
+                tr_lowercase_into(url, &mut sec_buf);
+            }
+            let title_first = title_buf.as_bytes().first().copied().unwrap_or(0);
+            if let Some(score) = match_score_precomputed(
+                needle,
+                needle_bytes,
+                needle_first,
+                &title_buf,
+                title_first,
+                if can_sec { &sec_buf } else { "" },
+                140,
+                top.can_accept(540),
+                top.can_accept(440),
+                top.can_accept(340),
+                can_sec,
+            ) {
+                top.push(score, HitRef::Tab(idx));
+            }
+        }
+
+        let arena = self.arena.as_str();
+        for entry in &self.bookmarks {
+            let can_exact = top.can_accept(510);
+            if !can_exact {
+                break;
+            }
+            let can_prefix = top.can_accept(410);
+            let can_title = top.can_accept(310);
+            let can_sec = top.can_accept(210);
+            if !can_title && !can_sec && entry.title_first != needle_first {
+                continue;
+            }
+            if !can_prefix
+                && !can_title
+                && !can_sec
+                && (entry.title_first != needle_first || entry.title_len != needle.len())
+            {
+                continue;
+            }
+            let title_lower = &arena[entry.title_start..entry.title_start + entry.title_len];
+            let sec_lower = if can_sec {
+                &arena[entry.url_start..entry.url_start + entry.url_len]
+            } else {
+                ""
+            };
+            if let Some(score) = match_score_precomputed(
+                needle,
+                needle_bytes,
+                needle_first,
+                title_lower,
+                entry.title_first,
+                sec_lower,
+                110,
+                true,
+                can_prefix,
+                can_title,
+                can_sec,
+            ) {
+                top.push(score, HitRef::Bookmark(entry.source_idx));
+            }
+        }
+
+        for entry in &self.history {
+            let can_exact = top.can_accept(480);
+            if !can_exact {
+                break;
+            }
+            let can_prefix = top.can_accept(380);
+            let can_title = top.can_accept(280);
+            let can_sec = top.can_accept(180);
+            if !can_title && !can_sec && entry.title_first != needle_first {
+                continue;
+            }
+            if !can_prefix
+                && !can_title
+                && !can_sec
+                && (entry.title_first != needle_first || entry.title_len != needle.len())
+            {
+                continue;
+            }
+            let title_lower = &arena[entry.title_start..entry.title_start + entry.title_len];
+            let sec_lower = if can_sec {
+                &arena[entry.url_start..entry.url_start + entry.url_len]
+            } else {
+                ""
+            };
+            if let Some(score) = match_score_precomputed(
+                needle,
+                needle_bytes,
+                needle_first,
+                title_lower,
+                entry.title_first,
+                sec_lower,
+                80,
+                true,
+                can_prefix,
+                can_title,
+                can_sec,
+            ) {
+                top.push(score, HitRef::History(entry.source_idx));
+            }
+        }
+
+        let mut results = Vec::with_capacity(top.items.len());
+        for (score, hit) in top.items {
+            match hit {
+                HitRef::QuickAction(idx) => results.push(QUICK_ACTIONS[idx].to_item(score)),
+                HitRef::Tab(idx) => {
+                    let (id, title, url) = open_tabs[idx];
+                    let display_title = if title.trim().is_empty() { url } else { title };
+                    results.push(CommandItem {
+                        title: display_title.to_string(),
+                        subtitle: url.to_string(),
+                        shortcut: String::new(),
+                        badge: "Sekme".to_string(),
+                        action: CommandAction::SwitchTab(id),
+                        score,
+                    });
+                }
+                HitRef::Bookmark(idx) => {
+                    let (title, url) = bookmark_at(idx);
+                    let display_title = if title.trim().is_empty() { url } else { title };
+                    results.push(CommandItem {
+                        title: display_title.to_string(),
+                        subtitle: url.to_string(),
+                        shortcut: String::new(),
+                        badge: "Yer İmi".to_string(),
+                        action: CommandAction::Navigate(url.to_string()),
+                        score,
+                    });
+                }
+                HitRef::History(idx) => {
+                    let (title, url) = history_at(idx);
+                    let display_title = if title.trim().is_empty() { url } else { title };
+                    results.push(CommandItem {
+                        title: display_title.to_string(),
+                        subtitle: url.to_string(),
+                        shortcut: String::new(),
+                        badge: "Geçmiş".to_string(),
+                        action: CommandAction::Navigate(url.to_string()),
+                        score,
+                    });
+                }
+            }
+        }
+        results
+    }
+}
+
+fn filter_quick_and_tabs_parsed(
+    tabs_only: bool,
+    needle: &str,
+    open_tabs: &[(u32, &str, &str)],
+    cap: usize,
+) -> Vec<CommandItem> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    enum HitRef {
+        QuickAction(usize),
+        Tab(usize),
+    }
+
+    let mut top: TopMatches<HitRef> = TopMatches::new(cap);
+    if tabs_only {
+        if needle.is_empty() {
+            for idx in 0..open_tabs.len().min(cap) {
+                top.push(150, HitRef::Tab(idx));
+            }
+        } else {
+            let needle_bytes = needle.as_bytes();
+            let needle_first = needle_bytes[0];
+            let mut title_buf = String::new();
+            let mut sec_buf = String::new();
+            for (idx, &(_, title, url)) in open_tabs.iter().enumerate() {
+                if !top.can_accept(550) {
+                    break;
+                }
+                let display_title = if title.trim().is_empty() { url } else { title };
+                tr_lowercase_into(display_title, &mut title_buf);
+                let can_sec = top.can_accept(250);
+                if can_sec {
+                    tr_lowercase_into(url, &mut sec_buf);
+                }
+                let title_first = title_buf.as_bytes().first().copied().unwrap_or(0);
+                if let Some(score) = match_score_precomputed(
+                    needle,
+                    needle_bytes,
+                    needle_first,
+                    &title_buf,
+                    title_first,
+                    if can_sec { &sec_buf } else { "" },
+                    150,
+                    top.can_accept(550),
+                    top.can_accept(450),
+                    top.can_accept(350),
+                    can_sec,
+                ) {
+                    top.push(score, HitRef::Tab(idx));
+                }
+            }
+        }
+    } else {
+        for (idx, def) in QUICK_ACTIONS.iter().enumerate() {
+            top.push(def.score, HitRef::QuickAction(idx));
+        }
+        if top.can_accept(60) {
+            for idx in 0..open_tabs.len() {
+                if !top.can_accept(60) {
+                    break;
+                }
+                top.push(60, HitRef::Tab(idx));
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(top.items.len());
+    for (score, hit) in top.items {
+        match hit {
+            HitRef::QuickAction(idx) => results.push(QUICK_ACTIONS[idx].to_item(score)),
+            HitRef::Tab(idx) => {
+                let (id, title, url) = open_tabs[idx];
+                let display_title = if title.trim().is_empty() { url } else { title };
+                results.push(CommandItem {
+                    title: display_title.to_string(),
+                    subtitle: url.to_string(),
+                    shortcut: String::new(),
+                    badge: "Sekme".to_string(),
+                    action: CommandAction::SwitchTab(id),
+                    score,
+                });
+            }
+        }
+    }
+    results
+}
+
+/// Boş veya `@sekme`/`@tab` sorgularını yer imleri ve geçmişe dokunmadan filtreler.
+pub fn filter_quick_and_tabs(
+    query: &str,
+    open_tabs: &[(u32, &str, &str)],
+    limit: usize,
+) -> Vec<CommandItem> {
+    let cap = limit.min(PALETTE_MAX_ITEMS);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut lowered_buf = String::new();
+    let (tabs_only, needle) = parse_query_mode(query.trim(), &mut lowered_buf);
+    filter_quick_and_tabs_parsed(tabs_only, needle, open_tabs, cap)
 }
 
 /// Sorgu metnine göre hızlı komutlar, açık sekmeler, yer imleri ve geçmişi filtreler.
 ///
 /// - `@sekme` veya `@tab` önekiyle başladığında yalnız açık sekmeler aranır.
 /// - Boş sorguda hızlı komutlar ve açık sekmeler listelenir.
-/// - Yer imleri ve geçmiş arasında URL tekilleştirmesi yapılır.
+/// - Yer imleri ve geçmiş arasında URL tekilleştirmesi yapılır (path/query büyük-küçük harf duyarlı).
 /// - Güvenlik/fuzz dayanıklılığı için taranan sorgu uzunluğu 256 karakterle sınırlıdır.
 pub fn filter_commands(
     query: &str,
@@ -277,90 +982,168 @@ pub fn filter_commands(
         return Vec::new();
     }
 
-    let trimmed = truncate_chars(query.trim(), MAX_QUERY_CHARS);
-    let lowered = tr_lowercase(trimmed);
+    let mut lowered_buf = String::new();
+    let (tabs_only, needle) = parse_query_mode(query.trim(), &mut lowered_buf);
 
-    // `@sekme` veya `@tab` öneki yalnızca tam eşleşme veya hemen ardından boşluk varsa tetiklenir
-    let (tabs_only, needle) = if lowered == "@sekme" || lowered == "@tab" {
-        (true, "")
-    } else if let Some(rest) = lowered.strip_prefix("@sekme") {
-        if rest.starts_with(char::is_whitespace) {
-            (true, rest.trim())
-        } else {
-            (false, lowered.as_str())
+    if tabs_only || needle.is_empty() {
+        let tabs_ref: Vec<(u32, &str, &str)> = open_tabs
+            .iter()
+            .map(|(id, t, u)| (*id, t.as_str(), u.as_str()))
+            .collect();
+        return filter_quick_and_tabs_parsed(tabs_only, needle, &tabs_ref, cap);
+    }
+
+    enum HitRef {
+        QuickAction(usize),
+        Tab(usize),
+        Bookmark(usize),
+        History(usize),
+    }
+
+    let needle_bytes = needle.as_bytes();
+    let needle_first = needle_bytes[0];
+    let mut top: TopMatches<HitRef> = TopMatches::new(cap);
+
+    // 1) Hızlı komutlar
+    for (idx, def) in QUICK_ACTIONS.iter().enumerate() {
+        let title_first = def.title_lower.as_bytes().first().copied().unwrap_or(0);
+        if let Some(score) = match_score_precomputed(
+            needle,
+            needle_bytes,
+            needle_first,
+            def.title_lower,
+            title_first,
+            def.subtitle_lower,
+            160,
+            top.can_accept(560),
+            top.can_accept(460),
+            top.can_accept(360),
+            top.can_accept(260),
+        ) {
+            top.push(score, HitRef::QuickAction(idx));
         }
-    } else if let Some(rest) = lowered.strip_prefix("@tab") {
-        if rest.starts_with(char::is_whitespace) {
-            (true, rest.trim())
-        } else {
-            (false, lowered.as_str())
+    }
+
+    // 2) Açık sekmeler
+    let mut title_buf = String::new();
+    let mut sec_buf = String::new();
+    for (idx, (_, title, url)) in open_tabs.iter().enumerate() {
+        if !top.can_accept(540) {
+            break;
         }
-    } else {
-        (false, lowered.as_str())
-    };
+        let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
+        tr_lowercase_into(display_title, &mut title_buf);
+        let can_sec = top.can_accept(240);
+        if can_sec {
+            tr_lowercase_into(url, &mut sec_buf);
+        }
+        let title_first = title_buf.as_bytes().first().copied().unwrap_or(0);
+        if let Some(score) = match_score_precomputed(
+            needle,
+            needle_bytes,
+            needle_first,
+            &title_buf,
+            title_first,
+            if can_sec { &sec_buf } else { "" },
+            140,
+            top.can_accept(540),
+            top.can_accept(440),
+            top.can_accept(340),
+            can_sec,
+        ) {
+            top.push(score, HitRef::Tab(idx));
+        }
+    }
 
-    let mut results: Vec<CommandItem> = Vec::new();
+    // 3) Yer imleri ve geçmiş (URL tekilleştirilmiş, path/query büyük-küçük harf duyarlı)
+    if top.can_accept(510) && (!bookmarks.is_empty() || !history.is_empty()) {
+        let mut seen_urls: HashSet<Cow<'_, str>> =
+            HashSet::with_capacity(bookmarks.len().saturating_add(history.len()));
 
-    if tabs_only {
-        for (id, title, url) in open_tabs {
-            let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
-            if let Some(score) = match_score(needle, display_title, url, 150) {
-                results.push(CommandItem {
-                    title: display_title.to_string(),
-                    subtitle: url.clone(),
-                    shortcut: String::new(),
-                    badge: "Sekme".to_string(),
-                    action: CommandAction::SwitchTab(*id),
-                    score,
-                });
+        for (idx, (title, url)) in bookmarks.iter().enumerate() {
+            if !top.can_accept(510) {
+                break;
             }
-        }
-    } else if needle.is_empty() {
-        results.extend(quick_actions());
-        for (id, title, url) in open_tabs {
-            let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
-            results.push(CommandItem {
-                title: display_title.to_string(),
-                subtitle: url.clone(),
-                shortcut: String::new(),
-                badge: "Sekme".to_string(),
-                action: CommandAction::SwitchTab(*id),
-                score: 60,
-            });
-        }
-    } else {
-        // 1) Hızlı komutlar
-        for mut action_item in quick_actions() {
-            if let Some(score) = match_score(needle, &action_item.title, &action_item.subtitle, 160) {
-                action_item.score = score;
-                results.push(action_item);
-            }
-        }
-
-        // 2) Açık sekmeler
-        for (id, title, url) in open_tabs {
-            let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
-            if let Some(score) = match_score(needle, display_title, url, 140) {
-                results.push(CommandItem {
-                    title: display_title.to_string(),
-                    subtitle: url.clone(),
-                    shortcut: String::new(),
-                    badge: "Sekme".to_string(),
-                    action: CommandAction::SwitchTab(*id),
-                    score,
-                });
-            }
-        }
-
-        // 3) Yer imleri ve geçmiş (URL tekilleştirilmiş)
-        let mut seen_urls: HashSet<String> = HashSet::new();
-        for (title, url) in bookmarks {
-            let key = tr_lowercase(url.trim());
+            let key = url_dedup_key(url);
             if key.is_empty() || !seen_urls.insert(key) {
                 continue;
             }
             let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
-            if let Some(score) = match_score(needle, display_title, url, 110) {
+            tr_lowercase_into(display_title, &mut title_buf);
+            let can_sec = top.can_accept(210);
+            if can_sec {
+                tr_lowercase_into(url, &mut sec_buf);
+            }
+            let title_first = title_buf.as_bytes().first().copied().unwrap_or(0);
+            if let Some(score) = match_score_precomputed(
+                needle,
+                needle_bytes,
+                needle_first,
+                &title_buf,
+                title_first,
+                if can_sec { &sec_buf } else { "" },
+                110,
+                true,
+                top.can_accept(410),
+                top.can_accept(310),
+                can_sec,
+            ) {
+                top.push(score, HitRef::Bookmark(idx));
+            }
+        }
+
+        for (idx, (title, url)) in history.iter().enumerate() {
+            if !top.can_accept(480) {
+                break;
+            }
+            let key = url_dedup_key(url);
+            if key.is_empty() || !seen_urls.insert(key) {
+                continue;
+            }
+            let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
+            tr_lowercase_into(display_title, &mut title_buf);
+            let can_sec = top.can_accept(180);
+            if can_sec {
+                tr_lowercase_into(url, &mut sec_buf);
+            }
+            let title_first = title_buf.as_bytes().first().copied().unwrap_or(0);
+            if let Some(score) = match_score_precomputed(
+                needle,
+                needle_bytes,
+                needle_first,
+                &title_buf,
+                title_first,
+                if can_sec { &sec_buf } else { "" },
+                80,
+                true,
+                top.can_accept(380),
+                top.can_accept(280),
+                can_sec,
+            ) {
+                top.push(score, HitRef::History(idx));
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(top.items.len());
+    for (score, hit) in top.items {
+        match hit {
+            HitRef::QuickAction(idx) => results.push(QUICK_ACTIONS[idx].to_item(score)),
+            HitRef::Tab(idx) => {
+                let (id, title, url) = &open_tabs[idx];
+                let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
+                results.push(CommandItem {
+                    title: display_title.to_string(),
+                    subtitle: url.clone(),
+                    shortcut: String::new(),
+                    badge: "Sekme".to_string(),
+                    action: CommandAction::SwitchTab(*id),
+                    score,
+                });
+            }
+            HitRef::Bookmark(idx) => {
+                let (title, url) = &bookmarks[idx];
+                let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
                 results.push(CommandItem {
                     title: display_title.to_string(),
                     subtitle: url.clone(),
@@ -370,15 +1153,9 @@ pub fn filter_commands(
                     score,
                 });
             }
-        }
-
-        for (title, url) in history {
-            let key = tr_lowercase(url.trim());
-            if key.is_empty() || !seen_urls.insert(key) {
-                continue;
-            }
-            let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
-            if let Some(score) = match_score(needle, display_title, url, 80) {
+            HitRef::History(idx) => {
+                let (title, url) = &history[idx];
+                let display_title = if title.trim().is_empty() { url.as_str() } else { title.as_str() };
                 results.push(CommandItem {
                     title: display_title.to_string(),
                     subtitle: url.clone(),
@@ -390,9 +1167,6 @@ pub fn filter_commands(
             }
         }
     }
-
-    results.sort_by(|a, b| b.score.cmp(&a.score));
-    results.truncate(cap);
     results
 }
 
@@ -684,7 +1458,7 @@ mod tests {
             ("İndeks".to_string(), "https://idx.example.com".to_string()),
         ];
         let history = vec![
-            ("Örnek Site Tekrar".to_string(), "HTTPS://ORNEK.EXAMPLE.COM/SAYFA".to_string()),
+            ("Örnek Site Tekrar".to_string(), "HTTPS://ORNEK.EXAMPLE.COM/sayfa".to_string()),
             ("Özel Araçlar".to_string(), "https://ozel.example.com".to_string()),
         ];
 
@@ -692,6 +1466,136 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].badge, "Yer İmi");
         assert_eq!(res[0].action, CommandAction::Navigate("https://ornek.example.com/sayfa".to_string()));
+    }
+
+    #[test]
+    fn url_dedup_preserves_path_and_query_case_while_folding_scheme_and_host() {
+        assert_eq!(
+            url_dedup_key("HTTPS://EXAMPLE.COM/Doc?K=V#Frag"),
+            "https://example.com/Doc?K=V#Frag"
+        );
+        assert_ne!(
+            url_dedup_key("https://example.com/Doc"),
+            url_dedup_key("https://example.com/doc")
+        );
+        assert_ne!(
+            url_dedup_key("https://example.com/page?q=Doc"),
+            url_dedup_key("https://example.com/page?q=doc")
+        );
+        assert_ne!(
+            url_dedup_key("https://User:Pass@EXAMPLE.COM/Doc"),
+            url_dedup_key("https://user:pass@example.com/Doc")
+        );
+        assert_eq!(url_dedup_key("https://example.com/INDEX"), "https://example.com/INDEX");
+        assert_eq!(url_dedup_key("ABOUT:Settings"), "about:Settings");
+        assert_ne!(url_dedup_key("about:Settings"), url_dedup_key("about:settings"));
+
+        let bookmarks = vec![
+            ("Doküman Büyük".to_string(), "https://example.com/Doc".to_string()),
+            ("Doküman Küçük".to_string(), "https://example.com/doc".to_string()),
+            ("Sorgu Büyük".to_string(), "https://example.com/search?q=Doc".to_string()),
+        ];
+        let history = vec![
+            ("Aynı Büyük".to_string(), "HTTPS://EXAMPLE.COM/Doc".to_string()),
+            ("Sorgu Küçük".to_string(), "https://example.com/search?q=doc".to_string()),
+        ];
+        let res = filter_commands("example.com", &[], &bookmarks, &history, 8);
+        let urls: Vec<&str> = res
+            .iter()
+            .filter_map(|item| match &item.action {
+                CommandAction::Navigate(u) => Some(u.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/Doc",
+                "https://example.com/doc",
+                "https://example.com/search?q=Doc",
+                "https://example.com/search?q=doc",
+            ]
+        );
+    }
+
+    #[test]
+    fn palette_index_invalidates_on_edit_between_sample_positions() {
+        let mut bookmarks = vec![("Example", "https://example.org"); 20];
+        let no_history = |_| ("", "");
+        let index = PaletteIndex::build(bookmarks.len(), |i| bookmarks[i], 0, no_history);
+        bookmarks[7] = ("Edited", "https://example.org/new");
+        assert!(!index.is_valid_for(bookmarks.len(), |i| bookmarks[i], 0, no_history));
+    }
+
+    #[test]
+    fn query_mode_and_indexed_filter_match_direct_top_8_order() {
+        assert!(!query_needs_history_and_bookmarks(""));
+        assert!(!query_needs_history_and_bookmarks("   "));
+        assert!(!query_needs_history_and_bookmarks("@sekme"));
+        assert!(!query_needs_history_and_bookmarks("@TAB github"));
+        assert!(query_needs_history_and_bookmarks("@sekmefoo"));
+        assert!(query_needs_history_and_bookmarks("e"));
+
+        let tabs = sample_tabs();
+        let tabs_ref: Vec<(u32, &str, &str)> =
+            tabs.iter().map(|(id, t, u)| (*id, t.as_str(), u.as_str())).collect();
+        let mut bookmarks: Vec<(String, String)> = Vec::new();
+        for i in 0..200 {
+            bookmarks.push((format!("Öğe {i} e-kitap"), format!("https://bm{i}.example.com/Doc")));
+        }
+        bookmarks.push(("e".to_string(), "https://exact.example.com".to_string()));
+        bookmarks.push(("İstanbul Rehberi".to_string(), "https://ist.example.com/I".to_string()));
+        let history = vec![
+            ("e".to_string(), "https://exact.example.com".to_string()),
+            ("e".to_string(), "https://hist-exact.example.com".to_string()),
+            ("eğer".to_string(), "https://hist-prefix.example.com".to_string()),
+        ];
+
+        let bm_at = |i: usize| (bookmarks[i].0.as_str(), bookmarks[i].1.as_str());
+        let hist_at = |i: usize| (history[i].0.as_str(), history[i].1.as_str());
+        let index = PaletteIndex::build(bookmarks.len(), &bm_at, history.len(), &hist_at);
+        assert!(index.is_valid_for(bookmarks.len(), &bm_at, history.len(), &hist_at));
+        assert!(!index.is_valid_for(bookmarks.len().saturating_sub(1), &bm_at, history.len(), &hist_at));
+
+        for q in ["e", "istanbul", "kitap", "example.com", "https://hist-exact.example.com"] {
+            let direct = filter_commands(q, &tabs, &bookmarks, &history, PALETTE_MAX_ITEMS);
+            let indexed = index.filter(q, &tabs_ref, &bm_at, &hist_at, PALETTE_MAX_ITEMS);
+            assert_eq!(indexed, direct, "query {q:?} indexed vs direct mismatch");
+        }
+        assert_eq!(tr_lowercase("İSTANBUL IŞIK"), "istanbul ışık");
+
+        let quick_only = filter_quick_and_tabs("@sekme rust", &tabs_ref, PALETTE_MAX_ITEMS);
+        assert_eq!(quick_only.len(), 1);
+        assert_eq!(quick_only[0].action, CommandAction::SwitchTab(1));
+    }
+
+    #[test]
+    fn command_palette_20k_bookmarks_preserves_stable_top_8_on_e() {
+        let mut bookmarks = Vec::with_capacity(20_000);
+        for i in 0..20_000 {
+            bookmarks.push((format!("Site {i} e-mail"), format!("https://s{i}.example.com/Doc")));
+        }
+        let bm_at = |i: usize| (bookmarks[i].0.as_str(), bookmarks[i].1.as_str());
+        let empty_hist = |_: usize| ("", "");
+        let index = PaletteIndex::build(bookmarks.len(), &bm_at, 0, &empty_hist);
+
+        let direct_e = filter_commands("e", &[], &bookmarks, &[], PALETTE_MAX_ITEMS);
+        let indexed_e = index.filter("e", &[], &bm_at, &empty_hist, PALETTE_MAX_ITEMS);
+        assert_eq!(direct_e.len(), PALETTE_MAX_ITEMS);
+        assert_eq!(indexed_e, direct_e);
+        assert!(direct_e.windows(2).all(|w| w[0].score >= w[1].score));
+        // "e" sorgusunda 9 hızlı komut başlıkta 'e' içerdiğinden ilk 8 yuva puan 360 ile hızlı komutlardır.
+        assert!(direct_e.iter().all(|item| item.score == 360));
+
+        // Yer imi başlıklarında eşleşen "e-mail" sorgusu kararlı ilk 8 sırayı (s0..s7) korumalı.
+        let direct_bm = filter_commands("e-mail", &[], &bookmarks, &[], PALETTE_MAX_ITEMS);
+        let indexed_bm = index.filter("e-mail", &[], &bm_at, &empty_hist, PALETTE_MAX_ITEMS);
+        assert_eq!(indexed_bm, direct_bm);
+        let expected_urls: Vec<CommandAction> = (0..PALETTE_MAX_ITEMS)
+            .map(|i| CommandAction::Navigate(format!("https://s{i}.example.com/Doc")))
+            .collect();
+        let actual_urls: Vec<CommandAction> = direct_bm.into_iter().map(|item| item.action).collect();
+        assert_eq!(actual_urls, expected_urls);
     }
 
     #[test]
