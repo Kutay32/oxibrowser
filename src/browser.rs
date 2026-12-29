@@ -541,6 +541,13 @@ struct PendingDownload {
     incognito: bool,
 }
 
+/// Tek profil kapsamlı `about:purge-tracker-cookies` isteği.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookiePurgeScope {
+    Normal,
+    Incognito(u32),
+}
+
 /// Browser ana durumu
 pub struct Browser {
     private_permissions: HashMap<String, crate::site_security::SitePermissions>,
@@ -589,7 +596,9 @@ pub struct Browser {
     pub pending_ubol_install: bool,
     pub pending_cws_installs: Vec<String>,
     pub tracker_cookies_purged: u64,
+    private_tracker_cookies_purged: u64,
     pub pending_cookie_purge: bool,
+    pub pending_cookie_purge_requests: Vec<CookiePurgeScope>,
     pub startup_metrics: crate::telemetry::StartupMetrics,
 }
 
@@ -663,7 +672,9 @@ impl Browser {
             pending_ubol_install: false,
             pending_cws_installs: Vec::new(),
             tracker_cookies_purged: 0,
+            private_tracker_cookies_purged: 0,
             pending_cookie_purge: false,
+            pending_cookie_purge_requests: Vec::new(),
             startup_metrics: crate::telemetry::StartupMetrics::new(),
         }
     }
@@ -742,6 +753,19 @@ impl Browser {
         } else {
             self.status_message = format!("{norm} istisna listesinde bulunamadı.");
         }
+    }
+
+    fn visible_purge_count(&self) -> u64 {
+        if self.active_tab().is_some_and(|t| t.incognito) {
+            self.private_tracker_cookies_purged
+        } else {
+            self.tracker_cookies_purged
+        }
+    }
+
+    pub(crate) fn record_private_purge(&mut self, count: usize) {
+        self.private_tracker_cookies_purged =
+            self.private_tracker_cookies_purged.saturating_add(count as u64);
     }
 
     pub fn record_tracker_cookies_purged(&mut self, count: usize) {
@@ -906,11 +930,13 @@ impl Browser {
 
     pub fn restore_session_or_welcome(&mut self, initial_url: Option<&str>) {
         if let Some(url) = initial_url {
-            self.tabs.clear();
-            self.active_tab = 0;
-            self.new_tab(url);
-            self.sync_active_tab_to_globals();
-            return;
+            if !self.profile.data.settings.restore_session {
+                self.tabs.clear();
+                self.active_tab = 0;
+                self.new_tab(url);
+                self.sync_active_tab_to_globals();
+                return;
+            }
         }
 
         if self.profile.data.settings.restore_session && !self.profile.data.session_tabs.is_empty()
@@ -934,7 +960,9 @@ impl Browser {
                 .saturating_add(1);
         }
 
-        if self.tabs.is_empty() {
+        if let Some(url) = initial_url {
+            self.new_tab(url);
+        } else if self.tabs.is_empty() {
             let home = self.profile.data.settings.home_url.clone();
             self.new_tab(&home);
         }
@@ -989,6 +1017,7 @@ impl Browser {
         if removed.incognito && !self.tabs.iter().any(|tab| tab.incognito) {
             self.private_permissions.clear();
             self.private_cookies.clear();
+            self.private_tracker_cookies_purged = 0;
         }
         if !removed.incognito && removed.url != "about:blank" {
             self.closed_tabs.push(ClosedTab {
@@ -1496,21 +1525,42 @@ impl Browser {
         }
 
         if url == "about:purge-tracker-cookies" {
+            let active_incognito_id = self
+                .active_tab()
+                .filter(|t| t.incognito)
+                .map(|t| t.id);
+            let is_incognito = active_incognito_id.is_some();
             // A live WebView reports actual deletions in drain_pending_cookie_sweeps.
             // Only fall back to the saved list when there is no live browser store.
             if self.live_webview_count == 0 {
+                let cookies = if is_incognito {
+                    &mut self.private_cookies
+                } else {
+                    &mut self.profile.data.cookies
+                };
                 let purged = crate::cookies::purge_tracker_cookies_in_memory(
-                    &mut self.profile.data.cookies,
+                    cookies,
                     self.profile.data.settings.cookie_policy,
                     &self.profile.data.settings.cookie_allowlist,
                 );
                 if purged > 0 {
-                    self.record_tracker_cookies_purged(purged);
+                    if is_incognito {
+                        self.record_private_purge(purged);
+                        self.status_message = format!("{purged} gizli izleyici çerez temizlendi.");
+                    } else {
+                        self.record_tracker_cookies_purged(purged);
+                    }
                 } else {
                     self.status_message = "Temizlenecek izleyici çerezi bulunamadı.".to_string();
                 }
             }
-            self.pending_cookie_purge = true;
+            let scope = match active_incognito_id {
+                Some(tab_id) => CookiePurgeScope::Incognito(tab_id),
+                None => CookiePurgeScope::Normal,
+            };
+            if !self.pending_cookie_purge_requests.contains(&scope) {
+                self.pending_cookie_purge_requests.push(scope);
+            }
             let target_page = if self.current_url == "about:settings" {
                 "about:settings"
             } else {
@@ -3875,12 +3925,34 @@ document.addEventListener('click', function (e) {
         let placeholder = format!("{engine_label} ile arayın veya adres yazın");
 
         let (adblock_pill_cls, adblock_pill_text) = if !settings.adblock_ubol_enabled {
-            ("status-pill status-pill-muted", "Reklam Kalkanı: Kapalı")
+            if self.shield.enabled {
+                ("status-pill", "uBOL kapalı · OxiShield Aktif")
+            } else {
+                ("status-pill status-pill-muted", "Reklam Kalkanı: Kapalı")
+            }
         } else {
             match &self.ubol_status {
-                crate::adblock::UbolStatus::Installed(_) => ("status-pill", "uBlock Origin Lite"),
-                crate::adblock::UbolStatus::Installing => ("status-pill", "OxiShield · uBOL kuruluyor"),
-                _ => ("status-pill", "OxiShield Aktif"),
+                crate::adblock::UbolStatus::Installed(_) => {
+                    if self.shield.enabled {
+                        ("status-pill", "uBlock Origin Lite")
+                    } else {
+                        ("status-pill", "uBOL · OxiShield Kapalı")
+                    }
+                }
+                crate::adblock::UbolStatus::Installing => {
+                    if self.shield.enabled {
+                        ("status-pill", "OxiShield · uBOL kuruluyor")
+                    } else {
+                        ("status-pill status-pill-muted", "OxiShield Kapalı · uBOL kuruluyor")
+                    }
+                }
+                _ => {
+                    if self.shield.enabled {
+                        ("status-pill", "OxiShield Aktif")
+                    } else {
+                        ("status-pill status-pill-muted", "OxiShield Kapalı")
+                    }
+                }
             }
         };
         let dns_badge = settings.dns_provider.short_badge_tr();
@@ -3893,7 +3965,7 @@ document.addEventListener('click', function (e) {
             .shield
             .subresource_blocked
             .saturating_add(self.shield.js_tracker_cookies_blocked)
-            .saturating_add(self.tracker_cookies_purged);
+            .saturating_add(self.visible_purge_count());
         let (cookie_pill_cls, cookie_pill_text) =
             if settings.cookie_policy == crate::cookies::CookiePolicyMode::AllowAll {
                 (
@@ -4245,7 +4317,11 @@ document.addEventListener('click', function (e) {
                 r#"<span class="badge-warn">uBlock Origin Lite indiriliyor...</span>"#.to_string()
             }
             crate::adblock::UbolStatus::NotInstalled => {
-                r#"<span class="badge-warn">uBOL henüz kurulmadı (OxiShield aktif)</span>"#.to_string()
+                if self.shield.enabled {
+                    r#"<span class="badge-warn">uBOL henüz kurulmadı (OxiShield aktif)</span>"#.to_string()
+                } else {
+                    r#"<span class="badge-warn">uBOL henüz kurulmadı (OxiShield kapalı)</span>"#.to_string()
+                }
             }
             crate::adblock::UbolStatus::Error(err) => format!(
                 r#"<span class="badge-err">uBOL hatası: {}</span>"#,
@@ -4257,6 +4333,7 @@ document.addEventListener('click', function (e) {
         } else {
             r#"<span class="badge-err">Kapalı</span>"#
         };
+        let shield_state = if self.shield.enabled { "Açık" } else { "Kapalı" };
         let https_state = if self.shield.https_only { "Açık" } else { "Kapalı" };
 
         let mut dns_pills = String::new();
@@ -4346,7 +4423,7 @@ document.addEventListener('click', function (e) {
             <li class="section-hdr">Reklam Engelleyici (uBlock Origin Lite + OxiShield)</li>
             <li>
                 <strong>Durum: {adblock_state_badge} {ubol_badge}</strong>
-                <small>Engellenen istek: {blocked_count} · HTTPS-Only modu: {https_state}. uBlock Origin Lite (GPL-3.0) resmi GitHub sürümünden kullanıcı profiline bağımsız MV3 uzantısı olarak indirilir.</small>
+                <small>OxiShield: {shield_state} · Engellenen istek: {blocked_count} · HTTPS-Only modu: {https_state}. uBlock Origin Lite (GPL-3.0) resmi GitHub sürümünden kullanıcı profiline bağımsız MV3 uzantısı olarak indirilir.</small>
                 <div class="item-actions">
                     <a href="about:adblock-toggle">Reklam engelleyiciyi aç / kapat</a>
                     <a href="about:adblock-install">uBlock Origin Lite kur / güncelle</a>
@@ -4417,6 +4494,7 @@ document.addEventListener('click', function (e) {
             adblock_state_badge = adblock_state_badge,
             ubol_badge = ubol_badge,
             blocked_count = self.shield.total_blocked,
+            shield_state = shield_state,
             https_state = https_state,
             cookie_policy_label = Self::escape_html(settings.cookie_policy.label_tr()),
             cookie_policy_badge = cookie_policy_badge,
@@ -4424,7 +4502,7 @@ document.addEventListener('click', function (e) {
             cookie_essential = cookie_counts.essential,
             cookie_functional = cookie_counts.functional,
             cookie_tracker = cookie_counts.tracker,
-            tracker_cookies_purged = self.tracker_cookies_purged,
+            tracker_cookies_purged = self.visible_purge_count(),
             subresource_blocked = self.shield.subresource_blocked,
             js_tracker_cookies_blocked = self.shield.js_tracker_cookies_blocked,
             autopurge_label = autopurge_label,
@@ -4598,7 +4676,7 @@ document.addEventListener('click', function (e) {
             essential = counts.essential,
             functional = counts.functional,
             tracker = counts.tracker,
-            purged = self.tracker_cookies_purged,
+            purged = self.visible_purge_count(),
             policy_desc = Self::escape_html(settings.cookie_policy.description_tr()),
             policy_pills = policy_pills,
             autopurge_badge = autopurge_badge,
@@ -5464,7 +5542,7 @@ document.addEventListener('click', function (e) {
             nav_blocked = nav_blocked,
             subresource_blocked = self.shield.subresource_blocked,
             js_tracker_cookies_blocked = self.shield.js_tracker_cookies_blocked,
-            tracker_cookies_purged = self.tracker_cookies_purged,
+            tracker_cookies_purged = self.visible_purge_count(),
         );
         self.list_page_html(
             "OxiShield — Gizlilik Kalkanı",
@@ -6089,6 +6167,48 @@ mod tests {
         assert_eq!(browser.active_tab_id(), Some(8));
         assert_eq!(browser.current_url, "https://two.example");
         assert_eq!(browser.next_tab_id, 9);
+    }
+
+    #[test]
+    fn restore_session_with_initial_url_preserves_normal_pinned_and_grouped_tabs() {
+        use crate::tab_groups::TabGroupColor;
+        let g = TempProfileGuard::new("session_restore_cli");
+        let mut b = g.browser();
+        b.profile.data.settings.restore_session = true;
+        let normal_id = b.new_tab("https://normal.example");
+        let pinned_id = b.new_tab("https://pinned.example");
+        b.tab_mut(pinned_id).unwrap().pinned = true;
+        let grouped_id = b.new_tab("https://grouped.example");
+        let gid = b.tab_groups.create_group("İş", TabGroupColor::Teal);
+        b.tab_mut(grouped_id).unwrap().group_id = Some(gid);
+        let _incog_id = b.new_incognito_tab("https://private.example");
+        b.persist_session();
+        b.profile.flush().unwrap();
+
+        let mut restored = g.browser();
+        restored.restore_session_or_welcome(Some("https://cli.example"));
+
+        assert_eq!(restored.tabs.len(), 4);
+        assert_eq!(restored.tabs[0].id, normal_id);
+        assert_eq!(restored.tabs[0].url, "https://normal.example");
+        assert_eq!(restored.tabs[1].id, pinned_id);
+        assert!(restored.tabs[1].pinned);
+        assert_eq!(restored.tabs[2].id, grouped_id);
+        assert_eq!(
+            restored.tab_groups.group_for_tab(grouped_id).unwrap().title,
+            "İş"
+        );
+        assert_eq!(restored.active_tab, 3);
+        assert_eq!(restored.current_url, "https://cli.example");
+        assert!(!restored.tabs.iter().any(|t| t.incognito));
+
+        // restore_session kapalıyken yalnızca komut satırı URL'si açılır.
+        let mut disabled = g.browser();
+        disabled.profile.data.settings.restore_session = false;
+        disabled.restore_session_or_welcome(Some("https://only-cli.example"));
+        assert_eq!(disabled.tabs.len(), 1);
+        assert_eq!(disabled.current_url, "https://only-cli.example");
+        assert_eq!(disabled.active_tab, 0);
     }
 
     #[test]
@@ -7460,9 +7580,13 @@ mod tests {
         let _ = browser.plan_navigation("about:cookie-allow-bad%ZZ.com");
         assert_eq!(browser.profile.data.settings.cookie_allowlist.len(), 1);
 
-        // Tek tık izleyici temizleme
+        // Tek tık izleyici temizleme (global ayar bayrağından ayrı, normal kapsamlı)
         let _ = browser.plan_navigation("about:purge-tracker-cookies");
-        assert!(browser.pending_cookie_purge);
+        assert!(!browser.pending_cookie_purge);
+        assert_eq!(
+            browser.pending_cookie_purge_requests,
+            vec![CookiePurgeScope::Normal]
+        );
         assert_eq!(browser.tracker_cookies_purged, 1);
         let remaining: Vec<&str> = browser
             .profile
@@ -7500,6 +7624,55 @@ mod tests {
             NavigationTarget::Url(_) => panic!("HTML dönmeli"),
         }
         assert!(!browser.profile.data.settings.auto_purge_tracker_cookies);
+    }
+
+    #[test]
+    fn incognito_purge_tracker_cookies_is_scoped_and_preserves_normal_state() {
+        let guard = TempProfileGuard::new("cookie_gov_incognito_scope");
+        let mut browser = guard.browser();
+        browser.new_tab("about:cookies");
+        browser.sync_cookies_from_webview(vec![CookieItem {
+            name: "_ga".to_string(),
+            value: String::new(),
+            domain: "normal.example".to_string(),
+            path: "/".to_string(),
+            created_at: 1,
+            expires_at: None,
+        }]);
+
+        let incog_id = browser.new_incognito_tab("about:cookies");
+        browser.private_cookies = vec![
+            CookieItem {
+                name: "_fbp".to_string(),
+                value: String::new(),
+                domain: "private.example".to_string(),
+                path: "/".to_string(),
+                created_at: 1,
+                expires_at: None,
+            },
+            CookieItem {
+                name: "SAPISID".to_string(),
+                value: String::new(),
+                domain: ".google.com".to_string(),
+                path: "/".to_string(),
+                created_at: 1,
+                expires_at: None,
+            },
+        ];
+
+        let _ = browser.plan_navigation("about:purge-tracker-cookies");
+        assert!(!browser.pending_cookie_purge);
+        assert_eq!(
+            browser.pending_cookie_purge_requests,
+            vec![CookiePurgeScope::Incognito(incog_id)]
+        );
+        assert_eq!(browser.tracker_cookies_purged, 0);
+        assert_eq!(browser.profile.data.cookies.len(), 1);
+        assert_eq!(browser.profile.data.cookies[0].name, "_ga");
+        assert_eq!(browser.private_cookies.len(), 1);
+        assert_eq!(browser.private_cookies[0].name, "SAPISID");
+        assert_eq!(browser.visible_purge_count(), 1);
+        assert!(browser.status_message.contains("1 gizli izleyici çerez temizlendi."));
     }
 
     #[test]
@@ -7607,6 +7780,46 @@ mod tests {
         let reloaded2 = Browser::with_profile(ProfileStore::load_from_path(guard.path.clone()));
         assert!(reloaded2.shield.enabled);
         assert!(!reloaded2.shield.https_only);
+    }
+
+    #[test]
+    fn welcome_and_settings_do_not_report_oxishield_active_when_disabled() {
+        let guard = TempProfileGuard::new("shield_indicators");
+        let mut browser = guard.browser();
+        browser.profile.data.settings.adblock_ubol_enabled = true;
+        browser.profile.data.settings.shield_enabled = Some(false);
+        browser.shield.enabled = false;
+        browser.shield.https_only = true;
+        browser.profile.data.settings.shield_https_only = true;
+        browser.profile.data.settings.cookie_policy =
+            crate::cookies::CookiePolicyMode::EssentialOnly;
+        browser.ubol_status = crate::adblock::UbolStatus::NotInstalled;
+
+        let welcome = browser.welcome_html();
+        assert!(!welcome.contains("OxiShield Aktif"));
+        assert!(welcome.contains("OxiShield Kapalı"));
+
+        let settings = browser.settings_html();
+        assert!(!settings.contains("OxiShield aktif"));
+        assert!(settings.contains("OxiShield kapalı"));
+        assert!(settings.contains("OxiShield: Kapalı"));
+        assert!(settings.contains("HTTPS-Only modu: Açık"));
+        assert!(settings.contains("Sıkı"));
+
+        browser.ubol_status = crate::adblock::UbolStatus::Installing;
+        let welcome_installing = browser.welcome_html();
+        assert!(!welcome_installing.contains("OxiShield · uBOL kuruluyor"));
+        assert!(welcome_installing.contains("OxiShield Kapalı · uBOL kuruluyor"));
+
+        browser.ubol_status = crate::adblock::UbolStatus::Installed(crate::adblock::UbolMetadata {
+            version: "1.0.0".to_string(),
+            source_url: "https://example.com".to_string(),
+            sha256: "0".repeat(64),
+            installed_at: 1,
+        });
+        let welcome_ubol = browser.welcome_html();
+        assert!(!welcome_ubol.contains("OxiShield Aktif"));
+        assert!(welcome_ubol.contains("uBOL · OxiShield Kapalı"));
     }
 
     #[test]
