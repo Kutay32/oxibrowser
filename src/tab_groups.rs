@@ -83,6 +83,107 @@ impl TabGroupRegistry {
         reg
     }
 
+    /// `restore` ile aynı değişmezleri koruyarak, temiz durumlarda klon/tahsis
+    /// yapmadan sekme grubu kaydını `tabs` dilimiyle eşler.
+    pub fn sync_with_tabs(&mut self, tabs: &mut [crate::browser::Tab]) {
+        if self.groups.is_empty() {
+            for tab in tabs {
+                if tab.group_id.is_some() {
+                    tab.group_id = None;
+                }
+            }
+            if !self.tab_to_group.is_empty() {
+                self.tab_to_group.clear();
+            }
+            return;
+        }
+
+        let mut max_id = 0u32;
+        let has_invalid_groups = if self.groups.len() <= 16 {
+            let mut invalid = false;
+            for (i, group) in self.groups.iter().enumerate() {
+                if group.id == 0 || self.groups[..i].iter().any(|prev| prev.id == group.id) {
+                    invalid = true;
+                    break;
+                }
+                max_id = max_id.max(group.id);
+            }
+            invalid
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(self.groups.len());
+            let mut invalid = false;
+            for group in &self.groups {
+                if group.id == 0 || !seen.insert(group.id) {
+                    invalid = true;
+                    break;
+                }
+                max_id = max_id.max(group.id);
+            }
+            invalid
+        };
+        if has_invalid_groups {
+            let restored = Self::restore(&self.groups, tabs);
+            *self = restored;
+            return;
+        }
+        if self.next_id < max_id {
+            self.next_id = max_id;
+        }
+
+        let mut assigned_count = 0usize;
+        let mut map_matches = true;
+        let mut all_valid_tabs = true;
+        let mut seen_small = [0u32; 8];
+        let mut seen_small_len = 0usize;
+        let use_small = self.groups.len() <= seen_small.len();
+        let mut seen_set = std::collections::HashSet::new();
+
+        for tab in tabs.iter() {
+            if let Some(gid) = tab.group_id {
+                if !self.groups.iter().any(|g| g.id == gid) {
+                    all_valid_tabs = false;
+                    map_matches = false;
+                    continue;
+                }
+                assigned_count += 1;
+                if self.tab_to_group.get(&tab.id) != Some(&gid) {
+                    map_matches = false;
+                }
+                if use_small {
+                    if !seen_small[..seen_small_len].contains(&gid) {
+                        seen_small[seen_small_len] = gid;
+                        seen_small_len += 1;
+                    }
+                } else {
+                    seen_set.insert(gid);
+                }
+            } else if self.tab_to_group.contains_key(&tab.id) {
+                map_matches = false;
+            }
+        }
+
+        let used_group_count = if use_small { seen_small_len } else { seen_set.len() };
+        if map_matches
+            && all_valid_tabs
+            && assigned_count == self.tab_to_group.len()
+            && used_group_count == self.groups.len()
+        {
+            return;
+        }
+
+        self.tab_to_group.clear();
+        for tab in tabs.iter_mut() {
+            if let Some(gid) = tab.group_id {
+                if self.groups.iter().any(|g| g.id == gid) {
+                    self.tab_to_group.insert(tab.id, gid);
+                } else {
+                    tab.group_id = None;
+                }
+            }
+        }
+        self.groups.retain(|g| self.tab_to_group.values().any(|&id| id == g.id));
+    }
+
     pub fn groups(&self) -> &[TabGroup] { &self.groups }
 
     pub fn group_mut(&mut self, id: u32) -> Option<&mut TabGroup> {
@@ -547,6 +648,55 @@ mod tests {
         assert_eq!(reg.group(g1).unwrap().color.label_tr(), "Mavi");
         assert_eq!(reg.group(g1).unwrap().color.rgb(false), Color::new(37, 99, 235, 255));
         assert_eq!(reg.group(g1).unwrap().color.rgb(true), Color::new(96, 165, 250, 255));
+    }
+
+    #[test]
+    fn sync_with_tabs_matches_restore_for_clean_stale_and_invalid_states() {
+        let make_tab = |id, group_id| crate::browser::Tab {
+            id,
+            title: String::new(),
+            url: "https://example.test".to_string(),
+            history: vec!["https://example.test".to_string()],
+            history_pos: 0,
+            zoom_percent: 100,
+            loading: false,
+            incognito: false,
+            pinned: false,
+            group_id,
+            audible: false,
+            muted: false,
+            favicon_url: None,
+        };
+
+        let mut reg = TabGroupRegistry::default();
+        let g1 = reg.create_group("Bir", TabGroupColor::Blue);
+        let g2 = reg.create_group("İki", TabGroupColor::Teal);
+        reg.assign_tab(1, g1);
+        reg.assign_tab(99, g2); // kapalı/eksik sekme
+        let mut tabs_a = vec![make_tab(1, Some(g1)), make_tab(2, Some(777))];
+        let mut tabs_b = tabs_a.clone();
+
+        let restored = TabGroupRegistry::restore(reg.groups(), &mut tabs_a);
+        reg.sync_with_tabs(&mut tabs_b);
+        assert_eq!(tabs_a.iter().map(|t| t.group_id).collect::<Vec<_>>(), tabs_b.iter().map(|t| t.group_id).collect::<Vec<_>>());
+        assert_eq!(restored.groups(), reg.groups());
+        assert_eq!(reg.group_for_tab(1).unwrap().id, g1);
+        assert!(reg.group_for_tab(99).is_none());
+
+        // Temiz durum ikinci çağrıda değişmeden kalmalı.
+        reg.sync_with_tabs(&mut tabs_b);
+        assert_eq!(reg.groups().len(), 1);
+        assert_eq!(reg.group_for_tab(1).unwrap().id, g1);
+
+        // Geçersiz (0) ve tekrarlı grup kimlikleri de `restore` ile aynı temizlenmeli.
+        reg.groups.push(TabGroup { id: 0, title: "Sıfır".into(), color: TabGroupColor::Slate, collapsed: false });
+        reg.groups.push(TabGroup { id: g1, title: "Kopya".into(), color: TabGroupColor::Rose, collapsed: true });
+        let mut tabs_c = vec![make_tab(1, Some(g1)), make_tab(2, Some(0))];
+        let mut tabs_d = tabs_c.clone();
+        let restored_bad = TabGroupRegistry::restore(reg.groups(), &mut tabs_c);
+        reg.sync_with_tabs(&mut tabs_d);
+        assert_eq!(tabs_c.iter().map(|t| t.group_id).collect::<Vec<_>>(), tabs_d.iter().map(|t| t.group_id).collect::<Vec<_>>());
+        assert_eq!(restored_bad.groups(), reg.groups());
     }
 
     #[test]
