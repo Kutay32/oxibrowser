@@ -363,6 +363,7 @@ struct CachedProfileSnapshot {
     cookies: Shared<[CookieItem]>,
     extensions: Shared<[ExtensionItem]>,
     session_tabs: Shared<[TabSnapshot]>,
+    active_tab: usize,
 }
 
 impl Default for CachedProfileSnapshot {
@@ -377,47 +378,52 @@ impl Default for CachedProfileSnapshot {
             cookies: empty_shared_slice(),
             extensions: empty_shared_slice(),
             session_tabs: empty_shared_slice(),
+            active_tab: 0,
         }
     }
 }
 
-fn tab_matches_snapshot(snap: &TabSnapshot, tab: &Tab) -> bool {
-    snap.id == tab.id
-        && snap.title.0.as_ref() == tab.title.as_str()
-        && snap.url.0.as_ref() == tab.url.as_str()
-        && snap.history.0.as_ref() == tab.history.as_slice()
-        && snap.history_pos == tab.history_pos
-        && snap.zoom_percent == tab.zoom_percent
-        && snap.incognito == tab.incognito
-        && snap.pinned == tab.pinned
-        && snap.group_id == tab.group_id
+fn diff_tab_snapshot(prev: &TabSnapshot, tab: &Tab) -> Option<TabSnapshot> {
+    let title_eq = prev.title.0.as_ref() == tab.title.as_str();
+    let url_eq = prev.url.0.as_ref() == tab.url.as_str();
+    let scalars_eq = prev.id == tab.id
+        && prev.history_pos == tab.history_pos
+        && prev.zoom_percent == tab.zoom_percent
+        && prev.incognito == tab.incognito
+        && prev.pinned == tab.pinned
+        && prev.group_id == tab.group_id;
+    let history_eq = prev.history.0.as_ref() == tab.history.as_slice();
+    if scalars_eq && title_eq && url_eq && history_eq {
+        return None;
+    }
+    Some(TabSnapshot {
+        id: tab.id,
+        title: if title_eq {
+            prev.title.clone()
+        } else {
+            Shared(Arc::from(tab.title.as_str()))
+        },
+        url: if url_eq {
+            prev.url.clone()
+        } else {
+            Shared(Arc::from(tab.url.as_str()))
+        },
+        history: if history_eq {
+            prev.history.clone()
+        } else {
+            Shared(Arc::from(tab.history.as_slice()))
+        },
+        history_pos: tab.history_pos,
+        zoom_percent: tab.zoom_percent,
+        incognito: tab.incognito,
+        pinned: tab.pinned,
+        group_id: tab.group_id,
+    })
 }
 
 fn build_tab_snapshot(tab: &Tab, prev: Option<&TabSnapshot>) -> TabSnapshot {
     match prev {
-        Some(p) => TabSnapshot {
-            id: tab.id,
-            title: if p.title.0.as_ref() == tab.title.as_str() {
-                p.title.clone()
-            } else {
-                Shared(Arc::from(tab.title.as_str()))
-            },
-            url: if p.url.0.as_ref() == tab.url.as_str() {
-                p.url.clone()
-            } else {
-                Shared(Arc::from(tab.url.as_str()))
-            },
-            history: if p.history.0.as_ref() == tab.history.as_slice() {
-                p.history.clone()
-            } else {
-                Shared(Arc::from(tab.history.as_slice()))
-            },
-            history_pos: tab.history_pos,
-            zoom_percent: tab.zoom_percent,
-            incognito: tab.incognito,
-            pinned: tab.pinned,
-            group_id: tab.group_id,
-        },
+        Some(p) => diff_tab_snapshot(p, tab).unwrap_or_else(|| p.clone()),
         None => TabSnapshot {
             id: tab.id,
             title: Shared(Arc::from(tab.title.as_str())),
@@ -438,33 +444,28 @@ fn refresh_session_tabs(
 ) -> Shared<[TabSnapshot]> {
     let rebuilt = {
         let prev_tabs = slot.0.as_ref();
-        let unchanged = prev_tabs.len() == current.len()
+        let ids_match = prev_tabs.len() == current.len()
             && prev_tabs
                 .iter()
                 .zip(current.iter())
-                .all(|(snap, tab)| tab_matches_snapshot(snap, tab));
-        if unchanged {
-            None
+                .all(|(snap, tab)| snap.id == tab.id);
+        if ids_match {
+            let mut next: Option<Vec<TabSnapshot>> = None;
+            for (idx, (snap, tab)) in prev_tabs.iter().zip(current.iter()).enumerate() {
+                if let Some(updated) = diff_tab_snapshot(snap, tab) {
+                    let vec = next.get_or_insert_with(|| prev_tabs.to_vec());
+                    vec[idx] = updated;
+                }
+            }
+            next
         } else {
-            let ids_match = prev_tabs.len() == current.len()
-                && prev_tabs
-                    .iter()
-                    .zip(current.iter())
-                    .all(|(snap, tab)| snap.id == tab.id);
-            let prev_by_id: Option<HashMap<u32, &TabSnapshot>> = if ids_match {
-                None
-            } else {
-                Some(prev_tabs.iter().map(|snap| (snap.id, snap)).collect())
-            };
+            let prev_by_id: HashMap<u32, &TabSnapshot> =
+                prev_tabs.iter().map(|snap| (snap.id, snap)).collect();
             Some(
                 current
                     .iter()
-                    .enumerate()
-                    .map(|(idx, tab)| {
-                        let prev = match &prev_by_id {
-                            Some(map) => map.get(&tab.id).copied(),
-                            None => prev_tabs.get(idx),
-                        };
+                    .map(|tab| {
+                        let prev = prev_by_id.get(&tab.id).copied();
                         build_tab_snapshot(tab, prev)
                     })
                     .collect::<Vec<_>>(),
@@ -487,7 +488,7 @@ impl CachedProfileSnapshot {
                 next
             }
         };
-        ProfileSnapshot {
+        let snapshot = ProfileSnapshot {
             tab_groups: refresh_shared_slice(&mut self.tab_groups, &data.tab_groups),
             settings,
             bookmarks: refresh_shared_slice(&mut self.bookmarks, &data.bookmarks),
@@ -498,8 +499,38 @@ impl CachedProfileSnapshot {
             extensions: refresh_shared_slice(&mut self.extensions, &data.extensions),
             session_tabs: refresh_session_tabs(&mut self.session_tabs, &data.session_tabs),
             active_tab: data.active_tab,
+        };
+        self.active_tab = data.active_tab;
+        snapshot
+    }
+
+    // A title event leaves the session structure and all history slices intact.
+    fn with_title(&mut self, data: &ProfileData, id: u32, title: &str) -> ProfileSnapshot {
+        let Some(index) = self.session_tabs.0.iter().position(|t| t.id == id) else {
+            return self.snapshot(data);
+        };
+        Arc::make_mut(&mut self.session_tabs.0)[index].title = Shared(Arc::from(title));
+        self.current_snapshot()
+    }
+
+    fn current_snapshot(&self) -> ProfileSnapshot {
+        ProfileSnapshot {
+            tab_groups: self.tab_groups.clone(),
+            settings: self
+                .settings
+                .clone()
+                .unwrap_or_else(|| Shared(Arc::new(BrowserSettings::default()))),
+            bookmarks: self.bookmarks.clone(),
+            history: self.history.clone(),
+            downloads: self.downloads.clone(),
+            passwords: self.passwords.clone(),
+            cookies: self.cookies.clone(),
+            extensions: self.extensions.clone(),
+            session_tabs: self.session_tabs.clone(),
+            active_tab: self.active_tab,
         }
     }
+
 }
 
 struct ProfileWriterState {
@@ -573,19 +604,34 @@ impl ProfileStore {
         store
     }
 
-    fn queue_save(&self) -> Result<(), String> {
-        let state = self.bg_writer.get_or_init(|| ProfileWriterState {
+    fn writer_state(&self) -> &ProfileWriterState {
+        self.bg_writer.get_or_init(|| ProfileWriterState {
             writer: crate::hw_accel::AsyncProfileWriter::new(self.path.clone()),
             cache: std::sync::Mutex::new(CachedProfileSnapshot::default()),
-        });
-        let snapshot = match state.cache.lock() {
-            Ok(mut cache) => cache.snapshot(&self.data),
-            Err(poisoned) => poisoned.into_inner().snapshot(&self.data),
-        };
+        })
+    }
+
+    fn queue_save(&self) -> Result<(), String> {
+        let state = self.writer_state();
+        let snapshot = state.cache.lock().unwrap_or_else(|p| p.into_inner()).snapshot(&self.data);
         state.writer.enqueue_serialize(move || {
             serde_json::to_vec_pretty(&snapshot)
                 .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
         })
+    }
+
+    fn save_title_deferred(&self, tab_id: u32, title: &str) -> Result<(), String> {
+        let state = self.writer_state();
+        let snapshot = state.cache.lock().unwrap_or_else(|p| p.into_inner())
+            .with_title(&self.data, tab_id, title);
+        // Snapshot ownership is independent from the writer. Otherwise the
+        // worker can drop its last owner while trying to join its own thread.
+        state.writer.enqueue_deferred_serialize(
+            crate::hw_accel::TITLE_SAVE_DEBOUNCE,
+            crate::hw_accel::TITLE_SAVE_MAX_DELAY,
+            move || serde_json::to_vec_pretty(&snapshot)
+                .map_err(|e| format!("Profil JSON yazılamadı: {e}")),
+        )
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -2248,18 +2294,36 @@ impl Browser {
         if clean.is_empty() {
             return;
         }
-        let mut changed = false;
+        let mut tab_title_changed = false;
+        let mut should_persist = false;
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            should_persist = !tab.incognito && tab.url != "about:profile-save";
             if tab.title != clean {
-                tab.title = clean.to_string();
-                changed = true;
+                tab.title.clear();
+                tab.title.push_str(clean);
+                tab_title_changed = true;
             }
         }
         if self.active_tab_id() == Some(tab_id) && self.page_title != clean {
-            self.page_title = clean.to_string();
-            changed = true;
+            self.page_title.clear();
+            self.page_title.push_str(clean);
         }
-        if changed {
+        if !tab_title_changed || !should_persist {
+            return;
+        }
+        if let Some(saved_tab) = self
+            .profile
+            .data
+            .session_tabs
+            .iter_mut()
+            .find(|tab| tab.id == tab_id && !tab.incognito && tab.url != "about:profile-save")
+        {
+            if saved_tab.title != clean {
+                saved_tab.title.clear();
+                saved_tab.title.push_str(clean);
+                let _ = self.profile.save_title_deferred(tab_id, clean);
+            }
+        } else {
             self.persist_session();
         }
     }
@@ -2353,14 +2417,14 @@ impl Browser {
     }
 
     pub fn toggle_bookmark_active(&mut self) -> bool {
-        let Some(tab) = self.active_tab().cloned() else {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
             return false;
         };
         if tab.incognito {
             self.status_message = "Gizli sekmede yer imi değiştirilemez.".into();
             return false;
         }
-        if let Some(index) = self
+        let added = if let Some(index) = self
             .profile
             .data
             .bookmarks
@@ -2368,19 +2432,29 @@ impl Browser {
             .position(|bookmark| bookmark.url == tab.url)
         {
             self.profile.data.bookmarks.remove(index);
-            self.status_message = "Yer imi kaldırıldı".to_string();
-            let _ = self.profile.save();
             false
         } else {
             self.profile.data.bookmarks.push(Bookmark {
-                title: tab.title,
-                url: tab.url,
+                title: tab.title.clone(),
+                url: tab.url.clone(),
                 created_at: now_secs(),
             });
-            self.status_message = "Yer imi eklendi".to_string();
-            let _ = self.profile.save();
             true
-        }
+        };
+        self.status_message = match self.profile.queue_save() {
+            Ok(()) => {
+                if added {
+                    "Yer imi eklendi".to_string()
+                } else {
+                    "Yer imi kaldırıldı".to_string()
+                }
+            }
+            Err(err) => {
+                log::warn!("Yer imi kaydedilemedi: {err}");
+                "Yer imi kaydedilemedi.".to_string()
+            }
+        };
+        added
     }
 
     pub fn is_active_bookmarked(&self) -> bool {
@@ -3615,9 +3689,23 @@ impl Browser {
     }
 
     pub fn persist_session(&mut self) {
-        self.tab_groups = crate::tab_groups::TabGroupRegistry::restore(self.tab_groups.groups(), &mut self.tabs);
+        self.tab_groups.sync_with_tabs(&mut self.tabs);
         Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab, &self.tab_groups);
         self.profile.save_background();
+    }
+
+    fn sync_string_vec_in_place(dst: &mut Vec<String>, src: &[String]) {
+        let common = dst.len().min(src.len());
+        for i in 0..common {
+            if dst[i] != src[i] {
+                dst[i].clone_from(&src[i]);
+            }
+        }
+        if dst.len() > src.len() {
+            dst.truncate(src.len());
+        } else if dst.len() < src.len() {
+            dst.extend(src[common..].iter().cloned());
+        }
     }
 
     fn sync_tab_in_place(dst: &mut Tab, src: &Tab) {
@@ -3628,9 +3716,7 @@ impl Browser {
         if dst.url != src.url {
             dst.url.clone_from(&src.url);
         }
-        if dst.history != src.history {
-            dst.history.clone_from(&src.history);
-        }
+        Self::sync_string_vec_in_place(&mut dst.history, &src.history);
         dst.history_pos = src.history_pos;
         dst.zoom_percent = src.zoom_percent;
         dst.loading = src.loading;
@@ -3659,16 +3745,28 @@ impl Browser {
             .and_then(|selected| data.session_tabs.iter().position(|tab| tab.id == selected.id))
             .unwrap_or_else(|| active.min(data.session_tabs.len().saturating_sub(1)));
         let mut group_pos = 0usize;
-        for g in groups.groups() {
-            if data.session_tabs.iter().any(|t| t.group_id == Some(g.id)) {
-                if let Some(dst) = data.tab_groups.get_mut(group_pos) {
-                    if dst != g {
-                        dst.clone_from(g);
+        let group_list = groups.groups();
+        if !group_list.is_empty() {
+            let used_set: Option<std::collections::HashSet<u32>> = if group_list.len() > 8 {
+                Some(data.session_tabs.iter().filter_map(|t| t.group_id).collect())
+            } else {
+                None
+            };
+            for g in group_list {
+                let used = match &used_set {
+                    Some(set) => set.contains(&g.id),
+                    None => data.session_tabs.iter().any(|t| t.group_id == Some(g.id)),
+                };
+                if used {
+                    if let Some(dst) = data.tab_groups.get_mut(group_pos) {
+                        if dst != g {
+                            dst.clone_from(g);
+                        }
+                    } else {
+                        data.tab_groups.push(g.clone());
                     }
-                } else {
-                    data.tab_groups.push(g.clone());
+                    group_pos += 1;
                 }
-                group_pos += 1;
             }
         }
         data.tab_groups.truncate(group_pos);
@@ -6446,8 +6544,38 @@ mod tests {
 
         assert!(browser.toggle_bookmark_active());
         assert_eq!(browser.profile.data.bookmarks.len(), 1);
+        assert_eq!(browser.status_message, "Yer imi eklendi");
+        browser.profile.flush().unwrap();
+        assert_eq!(ProfileStore::load_from_path(g.path.clone()).data.bookmarks.len(), 1);
+
         assert!(!browser.toggle_bookmark_active());
         assert!(browser.profile.data.bookmarks.is_empty());
+        assert_eq!(browser.status_message, "Yer imi kaldırıldı");
+        browser.profile.flush().unwrap();
+        assert!(ProfileStore::load_from_path(g.path.clone()).data.bookmarks.is_empty());
+
+        browser.new_incognito_tab("https://secret.example");
+        assert!(!browser.toggle_bookmark_active());
+        assert!(browser.profile.data.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn bookmark_toggle_reports_background_write_errors() {
+        let g = TempProfileGuard::new("bookmark_err");
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("https://example.com");
+        if let Some(tab) = browser.tab_mut(tab_id) {
+            tab.history = (0..10).map(|i| format!("https://example.com/{i}")).collect();
+        }
+        // Dizin engeli ile arka plan yazım hatasını ve sonraki kurtarmayı doğrula.
+        let _ = std::fs::remove_file(&g.path);
+        std::fs::create_dir_all(&g.path).unwrap();
+        assert!(browser.toggle_bookmark_active());
+        assert!(browser.profile.flush().is_err());
+        assert!(browser.profile.last_write_error().is_some());
+        std::fs::remove_dir_all(&g.path).unwrap();
+        assert!(browser.profile.save().is_ok());
+        assert!(browser.profile.last_write_error().is_none());
     }
 
     #[test]
@@ -6611,6 +6739,117 @@ mod tests {
         assert_eq!(disk, expected_second);
         assert!(!disk.contains("secret.example"));
         assert!(!disk.contains("about:profile-save"));
+    }
+
+    #[test]
+    fn title_updates_skip_private_and_profile_error_and_avoid_full_snapshots() {
+        let g = TempProfileGuard::new("title_coalesce");
+        let mut browser = g.browser();
+        let normal = browser.new_tab("https://one.example");
+        let private = browser.new_incognito_tab("https://secret.example");
+        let error_tab = browser.new_tab("about:profile-save");
+        browser.persist_session();
+        browser.profile.flush().unwrap();
+
+        let history = browser.profile.writer_state().cache.lock().unwrap()
+            .session_tabs.0[0].history.0.clone();
+        let before = std::fs::read(&g.path).unwrap();
+        browser.update_tab_title(private, "Gizli Başlık");
+        browser.update_tab_title(error_tab, "Hata Başlığı");
+        browser.profile.flush().unwrap();
+        assert_eq!(std::fs::read(&g.path).unwrap(), before);
+        assert_eq!(browser.tab(private).unwrap().title, "Gizli Başlık");
+        assert_eq!(browser.tab(error_tab).unwrap().title, "Hata Başlığı");
+
+        // 25 normal başlık güncellemesi tam snapshot almadan birleştirilir ve flush son değeri yazar.
+        for i in 0..25 {
+            browser.update_tab_title(normal, &format!("Başlık {i}"));
+        }
+        assert!(Arc::ptr_eq(&history, &browser.profile.writer_state().cache.lock().unwrap()
+            .session_tabs.0[0].history.0));
+        browser.profile.flush().unwrap();
+        let disk = std::fs::read_to_string(&g.path).unwrap();
+        assert_eq!(disk, serde_json::to_string_pretty(&browser.profile.data).unwrap());
+        assert!(disk.contains("Başlık 24"));
+        assert!(!disk.contains("Gizli Başlık"));
+        assert!(!disk.contains("Hata Başlığı"));
+
+        // Acil kayıt hemen ardından başlık A->B->A salınımı yapsa bile acil veri kaybolmaz.
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Acil".to_string(),
+            url: "https://urgent.example".to_string(),
+            created_at: 7,
+        });
+        browser.profile.save_background();
+        browser.update_tab_title(normal, "Geçici");
+        browser.update_tab_title(normal, "Başlık 24");
+        browser.profile.flush().unwrap();
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.bookmarks.len(), 1);
+        assert_eq!(reloaded.data.bookmarks[0].url, "https://urgent.example");
+        assert_eq!(reloaded.data.session_tabs[0].title, "Başlık 24");
+    }
+
+    #[test]
+    fn dropping_browser_flushes_the_latest_deferred_title() {
+        let g = TempProfileGuard::new("drop_flush_title");
+        {
+            let mut browser = g.browser();
+            let id = browser.new_tab("about:welcome");
+            browser.persist_session();
+            browser.update_tab_title(id, "Last title");
+        }
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.session_tabs[0].title, "Last title");
+    }
+
+    #[test]
+    fn refresh_session_tabs_reorders_and_sync_tab_in_place_reuses_history_prefix() {
+        let g = TempProfileGuard::new("reorder_history");
+        let mut browser = g.browser();
+        let t1 = browser.new_tab("https://one.example");
+        let t2 = browser.new_tab("https://two.example");
+        if let Some(tab) = browser.tab_mut(t1) {
+            tab.history = vec!["https://one.example/0".into(), "https://one.example/1".into()];
+            tab.history_pos = 1;
+        }
+        browser.persist_session();
+        let mut cache = CachedProfileSnapshot::default();
+        let first = cache.snapshot(&browser.profile.data);
+        let t1_hist_ptr = first.session_tabs.0[0].history.0.clone();
+
+        // Sıra değişimi sonrası t1'in history Arc'ı korunmalı.
+        browser.tabs.swap(0, 1);
+        browser.persist_session();
+        let reordered = cache.snapshot(&browser.profile.data);
+        assert_eq!(reordered.session_tabs.0[0].id, t2);
+        assert_eq!(reordered.session_tabs.0[1].id, t1);
+        assert!(Arc::ptr_eq(&reordered.session_tabs.0[1].history.0, &t1_hist_ptr));
+
+        // Genel mutable alan değişikliği açık persist_session çağrısında yansıtılmalı.
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Doğrudan".into(),
+            url: "https://direct.example".into(),
+            created_at: 9,
+        });
+        browser.persist_session();
+        browser.profile.flush().unwrap();
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.bookmarks.len(), 1);
+        assert_eq!(reloaded.data.session_tabs[0].id, t2);
+
+        // sync_tab_in_place önek String tamponlarını koruyup ekleme ve kısaltmayı doğru uygular.
+        let mut dst = test_tab(10, "https://a.example");
+        dst.history = vec!["https://a.example/0".into(), "https://a.example/1".into()];
+        let prefix_ptr = dst.history[0].as_ptr();
+        let mut src = dst.clone();
+        src.history.push("https://a.example/2".into());
+        Browser::sync_tab_in_place(&mut dst, &src);
+        assert_eq!(dst.history, src.history);
+        assert_eq!(dst.history[0].as_ptr(), prefix_ptr);
+        src.history.truncate(1);
+        Browser::sync_tab_in_place(&mut dst, &src);
+        assert_eq!(dst.history, vec!["https://a.example/0".to_string()]);
     }
 
     #[test]

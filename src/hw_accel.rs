@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -306,23 +306,73 @@ pub fn select_all_sleepable_background_tabs(
         .collect()
 }
 
+/// Başlık-yalnız arka plan kayıtları için sessizlik (debounce) penceresi.
+pub const TITLE_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Başlık-yalnız arka plan kayıtlarının ilk güncellemeden itibaren azami erteleme süresi.
+pub const TITLE_SAVE_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 enum WriteInput {
     Ready(Result<Vec<u8>, String>),
     Lazy(Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
 }
 
-impl WriteInput {
-    fn into_bytes(self) -> Result<Vec<u8>, String> {
-        match self {
-            Self::Ready(res) => res,
-            Self::Lazy(serializer) => serializer(),
+struct PendingDeferred {
+    input: WriteInput,
+    deadline: std::time::Instant,
+    max_deadline: std::time::Instant,
+}
+
+impl PendingDeferred {
+    fn new(
+        input: WriteInput,
+        now: std::time::Instant,
+        debounce: std::time::Duration,
+        max_delay: std::time::Duration,
+    ) -> Self {
+        let max_deadline = now.checked_add(max_delay).unwrap_or(now);
+        let clamped_debounce = debounce.min(max_delay);
+        let deadline = now
+            .checked_add(clamped_debounce)
+            .unwrap_or(max_deadline)
+            .min(max_deadline);
+        Self {
+            input,
+            deadline,
+            max_deadline,
         }
+    }
+
+    fn replace(
+        &mut self,
+        input: WriteInput,
+        now: std::time::Instant,
+        debounce: std::time::Duration,
+        max_delay: std::time::Duration,
+    ) {
+        self.input = input;
+        if let Some(candidate_max) = now.checked_add(max_delay) {
+            self.max_deadline = self.max_deadline.min(candidate_max);
+        }
+        let clamped_debounce = debounce.min(max_delay);
+        self.deadline = now
+            .checked_add(clamped_debounce)
+            .unwrap_or(self.max_deadline)
+            .min(self.max_deadline);
+    }
+
+    fn remaining(&self, now: std::time::Instant) -> std::time::Duration {
+        self.deadline.saturating_duration_since(now)
     }
 }
 
 enum WriterMsg {
     Write(Result<Vec<u8>, String>),
     Serialize(Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
+    DeferredSerialize {
+        serializer: Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>,
+        debounce: std::time::Duration,
+        max_delay: std::time::Duration,
+    },
     Flush(Sender<Result<(), String>>),
     Shutdown(Sender<Result<(), String>>),
 }
@@ -366,6 +416,19 @@ impl AsyncProfileWriter {
         self.send_write_msg(WriterMsg::Serialize(Box::new(serializer)))
     }
 
+    pub(crate) fn enqueue_deferred_serialize(
+        &self,
+        debounce: std::time::Duration,
+        max_delay: std::time::Duration,
+        serializer: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    ) -> Result<(), String> {
+        self.send_write_msg(WriterMsg::DeferredSerialize {
+            serializer: Box::new(serializer),
+            debounce,
+            max_delay,
+        })
+    }
+
     fn send_write_msg(&self, msg: WriterMsg) -> Result<(), String> {
         self.tx.send(msg).map_err(|_| {
             let error = "Arka plan yazıcı kanalı kapalı".to_string();
@@ -406,86 +469,27 @@ impl Drop for AsyncProfileWriter {
 }
 
 fn write_atomic_with_retry(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
-    match crate::crypto::write_file_atomic(path, bytes, false) {
+    match crate::crypto::write_file_atomic(path, bytes, true) {
         Ok(()) => Ok(()),
         Err(first_err) => {
             thread::sleep(std::time::Duration::from_millis(15));
-            crate::crypto::write_file_atomic(path, bytes, false).map_err(|retry_err| {
+            crate::crypto::write_file_atomic(path, bytes, true).map_err(|retry_err| {
                 format!("{retry_err} (ilk deneme: {first_err})")
             })
         }
     }
 }
 
-fn writer_loop(
-    rx: Receiver<WriterMsg>,
-    last_error: Arc<Mutex<Option<String>>>,
-    mut write: impl FnMut(&[u8]) -> Result<(), String>,
-) {
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            WriterMsg::Write(initial) => {
-                if process_write_batch(
-                    WriteInput::Ready(initial),
-                    &rx,
-                    &last_error,
-                    &mut write,
-                ) {
-                    break;
-                }
-            }
-            WriterMsg::Serialize(serializer) => {
-                if process_write_batch(
-                    WriteInput::Lazy(serializer),
-                    &rx,
-                    &last_error,
-                    &mut write,
-                ) {
-                    break;
-                }
-            }
-            WriterMsg::Flush(ack) => {
-                let current_err = last_error.lock().ok().and_then(|g| g.clone());
-                let res = match current_err {
-                    Some(err) => Err(err),
-                    None => Ok(()),
-                };
-                let _ = ack.send(res);
-            }
-            WriterMsg::Shutdown(ack) => {
-                let current_err = last_error.lock().ok().and_then(|g| g.clone());
-                let res = match current_err {
-                    Some(err) => Err(err),
-                    None => Ok(()),
-                };
-                let _ = ack.send(res);
-                break;
-            }
-        }
-    }
-}
-
-fn process_write_batch(
-    mut latest: WriteInput,
-    rx: &Receiver<WriterMsg>,
+fn commit_write(
+    latest: WriteInput,
     last_error: &Arc<Mutex<Option<String>>>,
     write: &mut impl FnMut(&[u8]) -> Result<(), String>,
-) -> bool {
-    // Flush ve Shutdown, kendilerinden sonraki yazımlarla birleştirilemez.
-    let barrier = loop {
-        match rx.try_recv() {
-            Ok(WriterMsg::Write(newer)) => {
-                latest = WriteInput::Ready(newer);
-            }
-            Ok(WriterMsg::Serialize(newer)) => {
-                latest = WriteInput::Lazy(newer);
-            }
-            Ok(msg) => break Some(msg),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break None,
-        }
+) -> Result<(), String> {
+    let bytes = match latest {
+        WriteInput::Ready(result) => result,
+        WriteInput::Lazy(serialize) => serialize(),
     };
-
-    let res = latest.into_bytes().and_then(|bytes| write(&bytes));
+    let res = bytes.and_then(|bytes| write(&bytes));
     match &res {
         Ok(()) => {
             if let Ok(mut slot) = last_error.lock() {
@@ -499,17 +503,82 @@ fn process_write_batch(
             }
         }
     }
+    res
+}
 
-    match barrier {
-        Some(WriterMsg::Flush(ack)) => {
-            let _ = ack.send(res);
-            false
+fn writer_loop(
+    rx: Receiver<WriterMsg>,
+    last_error: Arc<Mutex<Option<String>>>,
+    mut write: impl FnMut(&[u8]) -> Result<(), String>,
+) {
+    let mut pending: Option<PendingDeferred> = None;
+    let mut next = None;
+    loop {
+        let message = if let Some(msg) = next.take() {
+            msg
+        } else if let Some(save) = pending.as_ref() {
+            let wait = save.remaining(std::time::Instant::now());
+            // Continuous traffic must not starve a pending write past its maximum delay.
+            if wait.is_zero() {
+                let _ = commit_write(pending.take().unwrap().input, &last_error, &mut write);
+                continue;
+            }
+            match rx.recv_timeout(wait) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    let _ = commit_write(pending.take().unwrap().input, &last_error, &mut write);
+                    if err == mpsc::RecvTimeoutError::Disconnected {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            let Ok(msg) = rx.recv() else { break };
+            msg
+        };
+
+        let mut latest = match message {
+            WriterMsg::Write(bytes) => WriteInput::Ready(bytes),
+            WriterMsg::Serialize(serialize) => WriteInput::Lazy(serialize),
+            WriterMsg::DeferredSerialize { serializer, debounce, max_delay } => {
+                let now = std::time::Instant::now();
+                let input = WriteInput::Lazy(serializer);
+                match &mut pending {
+                    Some(state) => state.replace(input, now, debounce, max_delay),
+                    None => pending = Some(PendingDeferred::new(input, now, debounce, max_delay)),
+                }
+                continue;
+            }
+            barrier @ (WriterMsg::Flush(_) | WriterMsg::Shutdown(_)) => {
+                let result = if let Some(state) = pending.take() {
+                    commit_write(state.input, &last_error, &mut write)
+                } else {
+                    last_error.lock().ok().and_then(|g| g.clone()).map_or(Ok(()), Err)
+                };
+                match barrier {
+                    WriterMsg::Flush(ack) => { let _ = ack.send(result); }
+                    WriterMsg::Shutdown(ack) => { let _ = ack.send(result); break; }
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+        };
+
+        // A fresh full snapshot supersedes older titles. Later titles must not delay it.
+        pending = None;
+        for _ in 0..64 {
+            match rx.try_recv() {
+                Ok(WriterMsg::Write(bytes)) => latest = WriteInput::Ready(bytes),
+                Ok(WriterMsg::Serialize(serialize)) => latest = WriteInput::Lazy(serialize),
+                Ok(other) => {
+                    next = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
         }
-        Some(WriterMsg::Shutdown(ack)) => {
-            let _ = ack.send(res);
-            true
-        }
-        _ => false,
+        let _ = commit_write(latest, &last_error, &mut write);
     }
 }
 
@@ -934,6 +1003,129 @@ mod tests {
             std::fs::read_to_string(&path).expect("drop sonrası dosya yazılmış olmalı"),
             r#"{"saved_on_worker":true}"#
         );
+    }
+
+    #[test]
+    fn pending_deferred_slides_within_max_delay_and_never_starves() {
+        let t0 = std::time::Instant::now();
+        let debounce = std::time::Duration::from_millis(1000);
+        let max_delay = std::time::Duration::from_secs(5);
+        let mut pending = PendingDeferred::new(WriteInput::Ready(Ok(b"0".to_vec())), t0, debounce, max_delay);
+        assert_eq!(pending.deadline, t0 + debounce);
+        assert_eq!(pending.max_deadline, t0 + max_delay);
+
+        for step in 1..=24 {
+            let now = t0 + std::time::Duration::from_millis(step * 200);
+            pending.replace(WriteInput::Ready(Ok(step.to_string().into_bytes())), now, debounce, max_delay);
+            let expected = (now + debounce).min(t0 + max_delay);
+            assert_eq!(pending.deadline, expected);
+            assert_eq!(pending.max_deadline, t0 + max_delay);
+        }
+        assert_eq!(pending.remaining(t0 + max_delay), std::time::Duration::ZERO);
+        // debounce > max_delay durumunda da tavan süre aşılmaz.
+        let capped = PendingDeferred::new(
+            WriteInput::Ready(Ok(b"x".to_vec())),
+            t0,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(2),
+        );
+        assert_eq!(capped.deadline, t0 + std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn async_profile_writer_coalesces_deferred_burst_and_commits_latest_idle() {
+        let (tx, rx) = mpsc::channel();
+        let last_err = Arc::new(Mutex::new(None));
+        let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let writes_ref = writes.clone();
+        let handle = thread::spawn(move || {
+            writer_loop(rx, last_err, move |payload| {
+                writes_ref.lock().unwrap().push(payload.to_vec());
+                Ok(())
+            });
+        });
+
+        for i in 0..10 {
+            let payload = format!("t{i}").into_bytes();
+            tx.send(WriterMsg::DeferredSerialize {
+                serializer: Box::new(move || Ok(payload)),
+                debounce: std::time::Duration::from_millis(150),
+                max_delay: std::time::Duration::from_millis(600),
+            })
+            .unwrap();
+        }
+        // Boşta kalsa bile deadline dolduğunda son değer yazılmalı ve tek yazıma birleşmeli.
+        let waited = std::time::Instant::now();
+        while writes.lock().unwrap().is_empty()
+            && waited.elapsed() < std::time::Duration::from_secs(2)
+        {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(WriterMsg::Shutdown(ack_tx)).unwrap();
+        ack_rx.recv().unwrap().unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(*writes.lock().unwrap(), vec![b"t9".to_vec()]);
+    }
+
+    #[test]
+    fn async_profile_writer_deferred_flush_shutdown_urgent_and_disconnect() {
+        // 1) Urgent Write pending deferred'ı geçersiz kılar; Flush pending deferred'ı hemen yazar;
+        //    kanal kopması pending deferred'ı kaybetmez.
+        let (tx, rx) = mpsc::channel();
+        let (flush_tx, flush_rx) = mpsc::channel();
+        let (shut_tx, shut_rx) = mpsc::channel();
+        let long = std::time::Duration::from_secs(60);
+        tx.send(WriterMsg::DeferredSerialize {
+            serializer: Box::new(|| Ok(b"stale".to_vec())),
+            debounce: long,
+            max_delay: long,
+        })
+        .unwrap();
+        tx.send(WriterMsg::Write(Ok(b"urgent".to_vec()))).unwrap();
+        tx.send(WriterMsg::DeferredSerialize {
+            serializer: Box::new(|| Ok(b"flushed".to_vec())),
+            debounce: long,
+            max_delay: long,
+        })
+        .unwrap();
+        tx.send(WriterMsg::Flush(flush_tx)).unwrap();
+        tx.send(WriterMsg::DeferredSerialize {
+            serializer: Box::new(|| Ok(b"on_shutdown".to_vec())),
+            debounce: long,
+            max_delay: long,
+        })
+        .unwrap();
+        tx.send(WriterMsg::Shutdown(shut_tx)).unwrap();
+
+        let mut writes = Vec::new();
+        writer_loop(rx, Arc::new(Mutex::new(None)), |payload| {
+            writes.push(payload.to_vec());
+            Ok(())
+        });
+        flush_rx.recv().unwrap().unwrap();
+        shut_rx.recv().unwrap().unwrap();
+        assert_eq!(
+            writes,
+            vec![b"urgent".to_vec(), b"flushed".to_vec(), b"on_shutdown".to_vec()]
+        );
+
+        // Disconnect also commits the most recent title.
+        let (tx2, rx2) = mpsc::channel();
+        tx2.send(WriterMsg::DeferredSerialize {
+            serializer: Box::new(|| Ok(b"after_urgent".to_vec())),
+            debounce: long,
+            max_delay: long,
+        })
+        .unwrap();
+        drop(tx2);
+        let mut writes2 = Vec::new();
+        writer_loop(rx2, Arc::new(Mutex::new(None)), |p| {
+            writes2.push(p.to_vec());
+            Ok(())
+        });
+        assert_eq!(writes2, vec![b"after_urgent".to_vec()]);
     }
 
     #[test]
