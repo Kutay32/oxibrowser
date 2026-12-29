@@ -613,11 +613,14 @@ fn default_true() -> bool {
     true
 }
 
+/// Ortak geçmiş saklama sınırı (Chrome içe aktarma ve yeni ziyaret budaması aynı sınırı kullanır).
+pub const MAX_HISTORY_ENTRIES: usize = 10_000;
+
 fn default_tab_sleep_minutes() -> u16 {
     15
 }
 
-fn default_profile_path() -> PathBuf {
+pub fn default_profile_path() -> PathBuf {
     if let Ok(custom_dir) = std::env::var("OXIBROWSER_PROFILE_DIR") {
         let trimmed = custom_dir.trim();
         if !trimmed.is_empty() {
@@ -805,6 +808,8 @@ pub struct Browser {
     pub live_webview_count: usize,
     pub sleeping_tab_count: usize,
     pub pending_sleep_now: bool,
+    pub profile_exit_confirm_pending: bool,
+    pub pending_exit_without_saving: bool,
     pub ubol_status: crate::adblock::UbolStatus,
     pub pending_ubol_install: bool,
     pub pending_cws_installs: Vec<String>,
@@ -881,6 +886,8 @@ impl Browser {
             live_webview_count: 0,
             sleeping_tab_count: 0,
             pending_sleep_now: false,
+            profile_exit_confirm_pending: false,
+            pending_exit_without_saving: false,
             ubol_status,
             pending_ubol_install: false,
             pending_cws_installs: Vec::new(),
@@ -1160,7 +1167,7 @@ impl Browser {
         if self.profile.data.settings.restore_session && !self.profile.data.session_tabs.is_empty()
         {
             self.tabs = self.profile.data.session_tabs.clone();
-            self.tabs.retain(|t| !t.incognito);
+            self.tabs.retain(|t| !t.incognito && t.url != "about:profile-save");
             self.tab_groups = crate::tab_groups::TabGroupRegistry::restore(
                 &self.profile.data.tab_groups, &mut self.tabs,
             );
@@ -1563,16 +1570,63 @@ impl Browser {
     pub fn plan_navigation(&mut self, input: &str) -> NavigationTarget {
         let search_template = self.profile.data.settings.default_search_url.clone();
         let url = net::normalize_url_with_search(input, &search_template);
-        if url == "about:profile-retry" && self.current_url == "about:profile-save" {
-            self.status_message = match self.profile.save() {
-                Ok(()) => "Profil kaydedildi.".into(),
-                Err(_) => "Kaydedilemedi.".into(),
-            };
+        if matches!(
+            url.as_str(),
+            "about:profile-retry"
+                | "about:profile-exit-request"
+                | "about:profile-exit-cancel"
+                | "about:profile-exit-confirm"
+        ) && self.current_url == "about:profile-save"
+        {
+            match url.as_str() {
+                "about:profile-retry" => {
+                    self.profile_exit_confirm_pending = false;
+                    self.pending_exit_without_saving = false;
+                    self.status_message = match self.profile.save() {
+                        Ok(()) => "Profil kaydedildi.".into(),
+                        Err(err) => format!("Kaydedilemedi: {err}"),
+                    };
+                }
+                "about:profile-exit-request" => {
+                    if self.profile.last_write_error().is_some() {
+                        self.profile_exit_confirm_pending = true;
+                        self.pending_exit_without_saving = false;
+                        self.status_message =
+                            "Kaydetmeden çıkış için açık onay bekleniyor.".into();
+                    } else {
+                        self.profile_exit_confirm_pending = false;
+                        self.status_message = "Profil zaten kaydedildi.".into();
+                    }
+                }
+                "about:profile-exit-cancel" => {
+                    self.profile_exit_confirm_pending = false;
+                    self.pending_exit_without_saving = false;
+                    self.status_message = "Kaydetmeden çıkış iptal edildi.".into();
+                }
+                "about:profile-exit-confirm" => {
+                    if self.profile_exit_confirm_pending
+                        && self.profile.last_write_error().is_some()
+                    {
+                        self.profile_exit_confirm_pending = false;
+                        self.pending_exit_without_saving = true;
+                        self.status_message = "Kaydetmeden çıkılıyor...".into();
+                    } else {
+                        self.profile_exit_confirm_pending = false;
+                        self.pending_exit_without_saving = false;
+                        self.status_message =
+                            "Önce kaydetmeden çıkış uyarısını onaylayın.".into();
+                    }
+                }
+                _ => {}
+            }
             self.loading = false;
             if let Some(tab) = self.active_tab_mut() {
                 tab.loading = false;
             }
             return self.navigation_target_for_url("about:profile-save");
+        }
+        if self.profile_exit_confirm_pending && !url.starts_with("about:profile-") {
+            self.profile_exit_confirm_pending = false;
         }
         if self.sync_preview.as_ref().is_some_and(|preview| {
             Some(preview.tab_id) == self.active_tab_id() && !url.starts_with("about:sync-")
@@ -3454,19 +3508,27 @@ impl Browser {
         self.import_bookmarks_from_chrome_json_with_stats(&content)
     }
 
+    pub fn import_chrome_history_report_from_profile(
+        &mut self,
+        profile_dir: &std::path::Path,
+    ) -> Result<crate::chrome_import::HistoryImportReport, String> {
+        let history_path = profile_dir.join("History");
+        let report = crate::chrome_import::import_chrome_history_from_path_with_report(
+            &history_path,
+            &mut self.profile.data.history,
+        )?;
+        if report.added > 0 || report.evicted_existing > 0 {
+            let _ = self.profile.save();
+        }
+        Ok(report)
+    }
+
     pub fn import_chrome_history_from_profile(
         &mut self,
         profile_dir: &std::path::Path,
     ) -> Result<(usize, usize), String> {
-        let history_path = profile_dir.join("History");
-        let (added, skipped) = crate::chrome_import::import_chrome_history_from_path(
-            &history_path,
-            &mut self.profile.data.history,
-        )?;
-        if added > 0 {
-            let _ = self.profile.save();
-        }
-        Ok((added, skipped))
+        let report = self.import_chrome_history_report_from_profile(profile_dir)?;
+        Ok((report.added, report.skipped))
     }
 
     pub fn handle_import_action_with_profiles(
@@ -3490,10 +3552,12 @@ impl Browser {
         };
 
         match kind {
-            ImportActionKind::History => match self.import_chrome_history_from_profile(&profile.path) {
-                Ok((added, skipped)) => {
-                    stats.history_added = added;
-                    stats.history_skipped = skipped;
+            ImportActionKind::History => match self.import_chrome_history_report_from_profile(&profile.path) {
+                Ok(report) => {
+                    stats.history_added = report.added;
+                    stats.history_skipped = report.skipped;
+                    stats.history_evicted_existing = report.evicted_existing;
+                    stats.history_skipped_over_limit = report.skipped_over_limit;
                     (true, stats.summary_message(kind))
                 }
                 Err(err) => (false, err),
@@ -3509,23 +3573,30 @@ impl Browser {
                 }
             }
             ImportActionKind::All => {
-                let hist_res = self.import_chrome_history_from_profile(&profile.path);
+                let hist_res = self.import_chrome_history_report_from_profile(&profile.path);
                 let bm_res = self.import_chrome_bookmarks_from_profile(&profile.path);
                 match (hist_res, bm_res) {
-                    (Ok((ha, hs)), Ok((ba, bs))) => {
-                        stats.history_added = ha;
-                        stats.history_skipped = hs;
+                    (Ok(report), Ok((ba, bs))) => {
+                        stats.history_added = report.added;
+                        stats.history_skipped = report.skipped;
+                        stats.history_evicted_existing = report.evicted_existing;
+                        stats.history_skipped_over_limit = report.skipped_over_limit;
                         stats.bookmarks_added = ba;
                         stats.bookmarks_skipped = bs;
                         (true, stats.summary_message(kind))
                     }
-                    (Ok((ha, hs)), Err(e)) => (
-                        true,
-                        format!(
-                            "{} — {}: {} geçmiş aktarıldı ({} atlandı); yer imleri atlandı ({e}).",
-                            profile.browser, profile.display_name, ha, hs
-                        ),
-                    ),
+                    (Ok(report), Err(e)) => {
+                        stats.history_evicted_existing = report.evicted_existing;
+                        stats.history_skipped_over_limit = report.skipped_over_limit;
+                        let retention_note = stats.history_retention_note();
+                        (
+                            true,
+                            format!(
+                                "{} — {}: {} geçmiş aktarıldı ({} atlandı){retention_note}; yer imleri atlandı ({e}).",
+                                profile.browser, profile.display_name, report.added, report.skipped
+                            ),
+                        )
+                    }
                     (Err(e), Ok((ba, bs))) => (
                         true,
                         format!(
@@ -3627,6 +3698,15 @@ impl Browser {
         }
     }
 
+    pub(crate) fn enforce_history_retention(history: &mut Vec<HistoryEntry>) -> usize {
+        if history.len() <= MAX_HISTORY_ENTRIES {
+            return 0;
+        }
+        let extra = history.len() - MAX_HISTORY_ENTRIES;
+        history.drain(0..extra);
+        extra
+    }
+
     fn push_history_entry_for_tab(&mut self, tab_id: u32, title: String, url: String) {
         if url.trim().is_empty() {
             return;
@@ -3656,9 +3736,36 @@ impl Browser {
             url,
             visited_at: now_secs(),
         });
-        if self.profile.data.history.len() > 2000 {
-            let extra = self.profile.data.history.len() - 2000;
-            self.profile.data.history.drain(0..extra);
+        Self::enforce_history_retention(&mut self.profile.data.history);
+    }
+
+    fn profile_save_html(&self) -> String {
+        match self.profile.last_write_error() {
+            None => self.list_page_html(
+                "Profil kaydı",
+                "Son değişiklikler",
+                r#"<li><strong>Kaydedildi</strong><div class="item-actions"><a href="about:profile-retry">Yeniden dene</a></div></li>"#,
+            ),
+            Some(err) => {
+                let escaped_err = Self::escape_html(&err);
+                if self.profile_exit_confirm_pending {
+                    self.list_page_html(
+                        "Profil kaydı",
+                        "Kalıcı yazma hatası — kaydetmeden çıkış onayı",
+                        &format!(
+                            r#"<li><strong>Kaydedilemedi</strong><small>{escaped_err}</small><p>Emin misiniz? Son kaydedilmemiş değişiklikler kaybolacak ve profil dosyası değiştirilmeden çıkılacak.</p><div class="item-actions"><a href="about:profile-retry">Yeniden dene</a> <a href="about:profile-exit-confirm">Evet, kaydetmeden çık</a> <a href="about:profile-exit-cancel">Vazgeç</a></div></li>"#
+                        ),
+                    )
+                } else {
+                    self.list_page_html(
+                        "Profil kaydı",
+                        "Profil diske kaydedilemedi",
+                        &format!(
+                            r#"<li><strong>Kaydedilemedi</strong><small>{escaped_err}</small><p>Kaydetmeyi yeniden deneyebilir veya kaydedilmemiş değişikliklerden vazgeçerek güvenle çıkmayı onaylayabilirsiniz.</p><div class="item-actions"><a href="about:profile-retry">Yeniden dene</a> <a href="about:profile-exit-request">Kaydetmeden çık</a></div></li>"#
+                        ),
+                    )
+                }
+            }
         }
     }
 
@@ -3680,10 +3787,7 @@ impl Browser {
             "about:vault" => self.vault_html(),
             "about:cookies" => self.cookies_html(),
             "about:sync" => self.sync_html(),
-            "about:profile-save" => self.list_page_html("Profil kaydı", "Son değişiklikler", &format!(
-                r#"<li><strong>{}</strong><a href="about:profile-retry">Yeniden dene</a></li>"#,
-                if self.profile.last_write_error().is_some() { "Kaydedilemedi" } else { "Kaydedildi" }
-            )),
+            "about:profile-save" => self.profile_save_html(),
             "about:extensions" => self.extensions_html(),
             _ if url.starts_with("about:extensions/") => {
                 self.extension_details_html(&url["about:extensions/".len()..])
@@ -6973,6 +7077,146 @@ mod tests {
             1
         );
         assert_eq!(browser.profile.data.bookmarks.len(), 2);
+    }
+
+    #[test]
+    fn chrome_history_import_5000_preserved_on_first_new_visit_with_common_cap() {
+        let g = TempProfileGuard::new("hist_import_5000_visit");
+        let prof_dir = g.dir.join("chrome-prof");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        let db_path = prof_dir.join("History");
+        let conn = rusqlite::Connection::open(&db_path).expect("sqlite create");
+        conn.execute_batch(
+            "CREATE TABLE urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url LONGVARCHAR,
+                title LONGVARCHAR,
+                visit_count INTEGER DEFAULT 0 NOT NULL,
+                typed_count INTEGER DEFAULT 0 NOT NULL,
+                last_visit_time INTEGER NOT NULL,
+                hidden INTEGER DEFAULT 0 NOT NULL
+            );
+            BEGIN;",
+        )
+        .unwrap();
+        const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+        let base_unix = now_secs().saturating_sub(10_000) as i64;
+        for i in 0..5000 {
+            let chrome_micros = (base_unix + i as i64 + CHROME_EPOCH_OFFSET_SECS) * 1_000_000;
+            conn.execute(
+                "INSERT INTO urls (url, title, visit_count, typed_count, last_visit_time, hidden) VALUES (?1, ?2, 1, 0, ?3, 0)",
+                rusqlite::params![format!("https://imp-{i}.example/"), format!("Imp {i}"), chrome_micros],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+        drop(conn);
+
+        let mut browser = g.browser();
+        let (added, skipped) = browser.import_chrome_history_from_profile(&prof_dir).unwrap();
+        assert_eq!(added, 5000);
+        assert_eq!(skipped, 0);
+        assert_eq!(browser.profile.data.history.len(), 5000);
+
+        let tab_id = browser.new_tab("about:welcome");
+        browser.update_tab_title(tab_id, "Yeni Ziyaret");
+        browser.finish_tab_load(tab_id, "https://after-import.example/");
+        browser.profile.flush().unwrap();
+
+        assert_eq!(browser.profile.data.history.len(), 5001);
+        assert_eq!(
+            browser.profile.data.history.last().unwrap().url,
+            "https://after-import.example/"
+        );
+        assert_eq!(
+            browser.profile.data.history.first().unwrap().url,
+            "https://imp-0.example/"
+        );
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.history.len(), 5001);
+    }
+
+    #[test]
+    fn restore_session_preserves_settings_and_history_tabs_and_drops_profile_save() {
+        let g = TempProfileGuard::new("restore_settings_history");
+        let mut browser = g.browser();
+        browser.profile.data.settings.restore_session = true;
+        browser.profile.data.session_tabs = vec![
+            test_tab(1, "about:settings"),
+            test_tab(2, "about:profile-save"),
+            test_tab(3, "about:history"),
+        ];
+        browser.profile.data.active_tab = 2;
+
+        browser.restore_session_or_welcome(None);
+        let urls: Vec<&str> = browser.tabs.iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, vec!["about:settings", "about:history"]);
+    }
+
+    #[test]
+    fn profile_write_error_requires_confirmed_discard_and_retry_resets_state() {
+        let g = TempProfileGuard::new("profile_error_confirm");
+        std::fs::create_dir_all(&g.path).unwrap();
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("about:profile-save");
+        browser.switch_to_tab_id(tab_id);
+        browser.persist_session();
+        assert!(browser.profile.flush().is_err());
+        assert!(browser.profile.last_write_error().is_some());
+
+        // Ön onay olmadan doğrudan confirm çıkış tetiklememeli.
+        let _ = browser.plan_navigation("about:profile-exit-confirm");
+        assert!(!browser.pending_exit_without_saving);
+
+        match browser.navigation_target_for_url("about:profile-save") {
+            NavigationTarget::Html { html, .. } => {
+                assert!(html.contains("Kaydedilemedi"));
+                assert!(html.contains("about:profile-retry"));
+                assert!(html.contains("about:profile-exit-request"));
+                assert!(!html.contains("about:profile-exit-confirm"));
+            }
+            NavigationTarget::Url(_) => panic!("about:profile-save HTML dönmeli"),
+        }
+
+        // İlk adım yalnızca onay ister.
+        let _ = browser.plan_navigation("about:profile-exit-request");
+        assert!(browser.profile_exit_confirm_pending);
+        assert!(!browser.pending_exit_without_saving);
+
+        // Vazgeç onay durumunu temizler.
+        let _ = browser.plan_navigation("about:profile-exit-cancel");
+        assert!(!browser.profile_exit_confirm_pending);
+        assert!(!browser.pending_exit_without_saving);
+
+        // Sayfadan ayrılmak bekleyen onayı sıfırlar.
+        let _ = browser.plan_navigation("about:profile-exit-request");
+        assert!(browser.profile_exit_confirm_pending);
+        let _ = browser.plan_navigation("about:settings");
+        assert!(!browser.profile_exit_confirm_pending);
+
+        // Başarısız yeniden deneme onayı sıfırlar ve hatayı korur.
+        browser.switch_to_tab_id(tab_id);
+        browser.current_url = "about:profile-save".to_string();
+        let _ = browser.plan_navigation("about:profile-exit-request");
+        assert!(browser.profile_exit_confirm_pending);
+        let _ = browser.plan_navigation("about:profile-retry");
+        assert!(!browser.profile_exit_confirm_pending);
+        assert!(browser.profile.last_write_error().is_some());
+
+        // Açık onay kaydetmeden çıkış bayrağını ayarlar, diski değiştirmez.
+        let _ = browser.plan_navigation("about:profile-exit-request");
+        let _ = browser.plan_navigation("about:profile-exit-confirm");
+        assert!(browser.pending_exit_without_saving);
+        assert!(!browser.profile_exit_confirm_pending);
+        assert!(g.path.is_dir());
+
+        // Engel kalktığında yeniden deneme başarılı olur ve bayrakları temizler.
+        std::fs::remove_dir(&g.path).unwrap();
+        let _ = browser.plan_navigation("about:profile-retry");
+        assert!(browser.profile.last_write_error().is_none());
+        assert!(!browser.pending_exit_without_saving);
+        assert!(!browser.profile_exit_confirm_pending);
+        assert!(g.path.is_file());
     }
 
     #[test]

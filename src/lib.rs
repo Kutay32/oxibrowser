@@ -19,6 +19,7 @@ pub mod html;
 pub mod hw_accel;
 pub mod icons;
 pub mod input;
+pub mod instance;
 pub mod js;
 pub mod layout;
 pub mod net;

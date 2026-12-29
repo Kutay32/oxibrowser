@@ -6,7 +6,7 @@ use rusqlite::{types::Value, Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub const MAX_CHROME_HISTORY_ROWS: usize = 5000;
+pub const MAX_CHROME_HISTORY_ROWS: usize = crate::browser::MAX_HISTORY_ENTRIES;
 pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_URL_CHARS: usize = 2048;
 pub const CHROME_OPEN_ERROR: &str = "Chrome açıkken okunamadı; Chrome'u kapatıp tekrar deneyin";
@@ -28,21 +28,42 @@ pub enum ImportActionKind {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HistoryImportReport {
+    pub added: usize,
+    pub skipped: usize,
+    pub evicted_existing: usize,
+    pub skipped_over_limit: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImportStats {
     pub browser: String,
     pub profile_name: String,
     pub history_added: usize,
     pub history_skipped: usize,
+    pub history_evicted_existing: usize,
+    pub history_skipped_over_limit: usize,
     pub bookmarks_added: usize,
     pub bookmarks_skipped: usize,
 }
 
 impl ImportStats {
+    pub fn history_retention_note(&self) -> String {
+        if self.history_evicted_existing == 0 && self.history_skipped_over_limit == 0 {
+            return String::new();
+        }
+        format!(
+            " (ortak {} kayıt sınırı: {} eski kayıt çıkarıldı, {} içe aktarılan kayıt sınır nedeniyle atlandı)",
+            MAX_CHROME_HISTORY_ROWS, self.history_evicted_existing, self.history_skipped_over_limit
+        )
+    }
+
     pub fn summary_message(&self, kind: ImportActionKind) -> String {
+        let retention_note = self.history_retention_note();
         match kind {
             ImportActionKind::History => format!(
-                "{} — {}: {} geçmiş kaydı eklendi, {} atlandı.",
+                "{} — {}: {} geçmiş kaydı eklendi, {} atlandı.{retention_note}",
                 self.browser, self.profile_name, self.history_added, self.history_skipped
             ),
             ImportActionKind::Bookmarks => format!(
@@ -50,7 +71,7 @@ impl ImportStats {
                 self.browser, self.profile_name, self.bookmarks_added, self.bookmarks_skipped
             ),
             ImportActionKind::All => format!(
-                "{} — {}: {} geçmiş ({} atlandı) ve {} yer imi ({} atlandı) içe aktarıldı.",
+                "{} — {}: {} geçmiş ({} atlandı) ve {} yer imi ({} atlandı) içe aktarıldı.{retention_note}",
                 self.browser,
                 self.profile_name,
                 self.history_added,
@@ -319,9 +340,9 @@ fn sqlite_ro_immutable_uri(path: &Path) -> Option<String> {
 
 fn query_history_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, u64)>> {
     let mut stmt = conn.prepare(
-        "SELECT url, title, last_visit_time FROM urls WHERE hidden = 0 ORDER BY last_visit_time DESC LIMIT 5000",
+        "SELECT url, title, last_visit_time FROM urls WHERE hidden = 0 ORDER BY last_visit_time DESC LIMIT ?1",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map([MAX_CHROME_HISTORY_ROWS as i64], |row| {
         let url: Option<String> = row.get(0)?;
         let title: Option<String> = row.get(1)?;
         let raw_time: Value = row.get(2)?;
@@ -372,10 +393,10 @@ fn read_history_rows_from_db(history_path: &Path) -> Result<Vec<(String, String,
     query_history_rows(&conn).map_err(|_| CHROME_OPEN_ERROR.to_string())
 }
 
-pub fn import_chrome_history_from_path(
+pub fn import_chrome_history_from_path_with_report(
     history_path: &Path,
     existing_history: &mut Vec<HistoryEntry>,
-) -> Result<(usize, usize), String> {
+) -> Result<HistoryImportReport, String> {
     let rows = read_history_rows_from_db(history_path)?;
     let mut existing_urls: HashSet<String> =
         existing_history.iter().map(|e| e.url.clone()).collect();
@@ -407,15 +428,55 @@ pub fn import_chrome_history_from_path(
         });
     }
 
-    let added = accepted.len();
-    if added > 0 {
-        // Sorgu DESC döner; eski -> yeni kronolojik sırayı korumak için ters çevir ve kararlı sırala.
-        accepted.reverse();
-        existing_history.extend(accepted);
-        existing_history.sort_by_key(|e| e.visited_at);
+    let accepted_count = accepted.len();
+    if accepted_count == 0 {
+        return Ok(HistoryImportReport {
+            added: 0,
+            skipped,
+            evicted_existing: 0,
+            skipped_over_limit: 0,
+        });
     }
 
-    Ok((added, skipped))
+    // Sorgu DESC döner; eski -> yeni kronolojik sırayı ve ortak saklama sınırını birlikte uygula.
+    accepted.reverse();
+    let mut combined: Vec<(bool, HistoryEntry)> =
+        Vec::with_capacity(existing_history.len().saturating_add(accepted_count));
+    combined.extend(existing_history.drain(..).map(|entry| (false, entry)));
+    combined.extend(accepted.into_iter().map(|entry| (true, entry)));
+    combined.sort_by_key(|(_, e)| e.visited_at);
+
+    let mut evicted_existing = 0usize;
+    let mut skipped_over_limit = 0usize;
+    if combined.len() > MAX_CHROME_HISTORY_ROWS {
+        let extra = combined.len() - MAX_CHROME_HISTORY_ROWS;
+        for (is_imported, _) in combined.drain(0..extra) {
+            if is_imported {
+                skipped_over_limit += 1;
+            } else {
+                evicted_existing += 1;
+            }
+        }
+    }
+
+    existing_history.extend(combined.into_iter().map(|(_, entry)| entry));
+    let added = accepted_count.saturating_sub(skipped_over_limit);
+    skipped = skipped.saturating_add(skipped_over_limit);
+
+    Ok(HistoryImportReport {
+        added,
+        skipped,
+        evicted_existing,
+        skipped_over_limit,
+    })
+}
+
+pub fn import_chrome_history_from_path(
+    history_path: &Path,
+    existing_history: &mut Vec<HistoryEntry>,
+) -> Result<(usize, usize), String> {
+    let report = import_chrome_history_from_path_with_report(history_path, existing_history)?;
+    Ok((report.added, report.skipped))
 }
 
 pub fn parse_import_action_url(url: &str) -> Option<(ImportActionKind, usize)> {
@@ -517,7 +578,7 @@ pub fn import_page_html(
         <p>Geçmiş ve yer imlerinizi salt-okunur olarak OxiBrowser profilinize aktarın.</p>
         {banner_html}
         <div class="notice-box">
-            Çerezler, şifreler ve site izinleri aktarılmaz (Chrome bunları uygulama-bağlı şifreleme ile korur). Google hesabınıza OxiBrowser içinde tekrar giriş yapın:
+            Geçmiş saklama sınırı OxiBrowser genelinde en yeni {max_history} kayıttır; sınırı aşan en eski kayıtlar çıkarılır ve raporlanır. Çerezler, şifreler ve site izinleri aktarılmaz (Chrome bunları uygulama-bağlı şifreleme ile korur). Google hesabınıza OxiBrowser içinde tekrar giriş yapın:
             <a href="https://accounts.google.com/ServiceLogin?continue=https://www.google.com/">Google hesabına giriş yap</a>
         </div>
         {profiles_html}
@@ -532,6 +593,7 @@ pub fn import_page_html(
 </body>
 </html>"#,
         base_css = crate::page_styles::list_page_css(),
+        max_history = MAX_CHROME_HISTORY_ROWS,
         banner_html = banner_html,
         profiles_html = profiles_html,
         internal_nav_script = internal_nav_script,
@@ -847,6 +909,77 @@ mod tests {
             "https://www.rust-lang.org/"
         );
         drop(conn);
+    }
+
+    #[test]
+    fn history_import_enforces_common_cap_and_reports_evictions_truthfully() {
+        let tmp = TestTempDir::new("history_common_cap");
+        let db_path = tmp.path().join("History");
+        let conn = Connection::open(&db_path).expect("sqlite create");
+        conn.execute_batch(
+            "CREATE TABLE urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url LONGVARCHAR,
+                title LONGVARCHAR,
+                visit_count INTEGER DEFAULT 0 NOT NULL,
+                typed_count INTEGER DEFAULT 0 NOT NULL,
+                last_visit_time INTEGER NOT NULL,
+                hidden INTEGER DEFAULT 0 NOT NULL
+            );
+            BEGIN;",
+        )
+        .unwrap();
+        let base_unix = 1_700_000_000i64;
+        for i in 0..MAX_CHROME_HISTORY_ROWS {
+            let chrome_micros = (base_unix + i as i64 + CHROME_EPOCH_OFFSET_SECS) * 1_000_000;
+            conn.execute(
+                "INSERT INTO urls (url, title, visit_count, typed_count, last_visit_time, hidden) VALUES (?1, ?2, 1, 0, ?3, 0)",
+                rusqlite::params![format!("https://imp-{i}.example/"), format!("Imp {i}"), chrome_micros],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+        drop(conn);
+
+        // 100 eski kayıt + 100 daha yeni kayıt mevcut olsun:
+        // en eski 100 mevcut kayıt çıkarılır, en eski 100 içe aktarılan kayıt sınır nedeniyle atlanır.
+        let mut history = Vec::new();
+        for i in 0..100 {
+            history.push(HistoryEntry {
+                title: format!("Old {i}"),
+                url: format!("https://old-{i}.example/"),
+                visited_at: (base_unix - 10_000 + i as i64) as u64,
+            });
+        }
+        for i in 0..100 {
+            history.push(HistoryEntry {
+                title: format!("New {i}"),
+                url: format!("https://new-{i}.example/"),
+                visited_at: (base_unix + 10_000 + i as i64) as u64,
+            });
+        }
+
+        let report = import_chrome_history_from_path_with_report(&db_path, &mut history)
+            .expect("cap report ok");
+        assert_eq!(history.len(), MAX_CHROME_HISTORY_ROWS);
+        assert_eq!(report.added, MAX_CHROME_HISTORY_ROWS - 100);
+        assert_eq!(report.skipped, 100);
+        assert_eq!(report.evicted_existing, 100);
+        assert_eq!(report.skipped_over_limit, 100);
+
+        let stats = ImportStats {
+            browser: "Chrome".to_string(),
+            profile_name: "Default".to_string(),
+            history_added: report.added,
+            history_skipped: report.skipped,
+            history_evicted_existing: report.evicted_existing,
+            history_skipped_over_limit: report.skipped_over_limit,
+            ..Default::default()
+        };
+        let summary = stats.summary_message(ImportActionKind::History);
+        assert!(summary.contains(&MAX_CHROME_HISTORY_ROWS.to_string()));
+        assert!(summary.contains("100 eski kayıt çıkarıldı"));
+        assert!(summary.contains("100 içe aktarılan kayıt sınır nedeniyle atlandı"));
     }
 
     #[test]
