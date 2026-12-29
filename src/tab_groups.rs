@@ -90,22 +90,70 @@ impl TabGroupRegistry {
     }
 
     pub fn sidebar(&self, ids: &[u32], active: Option<u32>, width: f32, top: f32, height: f32, scroll: f32) -> Sidebar {
+        self.sidebar_with_options(ids, active, width, top, height, scroll, false)
+    }
+
+    pub fn sidebar_entries(&self, ids: &[u32], active: Option<u32>) -> Vec<SidebarEntry> {
         let mut seen = std::collections::HashSet::new();
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(ids.len());
         for (index, &id) in ids.iter().enumerate() {
             if let Some(g) = self.group_for_tab(id) {
-                if seen.insert(g.id) { entries.push((None, None, Some(g.id))); }
+                if seen.insert(g.id) {
+                    entries.push(SidebarEntry { index: None, tab_id: None, header: Some(g.id) });
+                }
                 if g.collapsed && Some(id) != active { continue; }
             }
-            entries.push((Some(index), Some(id), None));
+            entries.push(SidebarEntry { index: Some(index), tab_id: Some(id), header: None });
         }
+        entries
+    }
+
+    pub fn resolve_sidebar_scroll(
+        entries: &[SidebarEntry],
+        active: Option<u32>,
+        content_h: f32,
+        scroll: f32,
+        ensure_active_visible: bool,
+    ) -> f32 {
+        let h = if content_h.is_finite() { content_h.max(0.0) } else { 0.0 };
+        let max_scroll = (entries.len() as f32 * VERTICAL_TAB_HEIGHT - h).max(0.0);
+        let mut next = if scroll.is_finite() { scroll } else { 0.0 };
+        if ensure_active_visible && h > 0.0 {
+            if let Some(active_id) = active {
+                if let Some(entry_idx) = entries.iter().position(|e| e.tab_id == Some(active_id)) {
+                    let row_top = entry_idx as f32 * VERTICAL_TAB_HEIGHT;
+                    let row_bottom = row_top + VERTICAL_TAB_HEIGHT;
+                    if row_bottom > next + h {
+                        next = row_bottom - h;
+                    }
+                    if row_top < next {
+                        next = row_top;
+                    }
+                }
+            }
+        }
+        next.clamp(0.0, max_scroll)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sidebar_with_options(
+        &self,
+        ids: &[u32],
+        active: Option<u32>,
+        width: f32,
+        top: f32,
+        height: f32,
+        scroll: f32,
+        ensure_active_visible: bool,
+    ) -> Sidebar {
+        let entries = self.sidebar_entries(ids, active);
         let top = top + 42.0;
         let h = (height - top).max(0.0);
-        let scroll = scroll.clamp(0.0, (entries.len() as f32 * VERTICAL_TAB_HEIGHT - h).max(0.0));
+        let scroll = Self::resolve_sidebar_scroll(&entries, active, h, scroll, ensure_active_visible);
         let rows = compute_vertical_tab_slots(entries.len(), width, top, h, scroll)
             .into_iter().map(|slot| {
-                let (index, tab_id, header) = entries[slot.index];
-                SidebarRow { slot, index, tab_id, header }
+                let entry = entries[slot.index];
+                SidebarRow { slot, index: entry.index, tab_id: entry.tab_id, header: entry.header }
             }).collect();
         Sidebar { rows, scroll, top, bottom: height }
     }
@@ -283,6 +331,13 @@ pub struct VerticalTabSlot {
     pub close_y: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarEntry {
+    pub index: Option<usize>,
+    pub tab_id: Option<u32>,
+    pub header: Option<u32>,
+}
+
 pub struct Sidebar {
     pub rows: Vec<SidebarRow>,
     pub scroll: f32,
@@ -308,6 +363,10 @@ impl SidebarRow {
     pub fn close_hit(&self, x: f32, y: f32) -> bool {
         self.tab_id.is_some() && x >= self.slot.close_x - 6.0
             && hit_test_vertical_close(x, y, &[self.slot]).is_some()
+    }
+
+    pub fn close_hit_if_closable(&self, x: f32, y: f32, pinned: bool) -> bool {
+        !pinned && self.close_hit(x, y)
     }
 
     pub fn mute_hit(&self, x: f32, y: f32) -> bool {
@@ -549,5 +608,104 @@ mod tests {
         let mut nan_anim = EaseAnim::new(0.0, 1.0, f32::NAN);
         assert_eq!(nan_anim.value(), 1.0);
         assert!(!nan_anim.advance(f32::NAN));
+    }
+
+    #[test]
+    fn fifty_vertical_tabs_keep_active_visible_and_preserve_manual_scroll() {
+        let ids: Vec<u32> = (1..=50).collect();
+        let mut groups = TabGroupRegistry::default();
+        let top_chrome = 86.0;
+        let window_h = 800.0;
+        let list_top = top_chrome + 42.0;
+
+        // Başlangıçta scroll=0 iken 50. etkin sekme görünür olmalı
+        let initial = groups.sidebar_with_options(
+            &ids,
+            Some(50),
+            VERTICAL_SIDEBAR_WIDTH,
+            top_chrome,
+            window_h,
+            0.0,
+            true,
+        );
+        let last_row = initial.rows.iter().find(|r| r.tab_id == Some(50)).expect("50. sekme görünür olmalı");
+        assert!(last_row.slot.y >= list_top - 0.01);
+        assert!(last_row.slot.y + last_row.slot.h <= window_h + 0.01);
+        assert!(initial.scroll > 0.0);
+
+        // Elle kaydırma: ensure_active_visible=false iken scroll geri zıplamamalı
+        let manual = groups.sidebar_with_options(
+            &ids,
+            Some(50),
+            VERTICAL_SIDEBAR_WIDTH,
+            top_chrome,
+            window_h,
+            0.0,
+            false,
+        );
+        assert_eq!(manual.scroll, 0.0);
+        assert_eq!(manual.rows[0].tab_id, Some(1));
+
+        // 1. sekme seçildiğinde yukarı kaydırıp görünür kılmalı
+        let back_top = groups.sidebar_with_options(
+            &ids,
+            Some(1),
+            VERTICAL_SIDEBAR_WIDTH,
+            top_chrome,
+            window_h,
+            initial.scroll,
+            true,
+        );
+        assert_eq!(back_top.scroll, 0.0);
+        assert_eq!(back_top.rows[0].tab_id, Some(1));
+
+        // Zaten görünür bir sekme seçildiğinde gereksiz kaydırma yapmamalı
+        let mid_scroll = 200.0;
+        let visible_mid = groups.sidebar_with_options(
+            &ids,
+            Some(12),
+            VERTICAL_SIDEBAR_WIDTH,
+            top_chrome,
+            window_h,
+            mid_scroll,
+            true,
+        );
+        assert_eq!(visible_mid.scroll, mid_scroll);
+
+        // Daraltılmış grup içinde etkin sekme yine görünür kalmalı, pasifler gizlenmeli
+        let g = groups.create_group("İş", TabGroupColor::Teal);
+        for id in 1..=20 {
+            groups.assign_tab(id, g);
+        }
+        groups.toggle_collapse(g);
+        let entries = groups.sidebar_entries(&ids, Some(5));
+        assert_eq!(entries.len(), 1 + 1 + 30); // başlık + etkin sekme(5) + 21..=50
+        let collapsed = groups.sidebar_with_options(
+            &ids,
+            Some(5),
+            VERTICAL_SIDEBAR_WIDTH,
+            top_chrome,
+            window_h,
+            9999.0,
+            true,
+        );
+        assert!(collapsed.rows.iter().any(|r| r.tab_id == Some(5)));
+
+        // Geçersiz/dar yükseklikte güvenli davranış
+        let tiny_entries = groups.sidebar_entries(&ids, Some(50));
+        assert_eq!(TabGroupRegistry::resolve_sidebar_scroll(&tiny_entries, Some(50), 0.0, f32::NAN, true), 0.0);
+        let narrow = TabGroupRegistry::resolve_sidebar_scroll(&tiny_entries, Some(25), 20.0, 0.0, true);
+        let idx_25 = tiny_entries.iter().position(|e| e.tab_id == Some(25)).unwrap();
+        assert_eq!(narrow, idx_25 as f32 * VERTICAL_TAB_HEIGHT);
+    }
+
+    #[test]
+    fn sidebar_row_blocks_close_hit_for_pinned_tab() {
+        let groups = TabGroupRegistry::default();
+        let list = groups.sidebar(&[1, 2], Some(1), VERTICAL_SIDEBAR_WIDTH, 0.0, 200.0, 0.0);
+        let row = &list.rows[0];
+        assert!(row.close_hit(row.slot.close_x, row.slot.close_y));
+        assert!(!row.close_hit_if_closable(row.slot.close_x, row.slot.close_y, true));
+        assert!(row.close_hit_if_closable(row.slot.close_x, row.slot.close_y, false));
     }
 }

@@ -317,7 +317,9 @@ impl BrowserUI {
             split_view: SplitViewState::default(),
             split_dragging: false,
             sidebar_scroll_y: 0.0,
+            sidebar_scroll_follow_active: true,
             sidebar_anim: EaseAnim::new(0.0, 0.0, 0.0),
+            needs_full_blit: true,
             hovered_vertical_tab: None,
             hovered_vertical_close: None,
             hovered_mute_tab: None,
@@ -336,21 +338,24 @@ impl BrowserUI {
             a11y_adapter: None,
             a11y_proxy: event_loop.create_proxy(),
             menu_focused: false,
-            a11y_snapshot: Arc::new(Mutex::new(crate::a11y::ChromeA11ySnapshot {
-                scale: 1.0,
-                menu_focused: false,
-                window_title: "OxiBrowser".to_string(),
-                url_value: String::new(),
-                url_focused: false,
-                url_bounds: (194.0, TAB_STRIP_HEIGHT as f64 + 7.0, 800.0, 32.0),
-                tabs: Vec::new(),
-                back_bounds: (12.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
-                forward_bounds: (48.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
-                reload_bounds: (84.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
-                home_bounds: (120.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
-                new_tab_bounds: (0.0, 8.0, 28.0, 28.0),
-                menu_bounds: (1158.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
-                tablist_bounds: (0.0, 0.0, 1062.0, TAB_STRIP_HEIGHT as f64),
+            a11y_snapshot: Arc::new(Mutex::new(crate::a11y::ChromeA11yState {
+                snapshot: crate::a11y::ChromeA11ySnapshot {
+                    scale: 1.0,
+                    menu_focused: false,
+                    window_title: "OxiBrowser".to_string(),
+                    url_value: String::new(),
+                    url_focused: false,
+                    url_bounds: (194.0, TAB_STRIP_HEIGHT as f64 + 7.0, 800.0, 32.0),
+                    tabs: Vec::new(),
+                    back_bounds: (12.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                    forward_bounds: (48.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                    reload_bounds: (84.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                    home_bounds: (120.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                    new_tab_bounds: (0.0, 8.0, 28.0, 28.0),
+                    menu_bounds: (1158.0, TAB_STRIP_HEIGHT as f64 + 8.0, 30.0, 30.0),
+                    tablist_bounds: (0.0, 0.0, 1062.0, TAB_STRIP_HEIGHT as f64),
+                },
+                tab_scroll: crate::a11y::A11yTabScrollControls::default(),
             })),
         };
 
@@ -461,7 +466,9 @@ struct BrowserApp {
     split_view: SplitViewState,
     split_dragging: bool,
     sidebar_scroll_y: f32,
+    sidebar_scroll_follow_active: bool,
     sidebar_anim: EaseAnim,
+    needs_full_blit: bool,
     hovered_vertical_tab: Option<usize>,
     hovered_vertical_close: Option<usize>,
     hovered_mute_tab: Option<usize>,
@@ -480,17 +487,20 @@ struct BrowserApp {
     a11y_adapter: Option<accesskit_winit::Adapter>,
     a11y_proxy: winit::event_loop::EventLoopProxy<accesskit::ActionRequest>,
     menu_focused: bool,
-    a11y_snapshot: Arc<Mutex<crate::a11y::ChromeA11ySnapshot>>,
+    a11y_snapshot: Arc<Mutex<crate::a11y::ChromeA11yState>>,
 }
 
 struct OxiA11yActivationHandler {
-    last_snapshot: Arc<Mutex<crate::a11y::ChromeA11ySnapshot>>,
+    last_snapshot: Arc<Mutex<crate::a11y::ChromeA11yState>>,
 }
 
 impl accesskit::ActivationHandler for OxiA11yActivationHandler {
     fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
-        let snap = self.last_snapshot.lock().ok()?.clone();
-        Some(crate::a11y::build_chrome_a11y_tree(&snap))
+        let state = self.last_snapshot.lock().ok()?.clone();
+        Some(crate::a11y::build_chrome_a11y_tree_with_scroll(
+            &state.snapshot,
+            &state.tab_scroll,
+        ))
     }
 }
 
@@ -748,6 +758,8 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 let url = self.lock_browser().new_tab_target_url();
                 self.create_tab(&url);
             }
+            (BTN_TAB_SCROLL_LEFT_ID, Action::Click) => self.scroll_horizontal_tabs(-1),
+            (BTN_TAB_SCROLL_RIGHT_ID, Action::Click) => self.scroll_horizontal_tabs(1),
             (BTN_MENU_ID, Action::Click) => self.toggle_menu(),
             (URL_BAR_ID, Action::Focus) => self.focus_url_bar_and_select_all(),
             (URL_BAR_ID, Action::SetValue) => {
@@ -760,7 +772,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 b.url_bar_select_all = false;
             }
             (_, Action::Click | Action::Focus) if id >= TAB_ID_BASE => {
-                let found = self.a11y_snapshot.lock().ok().and_then(|snap| snap.tabs.iter().find(|t| {
+                let found = self.a11y_snapshot.lock().ok().and_then(|state| state.snapshot.tabs.iter().find(|t| {
                     let base = if t.is_group { GROUP_ID_BASE } else { TAB_ID_BASE };
                     base + u64::from(t.id) == id
                 }).map(|t| (t.id, t.is_group)));
@@ -837,6 +849,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             p.fill(tiny_skia::Color::WHITE);
         }
         self.needs_redraw = true;
+        self.needs_full_blit = true;
         self.sync_nchittest_geometry();
         self.sync_webviews();
         window.request_redraw();
@@ -898,6 +911,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             }
             WindowEvent::Resized(size) => {
                 self.tab_scroll_follow_active = true;
+                self.sidebar_scroll_follow_active = true;
                 self.handle_resized_event(size);
             }
             WindowEvent::RedrawRequested => {
@@ -960,7 +974,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 }
 
                 // Update tab hover & snapshot bookmarks
-                let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, ext_count) = {
+                let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count) = {
                     let browser = self.lock_browser();
                     (
                         browser.tabs.len(),
@@ -983,6 +997,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                         browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
                         browser.active_tab_id(),
                         browser.tabs.iter().map(|t| t.audible || t.muted).collect::<Vec<_>>(),
+                        browser.tabs.iter().map(|t| t.pinned).collect::<Vec<_>>(),
                         browser.profile.data.extensions.iter().filter(|e| e.enabled).take(MAX_TOOLBAR_EXTENSIONS).count(),
                     )
                 };
@@ -1103,10 +1118,24 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 self.hovered_vertical_tab = None;
                 self.hovered_vertical_close = None;
                 if vertical_tabs && sidebar_w > 40.0 && logical_mx < sidebar_w && logical_my >= layout.top_chrome_height {
-                    let list = self.tab_groups.sidebar(&tab_ids, active_tab_id, sidebar_w, layout.top_chrome_height, logical_height, self.sidebar_scroll_y);
+                    let list = self.tab_groups.sidebar_with_options(
+                        &tab_ids,
+                        active_tab_id,
+                        sidebar_w,
+                        layout.top_chrome_height,
+                        logical_height,
+                        self.sidebar_scroll_y,
+                        self.sidebar_scroll_follow_active,
+                    );
                     if let Some(row) = list.hit(logical_mx, logical_my) {
                         self.hovered_vertical_tab = row.index;
-                        if row.close_hit(logical_mx, logical_my) { self.hovered_vertical_close = row.index; }
+                        let is_pinned = row
+                            .index
+                            .and_then(|i| tab_pinned_flags.get(i).copied())
+                            .unwrap_or(false);
+                        if row.close_hit_if_closable(logical_mx, logical_my, is_pinned) {
+                            self.hovered_vertical_close = row.index;
+                        }
                         if row.mute_hit(logical_mx, logical_my) {
                             self.hovered_mute_tab = row.index.filter(|&i| tab_audio_flags[i]);
                         }
@@ -1126,6 +1155,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                     tab_layout.first_index,
                     false,
                 );
+                hit = filter_pinned_close_hit(hit, &tab_pinned_flags);
                 if vertical_tabs
                     && matches!(
                         hit,
@@ -1305,8 +1335,19 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                             && logical_my >= top_chrome
                         {
                             let tab_ids: Vec<u32> = browser.tabs.iter().map(|t| t.id).collect();
-                            self.tab_groups.sidebar(&tab_ids, browser.active_tab_id(), sidebar_w, top_chrome, logical_height, self.sidebar_scroll_y)
-                                .hit(logical_mx, logical_my).and_then(|row| row.tab_id)
+                            self.tab_groups
+                                .sidebar_with_options(
+                                    &tab_ids,
+                                    browser.active_tab_id(),
+                                    sidebar_w,
+                                    top_chrome,
+                                    logical_height,
+                                    self.sidebar_scroll_y,
+                                    self.sidebar_scroll_follow_active,
+                                )
+                                .hit(logical_mx, logical_my)
+                                .and_then(|row| row.tab_id)
+                                .filter(|&id| browser.tab(id).is_some_and(|t| !t.pinned))
                         } else if !browser.profile.data.settings.vertical_tabs {
                             let tab_layout = horizontal_tab_layout(
                                 browser.tabs.len(),
@@ -1316,7 +1357,9 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                                 self.tab_scroll_follow_active,
                             );
                             tab_drag::hit_test_tab_slots(logical_mx, logical_my, &tab_layout.slots)
-                                .and_then(|idx| browser.tabs.get(idx).map(|t| t.id))
+                                .and_then(|idx| browser.tabs.get(idx))
+                                .filter(|t| !t.pinned)
+                                .map(|t| t.id)
                         } else {
                             None
                         }
@@ -1359,7 +1402,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                         }
                         return;
                     }
-                    let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, ext_count) = {
+                    let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count) = {
                         let browser = self.lock_browser();
                         (
                             browser.tabs.len(),
@@ -1382,6 +1425,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                             browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
                             browser.active_tab_id(),
                             browser.tabs.iter().map(|t| t.audible || t.muted).collect::<Vec<_>>(),
+                            browser.tabs.iter().map(|t| t.pinned).collect::<Vec<_>>(),
                             browser.profile.data.extensions.iter().filter(|e| e.enabled).take(MAX_TOOLBAR_EXTENSIONS).count(),
                         )
                     };
@@ -1418,12 +1462,21 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                             self.create_tab(&url);
                             return;
                         }
-                        let list = self.tab_groups.sidebar(&tab_ids, active_tab_id, sidebar_w, layout.top_chrome_height, logical_height, self.sidebar_scroll_y);
+                        let list = self.tab_groups.sidebar_with_options(
+                            &tab_ids,
+                            active_tab_id,
+                            sidebar_w,
+                            layout.top_chrome_height,
+                            logical_height,
+                            self.sidebar_scroll_y,
+                            self.sidebar_scroll_follow_active,
+                        );
                         if let Some(row) = list.hit(logical_mx, logical_my) {
                             if let Some(gid) = row.header {
                                 self.toggle_group(gid);
                             } else if let (Some(id), Some(index)) = (row.tab_id, row.index) {
-                                if row.close_hit(logical_mx, logical_my) {
+                                let is_pinned = tab_pinned_flags.get(index).copied().unwrap_or(false);
+                                if row.close_hit_if_closable(logical_mx, logical_my, is_pinned) {
                                     self.close_tab(id);
                                 } else if tab_audio_flags[index] && row.mute_hit(logical_mx, logical_my) {
                                     self.toggle_tab_mute(id);
@@ -1496,6 +1549,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                             false,
                         )
                     });
+                    hit = filter_pinned_close_hit(hit, &tab_pinned_flags);
                     if vertical_tabs
                         && matches!(
                             hit,
@@ -2848,68 +2902,114 @@ impl BrowserApp {
             chrome.active_tab_index,
             logical_width,
             self.tab_scroll_first,
-            self.tab_scroll_follow_active,
+            false,
         );
         let top = self.top_chrome_height();
         let width = self.current_sidebar_width();
         let tabs = if chrome.vertical_tabs {
-            let mut vtabs = Vec::new();
-            let ids: Vec<_> = chrome.tabs.iter().map(|t| t.id).collect();
-            let list = self.tab_groups.sidebar(&ids, ids.get(chrome.active_tab_index).copied(), width, top, logical_height, self.sidebar_scroll_y);
-            for row in list.rows {
-                let s = row.slot;
-                let y = s.y.max(top + 42.0);
-                let bounds = (s.x as f64, y as f64, s.w as f64, ((s.y + s.h).min(logical_height) - y).max(0.0) as f64);
-                if let Some(g) = row.header.and_then(|id| self.tab_groups.group(id)) {
-                    vtabs.push(crate::a11y::A11yTabSnapshot { id: g.id, is_group: true, title: g.title.clone(), selected: !g.collapsed, bounds });
-                } else if let Some(i) = row.index {
-                    let t = &chrome.tabs[i];
-                    vtabs.push(crate::a11y::A11yTabSnapshot { id: t.id, is_group: false, title: t.title.clone(), selected: i == chrome.active_tab_index, bounds });
-                }
-            }
-            vtabs
+            build_vertical_a11y_tabs(
+                &chrome.tabs,
+                chrome.active_tab_index,
+                &self.tab_groups,
+                width,
+                top,
+                logical_height,
+                self.sidebar_scroll_y,
+            )
         } else {
             build_horizontal_a11y_tabs(&chrome.tabs, chrome.active_tab_index, &tab_layout)
         };
-        let snapshot = crate::a11y::ChromeA11ySnapshot {
-            scale: self.scale_factor,
-            menu_focused: self.menu_focused,
-            window_title: if self.last_window_title.is_empty() {
-                "OxiBrowser".to_string()
-            } else {
-                self.last_window_title.clone()
+        let tab_scroll = build_horizontal_a11y_scroll_controls(chrome.vertical_tabs, &tab_layout);
+        let next_state = crate::a11y::ChromeA11yState {
+            snapshot: crate::a11y::ChromeA11ySnapshot {
+                scale: self.scale_factor,
+                menu_focused: self.menu_focused,
+                window_title: if self.last_window_title.is_empty() {
+                    "OxiBrowser".to_string()
+                } else {
+                    self.last_window_title.clone()
+                },
+                url_value: if chrome.url_bar_focused { chrome.url_bar_text.clone() } else { chrome.url.clone() },
+                url_focused: chrome.url_bar_focused,
+                url_bounds: (url_x, toolbar_y + 7.0, url_right - url_x, 32.0),
+                tabs,
+                back_bounds: (12.0, toolbar_y + 8.0, 30.0, 30.0),
+                forward_bounds: (48.0, toolbar_y + 8.0, 30.0, 30.0),
+                reload_bounds: (84.0, toolbar_y + 8.0, 30.0, 30.0),
+                home_bounds: (120.0, toolbar_y + 8.0, 30.0, 30.0),
+                new_tab_bounds: if chrome.vertical_tabs { (6.0, (top + 6.0) as f64, (width - 12.0).max(0.0) as f64, 30.0) } else { (
+                    tab_layout.plus_x as f64,
+                    8.0,
+                    tab_drag::NEW_TAB_BTN_SIZE as f64,
+                    tab_drag::NEW_TAB_BTN_SIZE as f64,
+                ) },
+                menu_bounds: (lw - 42.0, toolbar_y + 8.0, 30.0, 30.0),
+                tablist_bounds: if chrome.vertical_tabs {
+                    (0.0, (top + 42.0) as f64, width as f64, (logical_height - top - 42.0).max(0.0) as f64)
+                } else {
+                    (
+                        tab_layout.viewport_left as f64,
+                        0.0,
+                        (tab_layout.viewport_right - tab_layout.viewport_left).max(0.0) as f64,
+                        toolbar_y,
+                    )
+                },
             },
-            url_value: if chrome.url_bar_focused { chrome.url_bar_text.clone() } else { chrome.url.clone() },
-            url_focused: chrome.url_bar_focused,
-            url_bounds: (url_x, toolbar_y + 7.0, url_right - url_x, 32.0),
-            tabs,
-            back_bounds: (12.0, toolbar_y + 8.0, 30.0, 30.0),
-            forward_bounds: (48.0, toolbar_y + 8.0, 30.0, 30.0),
-            reload_bounds: (84.0, toolbar_y + 8.0, 30.0, 30.0),
-            home_bounds: (120.0, toolbar_y + 8.0, 30.0, 30.0),
-            new_tab_bounds: if chrome.vertical_tabs { (6.0, (top + 6.0) as f64, (width - 12.0) as f64, 30.0) } else { (
-                tab_layout.plus_x as f64,
-                8.0,
-                tab_drag::NEW_TAB_BTN_SIZE as f64,
-                tab_drag::NEW_TAB_BTN_SIZE as f64,
-            ) },
-            menu_bounds: (lw - 42.0, toolbar_y + 8.0, 30.0, 30.0),
-            tablist_bounds: if chrome.vertical_tabs {
-                (0.0, (top + 42.0) as f64, width as f64, (logical_height - top - 42.0) as f64)
-            } else {
-                (
-                    tab_layout.viewport_left as f64,
-                    0.0,
-                    (tab_layout.viewport_right - tab_layout.viewport_left).max(0.0) as f64,
-                    toolbar_y,
-                )
-            },
+            tab_scroll,
         };
-        if let Ok(mut guard) = self.a11y_snapshot.lock() {
-            *guard = snapshot.clone();
+        let changed = {
+            let mut guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            if should_publish_a11y_state(&guard, &next_state) {
+                *guard = next_state.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            if let Some(ref mut adapter) = self.a11y_adapter {
+                adapter.update_if_active(|| {
+                    crate::a11y::build_chrome_a11y_tree_with_scroll(
+                        &next_state.snapshot,
+                        &next_state.tab_scroll,
+                    )
+                });
+            }
         }
-        if let Some(ref mut adapter) = self.a11y_adapter {
-            adapter.update_if_active(|| crate::a11y::build_chrome_a11y_tree(&snapshot));
+    }
+
+    fn scroll_horizontal_tabs(&mut self, delta_steps: isize) {
+        let (tab_count, active_idx, vertical_tabs) = {
+            let browser = self.lock_browser();
+            (
+                browser.tabs.len(),
+                browser.active_tab,
+                browser.profile.data.settings.vertical_tabs,
+            )
+        };
+        if vertical_tabs {
+            return;
+        }
+        let logical_width = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+            .unwrap_or(self.window_width);
+        let tab_layout = horizontal_tab_layout(
+            tab_count,
+            active_idx,
+            logical_width,
+            self.tab_scroll_first,
+            false,
+        );
+        if !tab_layout.overflow {
+            return;
+        }
+        let next = tab_layout.scrolled_first(delta_steps);
+        if next != self.tab_scroll_first {
+            self.tab_scroll_first = next;
+            self.tab_scroll_follow_active = false;
+            self.request_redraw();
         }
     }
 
@@ -3001,6 +3101,7 @@ impl BrowserApp {
             self.hovered_tab_index = None;
             self.hovered_close_tab = None;
             self.hovered_new_tab = false;
+            self.sidebar_scroll_follow_active = true;
         } else {
             self.hovered_vertical_tab = None;
             self.hovered_vertical_close = None;
@@ -3054,6 +3155,7 @@ impl BrowserApp {
             self.tab_drag = None;
             self.last_tab_drag_scroll = None;
             self.tab_scroll_follow_active = true;
+            self.sidebar_scroll_follow_active = true;
             self.menu_needs_redraw = self.menu_open;
             self.sync_nchittest_geometry();
             self.request_redraw();
@@ -5283,6 +5385,7 @@ impl BrowserApp {
         }
         self.sync_webviews();
         self.tab_scroll_follow_active = true;
+        self.sidebar_scroll_follow_active = true;
         self.refresh_autofill_banner_force();
         self.request_redraw();
     }
@@ -5295,13 +5398,15 @@ impl BrowserApp {
         }
         self.sync_webviews();
         self.tab_scroll_follow_active = true;
+        self.sidebar_scroll_follow_active = true;
         self.refresh_autofill_banner_force();
         self.request_redraw();
     }
 
     fn close_tab(&mut self, tab_id: u32) {
-        let (closed, was_incognito) = {
+        let (closed, was_incognito, active_changed) = {
             let mut browser = self.lock_browser();
+            let prev_active = browser.active_tab_id();
             let incog = browser
                 .tab(tab_id)
                 .map(|t| t.incognito)
@@ -5315,7 +5420,7 @@ impl BrowserApp {
                 }
                 browser.autofill.clear_tab(tab_id);
             }
-            (did_close, incog)
+            (did_close, incog, browser.active_tab_id() != prev_active)
         };
         if !closed {
             self.request_redraw();
@@ -5330,6 +5435,9 @@ impl BrowserApp {
         self.tab_last_active.remove(&tab_id);
         self.sync_webviews();
         self.tab_scroll_follow_active = true;
+        if active_changed {
+            self.sidebar_scroll_follow_active = true;
+        }
         self.dismissed_unlock_banners.retain(|(id, _)| *id != tab_id);
         self.last_banner_check_key = None;
         self.refresh_autofill_banner_force();
@@ -5344,6 +5452,7 @@ impl BrowserApp {
         if reopened.is_some() {
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
+            self.sidebar_scroll_follow_active = true;
             self.refresh_autofill_banner_force();
             self.request_redraw();
         }
@@ -5357,6 +5466,7 @@ impl BrowserApp {
         if switched {
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
+            self.sidebar_scroll_follow_active = true;
             self.refresh_autofill_banner_force();
             self.request_redraw();
         }
@@ -5380,6 +5490,7 @@ impl BrowserApp {
         if prev.is_some() {
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
+            self.sidebar_scroll_follow_active = true;
             self.refresh_autofill_banner_force();
             self.request_redraw();
         }
@@ -5401,6 +5512,7 @@ impl BrowserApp {
             drop(browser);
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
+            self.sidebar_scroll_follow_active = true;
             self.request_redraw();
         }
     }
@@ -5411,6 +5523,7 @@ impl BrowserApp {
             drop(browser);
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
+            self.sidebar_scroll_follow_active = true;
             self.refresh_autofill_banner_force();
             self.request_redraw();
         }
@@ -5982,12 +6095,14 @@ impl BrowserApp {
                 "move-tab-left" => {
                     if self.lock_browser().move_active_tab_by(-1) {
                         self.tab_scroll_follow_active = true;
+                        self.sidebar_scroll_follow_active = true;
                         self.request_redraw();
                     }
                 }
                 "move-tab-right" => {
                     if self.lock_browser().move_active_tab_by(1) {
                         self.tab_scroll_follow_active = true;
+                        self.sidebar_scroll_follow_active = true;
                         self.request_redraw();
                     }
                 }
@@ -6133,6 +6248,7 @@ impl BrowserApp {
         if opened > 0 {
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
+            self.sidebar_scroll_follow_active = true;
             self.refresh_autofill_banner_force();
             self.request_redraw();
         }
@@ -6458,6 +6574,7 @@ impl BrowserApp {
                     NonZeroU32::new(size.height).unwrap(),
                 );
             }
+            self.needs_full_blit = true;
             self.sync_nchittest_geometry();
             self.update_webview_bounds();
             self.request_redraw();
@@ -6475,6 +6592,7 @@ impl BrowserApp {
         let top_chrome = self.top_chrome_height();
         if sidebar_w > 40.0 && logical_mx < sidebar_w && logical_my >= top_chrome {
             self.sidebar_scroll_y = (self.sidebar_scroll_y - scroll_delta).max(0.0);
+            self.sidebar_scroll_follow_active = false;
             self.request_redraw();
             return;
         }
@@ -6608,7 +6726,6 @@ impl BrowserApp {
         let has_active_webview = self.active_webview().is_some();
         let active_tab_id = self.lock_browser().active_tab_id();
         let has_page_pixmap = page_pixmap.is_some();
-        let chrome_px = (top_chrome * scale).ceil() as usize;
 
         let now = Instant::now();
         let dt = self
@@ -6633,8 +6750,23 @@ impl BrowserApp {
         let logical_height = height as f32 / scale;
         if chrome.vertical_tabs {
             let ids: Vec<_> = chrome.tabs.iter().map(|t| t.id).collect();
-            self.sidebar_scroll_y = self.tab_groups.sidebar(&ids, active_tab_id, sidebar_w,
-                top_chrome, logical_height, self.sidebar_scroll_y).scroll;
+            let follow = self.sidebar_scroll_follow_active;
+            let content_h = (logical_height - (top_chrome + 42.0)).max(0.0);
+            self.sidebar_scroll_y = self
+                .tab_groups
+                .sidebar_with_options(
+                    &ids,
+                    active_tab_id,
+                    sidebar_w,
+                    top_chrome,
+                    logical_height,
+                    self.sidebar_scroll_y,
+                    follow,
+                )
+                .scroll;
+            if follow && !self.fullscreen.is_active() && content_h > 0.0 {
+                self.sidebar_scroll_follow_active = false;
+            }
         }
         let page_area_top = (top_chrome * scale) as u32;
 
@@ -6847,22 +6979,60 @@ impl BrowserApp {
             }
         }
 
-        let needs_full_blit = sidebar_w > 1.0 || self.split_view.active;
-        // softbuffer: draw to screen
+        let is_wv_visible = |id: u32| {
+            self.webviews.contains_key(&id)
+                && self
+                    .webview_states
+                    .get(&id)
+                    .is_some_and(|s| s.visible == Some(true))
+        };
+        let mut covered_webviews: Vec<(f32, f32, f32, f32)> = Vec::new();
+        if has_active_webview && !has_page_pixmap && !self.fullscreen.is_active() {
+            if let Some((lrect, rrect, _)) = self.split_view.compute_split_bounds(
+                logical_width,
+                logical_height,
+                top_chrome,
+                sidebar_w,
+            ) {
+                if self.split_view.left_tab_id.is_some_and(is_wv_visible) {
+                    covered_webviews.push(lrect);
+                }
+                if self.split_view.right_tab_id.is_some_and(is_wv_visible) {
+                    covered_webviews.push(rrect);
+                }
+            } else if active_tab_id.is_some_and(is_wv_visible) {
+                let w = logical_width - sidebar_w;
+                let h = logical_height - top_chrome;
+                if w > 0.0 && h > 0.0 {
+                    covered_webviews.push((sidebar_w, top_chrome, w, h));
+                }
+            }
+        }
+        // softbuffer: draw only non-WebView regions unless full/resize/custom-renderer fallback is required
         if let Some(ref mut surface) = self.surface {
             if let Ok(mut buffer) = surface.buffer_mut() {
                 let buf_w = buffer.width().get() as usize;
                 let buf_h = buffer.height().get() as usize;
-                let max_rows = buf_h.min(height as usize);
-                let rows_to_blit = if self.fullscreen.is_active() && has_active_webview {
-                    0
-                } else if has_active_webview && !has_page_pixmap && !needs_full_blit {
-                    max_rows.min(chrome_px)
-                } else {
-                    max_rows
-                };
-                blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, buf_w, rows_to_blit);
-                let _ = buffer.present();
+                let copy_w = buf_w.min(width as usize);
+                let copy_h = buf_h.min(height as usize);
+                let size_mismatch = buf_w != width as usize || buf_h != height as usize;
+                let blit_rects = compute_render_blit_rects(
+                    copy_w,
+                    copy_h,
+                    scale,
+                    self.fullscreen.is_active(),
+                    has_active_webview,
+                    has_page_pixmap,
+                    self.needs_full_blit || size_mismatch,
+                    &covered_webviews,
+                );
+                blit_pixmap_rects_to_xrgb(pixmap, &mut buffer, buf_w, &blit_rects);
+                if buffer.present().is_ok()
+                    && !size_mismatch
+                    && !(self.fullscreen.is_active() && has_active_webview)
+                {
+                    self.needs_full_blit = false;
+                }
             }
         }
         self.sync_a11y_tree(&chrome, logical_width, logical_height);
@@ -7044,6 +7214,143 @@ pub(crate) fn blit_pixmap_rows_to_xrgb(src: &Pixmap, dst: &mut [u32], dst_w: usi
         for (px, out) in src_row.chunks_exact(4).zip(dst_row.iter_mut()) {
             *out = u32::from(px[2]) | (u32::from(px[1]) << 8) | (u32::from(px[0]) << 16);
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlitRect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+pub(crate) fn subtract_blit_holes(width: usize, height: usize, holes: &[BlitRect]) -> Vec<BlitRect> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let mut remaining = vec![BlitRect { x: 0, y: 0, w: width, h: height }];
+    for hole in holes {
+        if hole.w == 0 || hole.h == 0 {
+            continue;
+        }
+        let hx0 = hole.x.min(width);
+        let hy0 = hole.y.min(height);
+        let hx1 = hole.x.saturating_add(hole.w).min(width);
+        let hy1 = hole.y.saturating_add(hole.h).min(height);
+        if hx1 <= hx0 || hy1 <= hy0 {
+            continue;
+        }
+        let mut next = Vec::with_capacity(remaining.len().saturating_add(3));
+        for r in remaining {
+            let rx1 = r.x.saturating_add(r.w);
+            let ry1 = r.y.saturating_add(r.h);
+            let ix0 = r.x.max(hx0);
+            let iy0 = r.y.max(hy0);
+            let ix1 = rx1.min(hx1);
+            let iy1 = ry1.min(hy1);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                next.push(r);
+                continue;
+            }
+            if iy0 > r.y {
+                next.push(BlitRect { x: r.x, y: r.y, w: r.w, h: iy0 - r.y });
+            }
+            if ry1 > iy1 {
+                next.push(BlitRect { x: r.x, y: iy1, w: r.w, h: ry1 - iy1 });
+            }
+            if ix0 > r.x {
+                next.push(BlitRect { x: r.x, y: iy0, w: ix0 - r.x, h: iy1 - iy0 });
+            }
+            if rx1 > ix1 {
+                next.push(BlitRect { x: ix1, y: iy0, w: rx1 - ix1, h: iy1 - iy0 });
+            }
+        }
+        remaining = next;
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    remaining
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_render_blit_rects(
+    phys_w: usize,
+    phys_h: usize,
+    scale: f32,
+    fullscreen: bool,
+    has_active_webview: bool,
+    has_page_pixmap: bool,
+    force_full_blit: bool,
+    covered_logical_webviews: &[(f32, f32, f32, f32)],
+) -> Vec<BlitRect> {
+    if phys_w == 0 || phys_h == 0 || (fullscreen && has_active_webview) {
+        return Vec::new();
+    }
+    if has_page_pixmap
+        || !has_active_webview
+        || force_full_blit
+        || !scale.is_finite()
+        || scale <= 0.0
+        || covered_logical_webviews.is_empty()
+    {
+        return vec![BlitRect { x: 0, y: 0, w: phys_w, h: phys_h }];
+    }
+    // WebView dikdörtgenlerini içe doğru yuvarlayarak kesirli DPI sınırlarındaki 1 px boşlukları koru.
+    let mut holes = Vec::with_capacity(covered_logical_webviews.len());
+    for &(lx, ly, lw, lh) in covered_logical_webviews {
+        if !lx.is_finite() || !ly.is_finite() || !lw.is_finite() || !lh.is_finite() || lw <= 0.0 || lh <= 0.0 {
+            continue;
+        }
+        let x0 = (lx.max(0.0) * scale).ceil().max(0.0) as usize;
+        let y0 = (ly.max(0.0) * scale).ceil().max(0.0) as usize;
+        let x1 = (((lx + lw).max(0.0) * scale).floor().max(0.0) as usize).min(phys_w);
+        let y1 = (((ly + lh).max(0.0) * scale).floor().max(0.0) as usize).min(phys_h);
+        if x1 > x0 && y1 > y0 {
+            holes.push(BlitRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+        }
+    }
+    if holes.is_empty() {
+        return vec![BlitRect { x: 0, y: 0, w: phys_w, h: phys_h }];
+    }
+    subtract_blit_holes(phys_w, phys_h, &holes)
+}
+
+pub(crate) fn blit_pixmap_rect_to_xrgb(src: &Pixmap, dst: &mut [u32], dst_w: usize, rect: BlitRect) {
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    if dst_w == 0 || src_w == 0 || src_h == 0 || rect.w == 0 || rect.h == 0 {
+        return;
+    }
+    let max_w = src_w.min(dst_w);
+    let x0 = rect.x.min(max_w);
+    let x1 = rect.x.saturating_add(rect.w).min(max_w);
+    let y0 = rect.y.min(src_h);
+    let y1 = rect.y.saturating_add(rect.h).min(src_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let src_data = src.data();
+    let src_stride = src_w * 4;
+    let copy_w = x1 - x0;
+    for y in y0..y1 {
+        let dst_start = y.saturating_mul(dst_w).saturating_add(x0);
+        if dst_start.saturating_add(copy_w) > dst.len() {
+            break;
+        }
+        let src_start = y * src_stride + x0 * 4;
+        let src_row = &src_data[src_start..src_start + copy_w * 4];
+        let dst_row = &mut dst[dst_start..dst_start + copy_w];
+        for (px, out) in src_row.chunks_exact(4).zip(dst_row.iter_mut()) {
+            *out = u32::from(px[2]) | (u32::from(px[1]) << 8) | (u32::from(px[0]) << 16);
+        }
+    }
+}
+
+pub(crate) fn blit_pixmap_rects_to_xrgb(src: &Pixmap, dst: &mut [u32], dst_w: usize, rects: &[BlitRect]) {
+    for &rect in rects {
+        blit_pixmap_rect_to_xrgb(src, dst, dst_w, rect);
     }
 }
 
@@ -8031,6 +8338,103 @@ fn build_horizontal_a11y_tabs(
     out
 }
 
+fn build_vertical_a11y_tabs(
+    tabs: &[TabInfo],
+    active_tab_index: usize,
+    tab_groups: &TabGroupRegistry,
+    sidebar_w: f32,
+    top_chrome: f32,
+    logical_height: f32,
+    scroll_y: f32,
+) -> Vec<crate::a11y::A11yTabSnapshot> {
+    let ids: Vec<u32> = tabs.iter().map(|t| t.id).collect();
+    let active_id = ids.get(active_tab_index).copied();
+    let entries = tab_groups.sidebar_entries(&ids, active_id);
+    let list_top = top_chrome + 42.0;
+    let list_bottom = logical_height.max(list_top);
+    let content_h = (list_bottom - list_top).max(0.0);
+    let pad_x = 6.0_f32;
+    let slot_w = (sidebar_w - pad_x * 2.0).max(0.0);
+    let safe_scroll = TabGroupRegistry::resolve_sidebar_scroll(&entries, active_id, content_h, scroll_y, false);
+    let row_h = crate::tab_groups::VERTICAL_TAB_HEIGHT;
+
+    let mut out = Vec::with_capacity(entries.len());
+    for (entry_idx, entry) in entries.iter().enumerate() {
+        let row_y = list_top + entry_idx as f32 * row_h - safe_scroll;
+        let bounds = if row_y + row_h <= list_top {
+            (pad_x as f64, list_top as f64, slot_w as f64, 0.0)
+        } else if row_y >= list_bottom {
+            (pad_x as f64, list_bottom as f64, slot_w as f64, 0.0)
+        } else {
+            let clamped_top = row_y.max(list_top);
+            let clamped_bottom = (row_y + row_h).min(list_bottom);
+            (
+                pad_x as f64,
+                clamped_top as f64,
+                slot_w as f64,
+                (clamped_bottom - clamped_top).max(0.0) as f64,
+            )
+        };
+        if let Some(group) = entry.header.and_then(|id| tab_groups.group(id)) {
+            out.push(crate::a11y::A11yTabSnapshot {
+                id: group.id,
+                is_group: true,
+                title: group.title.clone(),
+                selected: !group.collapsed,
+                bounds,
+            });
+        } else if let Some(idx) = entry.index {
+            if let Some(tab) = tabs.get(idx) {
+                out.push(crate::a11y::A11yTabSnapshot {
+                    id: tab.id,
+                    is_group: false,
+                    title: tab.title.clone(),
+                    selected: idx == active_tab_index,
+                    bounds,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn build_horizontal_a11y_scroll_controls(
+    vertical_tabs: bool,
+    tab_layout: &tab_drag::TabStripLayout,
+) -> crate::a11y::A11yTabScrollControls {
+    if vertical_tabs || !tab_layout.overflow {
+        return crate::a11y::A11yTabScrollControls::default();
+    }
+    crate::a11y::A11yTabScrollControls {
+        left: tab_layout
+            .scroll_left_btn
+            .map(|(x, y, w, h)| crate::a11y::A11yTabScrollButton {
+                bounds: (x as f64, y as f64, w as f64, h as f64),
+                enabled: tab_layout.can_scroll_left(),
+            }),
+        right: tab_layout
+            .scroll_right_btn
+            .map(|(x, y, w, h)| crate::a11y::A11yTabScrollButton {
+                bounds: (x as f64, y as f64, w as f64, h as f64),
+                enabled: tab_layout.can_scroll_right(),
+            }),
+    }
+}
+
+fn should_publish_a11y_state(
+    previous: &crate::a11y::ChromeA11yState,
+    next: &crate::a11y::ChromeA11yState,
+) -> bool {
+    previous != next
+}
+
+fn filter_pinned_close_hit(hit: Option<ChromeHit>, pinned_flags: &[bool]) -> Option<ChromeHit> {
+    match hit {
+        Some(ChromeHit::CloseTab(idx)) if pinned_flags.get(idx).copied().unwrap_or(false) => None,
+        other => other,
+    }
+}
+
 fn draw_tab_chevron(
     pixmap: &mut Pixmap,
     x: f32,
@@ -8717,21 +9121,33 @@ fn draw_vertical_sidebar(
 
         let close_x = (slot.close_x - 8.0) * scale;
         let close_y = (slot.close_y - 8.0) * scale;
-        if hovered_close == Some(tab_idx) {
-            fill_rounded_rect(pixmap, close_x, close_y, 16.0 * scale, 16.0 * scale, 8.0 * scale, palette.btn_hover_bg);
-        }
-        icons::draw_icon(
-            pixmap,
-            "close",
-            close_x + 2.0 * scale,
-            close_y + 2.0 * scale,
-            12.0 * scale,
+        if tab_info.pinned {
+            fill_rounded_rect(
+                pixmap,
+                close_x + 5.0 * scale,
+                close_y + 5.0 * scale,
+                6.0 * scale,
+                6.0 * scale,
+                3.0 * scale,
+                palette.accent,
+            );
+        } else {
             if hovered_close == Some(tab_idx) {
-                palette.text_primary
-            } else {
-                palette.icon_muted
-            },
-        );
+                fill_rounded_rect(pixmap, close_x, close_y, 16.0 * scale, 16.0 * scale, 8.0 * scale, palette.btn_hover_bg);
+            }
+            icons::draw_icon(
+                pixmap,
+                "close",
+                close_x + 2.0 * scale,
+                close_y + 2.0 * scale,
+                12.0 * scale,
+                if hovered_close == Some(tab_idx) {
+                    palette.text_primary
+                } else {
+                    palette.icon_muted
+                },
+            );
+        }
     }
     crate::render::fill_solid_rect(pixmap, sx, sy, sw - scale, 42.0 * scale, palette.tab_strip_bg);
     // New tab button inside sidebar
@@ -10438,5 +10854,264 @@ mod tests {
         assert!(pixmap.pixel((lx + lw * 0.5) as u32, (ly + lh * 0.5) as u32).unwrap().alpha() > 0);
         assert_eq!(vertical_tabs_target_width(true), VERTICAL_SIDEBAR_WIDTH);
         assert_eq!(vertical_tabs_target_width(false), 0.0);
+    }
+
+    #[test]
+    fn vertical_a11y_tabs_include_offscreen_and_groups_and_scroll_controls_follow_overflow() {
+        let tabs: Vec<TabInfo> = (0..50)
+            .map(|i| TabInfo {
+                id: (i + 1) as u32,
+                title: format!("Dikey {i}"),
+                host: "example.com".to_string(),
+                loading: false,
+                incognito: false,
+                pinned: i == 0,
+                audible: false,
+                muted: false,
+            })
+            .collect();
+        let mut groups = TabGroupRegistry::default();
+        let gid = groups.create_group("Grup", TabGroupColor::Blue);
+        for id in 1..=5 {
+            groups.assign_tab(id, gid);
+        }
+        let vtabs = build_vertical_a11y_tabs(&tabs, 49, &groups, VERTICAL_SIDEBAR_WIDTH, 86.0, 500.0, 9999.0);
+        assert_eq!(vtabs.len(), 51); // 1 grup başlığı + 50 sekme (ekran dışı dahil)
+        assert_eq!(vtabs[0].is_group, true);
+        assert_eq!(vtabs[1].id, 1);
+        assert_eq!(vtabs[1].bounds.3, 0.0); // ekran üstünde sıfır yükseklikle erişilebilir
+        assert_eq!(vtabs[50].id, 50);
+        assert!(vtabs[50].selected && vtabs[50].bounds.3 > 0.0);
+
+        let tree = crate::a11y::build_chrome_a11y_tree(&crate::a11y::ChromeA11ySnapshot {
+            scale: 1.0,
+            menu_focused: false,
+            window_title: "OxiBrowser".to_string(),
+            url_value: "https://example.com".to_string(),
+            url_focused: false,
+            url_bounds: (194.0, 47.0, 600.0, 32.0),
+            tabs: vtabs.clone(),
+            back_bounds: (12.0, 48.0, 30.0, 30.0),
+            forward_bounds: (48.0, 48.0, 30.0, 30.0),
+            reload_bounds: (84.0, 48.0, 30.0, 30.0),
+            home_bounds: (120.0, 48.0, 30.0, 30.0),
+            new_tab_bounds: (6.0, 92.0, 208.0, 30.0),
+            menu_bounds: (1158.0, 48.0, 30.0, 30.0),
+            tablist_bounds: (0.0, 128.0, 220.0, 372.0),
+        });
+        let offscreen_node = &tree
+            .nodes
+            .iter()
+            .find(|(id, _)| id.0 == crate::a11y::TAB_ID_BASE + 1)
+            .unwrap()
+            .1;
+        assert!(offscreen_node.supports_action(accesskit::Action::Click));
+        assert!(offscreen_node.supports_action(accesskit::Action::Focus));
+
+        let overflow_layout = horizontal_tab_layout(20, 19, 900.0, 0, true);
+        let controls = build_horizontal_a11y_scroll_controls(false, &overflow_layout);
+        assert!(controls.left.is_some_and(|b| b.enabled));
+        assert!(controls.right.is_some_and(|b| !b.enabled));
+        let disabled_in_vertical = build_horizontal_a11y_scroll_controls(true, &overflow_layout);
+        assert!(disabled_in_vertical.left.is_none() && disabled_in_vertical.right.is_none());
+
+        let s1 = crate::a11y::ChromeA11yState {
+            snapshot: crate::a11y::ChromeA11ySnapshot {
+                scale: 1.0,
+                menu_focused: false,
+                window_title: "OxiBrowser".to_string(),
+                url_value: "https://example.com".to_string(),
+                url_focused: false,
+                url_bounds: (194.0, 47.0, 600.0, 32.0),
+                tabs: vtabs,
+                back_bounds: (12.0, 48.0, 30.0, 30.0),
+                forward_bounds: (48.0, 48.0, 30.0, 30.0),
+                reload_bounds: (84.0, 48.0, 30.0, 30.0),
+                home_bounds: (120.0, 48.0, 30.0, 30.0),
+                new_tab_bounds: (6.0, 92.0, 208.0, 30.0),
+                menu_bounds: (1158.0, 48.0, 30.0, 30.0),
+                tablist_bounds: (0.0, 128.0, 220.0, 372.0),
+            },
+            tab_scroll: controls,
+        };
+        assert!(!should_publish_a11y_state(&s1, &s1.clone()));
+        let mut s2 = s1.clone();
+        s2.tab_scroll.right.as_mut().unwrap().enabled = true;
+        assert!(should_publish_a11y_state(&s1, &s2));
+    }
+
+    #[test]
+    fn pinned_tab_close_is_blocked_horizontally_and_not_drawn_vertically() {
+        assert_eq!(filter_pinned_close_hit(Some(ChromeHit::CloseTab(0)), &[true, false]), None);
+        assert_eq!(
+            filter_pinned_close_hit(Some(ChromeHit::CloseTab(1)), &[true, false]),
+            Some(ChromeHit::CloseTab(1))
+        );
+        assert_eq!(
+            filter_pinned_close_hit(Some(ChromeHit::NewTab), &[true]),
+            Some(ChromeHit::NewTab)
+        );
+
+        let chrome = ChromeSnapshot {
+            title: "OxiBrowser".to_string(),
+            url: "https://example.com".to_string(),
+            url_bar_text: String::new(),
+            url_bar_focused: false,
+            url_selection: None,
+            url_cursor_char: 0,
+            can_back: false,
+            can_forward: false,
+            loading: false,
+            zoom_percent: DEFAULT_ZOOM_PERCENT,
+            bookmarked: false,
+            tabs: vec![
+                TabInfo {
+                    id: 1,
+                    title: "Sabit".to_string(),
+                    host: "example.com".to_string(),
+                    loading: false,
+                    incognito: false,
+                    pinned: true,
+                    audible: false,
+                    muted: false,
+                },
+                TabInfo {
+                    id: 2,
+                    title: "Normal".to_string(),
+                    host: "example.com".to_string(),
+                    loading: false,
+                    incognito: false,
+                    pinned: false,
+                    audible: false,
+                    muted: false,
+                },
+            ],
+            active_tab_index: 1,
+            incognito: false,
+            user_display_name: "Kullanıcı".to_string(),
+            user_avatar_color: 0x4285F4,
+            user_signed_in: false,
+            vault_state: crate::vault_locker::VaultLockState::Uninitialized,
+            bookmarks_bar_open: false,
+            bookmarks: Vec::new(),
+            toolbar_extensions: Vec::new(),
+            is_maximized: false,
+            theme_mode: crate::theme::ThemeMode::Light,
+            vertical_tabs: true,
+            split_view_active: false,
+            active_download_count: 0,
+            has_downloads: false,
+        };
+        let palette = ThemePalette::light();
+        let groups = TabGroupRegistry::default();
+        let list = groups.sidebar(&[1, 2], Some(2), VERTICAL_SIDEBAR_WIDTH, 86.0, 400.0, 0.0);
+        let pinned_slot = list.rows[0].slot;
+        let normal_slot = list.rows[1].slot;
+        let mut pixmap = Pixmap::new(VERTICAL_SIDEBAR_WIDTH as u32, 400).unwrap();
+        let empty_icons = vec![None; 2];
+        draw_vertical_sidebar(
+            &mut pixmap,
+            &chrome,
+            &empty_icons,
+            &groups,
+            Some(2),
+            VERTICAL_SIDEBAR_WIDTH,
+            86.0,
+            400.0,
+            0.0,
+            Some(0),
+            Some(0),
+            None,
+            1.0,
+            &palette,
+        );
+        // Sabit sekmede merkezde accent noktası çizilir, köşede X çizgisi bulunmaz.
+        let p_center = pixmap.pixel(pinned_slot.close_x as u32, pinned_slot.close_y as u32).unwrap();
+        let accent = palette.accent;
+        assert_eq!(p_center.red(), (accent.r * 255.0).round() as u8);
+        assert_eq!(p_center.blue(), (accent.b * 255.0).round() as u8);
+        let hover_bg = palette.inactive_tab_hover;
+        for d in [-5.0_f32, -4.0, 4.0, 5.0] {
+            for (ox, oy) in [(d, d), (d, -d)] {
+                let px = pixmap
+                    .pixel((pinned_slot.close_x + ox) as u32, (pinned_slot.close_y + oy) as u32)
+                    .unwrap();
+                assert_eq!(px.red(), (hover_bg.r * 255.0).round() as u8);
+                assert_eq!(px.green(), (hover_bg.g * 255.0).round() as u8);
+                assert_eq!(px.blue(), (hover_bg.b * 255.0).round() as u8);
+            }
+        }
+        // Normal sekmede X ikonu merkezden uzak köşelerde çizilir (en az bir opak ikon pikseli farklıdır).
+        let n_corner_diff = (-5..=5).any(|dx| {
+            let px = pixmap
+                .pixel((normal_slot.close_x + dx as f32) as u32, (normal_slot.close_y + dx as f32) as u32)
+                .unwrap();
+            let bg = palette.active_tab_bg;
+            px.red() != (bg.r * 255.0).round() as u8
+                || px.green() != (bg.g * 255.0).round() as u8
+                || px.blue() != (bg.b * 255.0).round() as u8
+        });
+        assert!(n_corner_diff);
+    }
+
+    #[test]
+    fn compute_render_blit_rects_skips_webviews_and_preserves_chrome_sidebar_divider_and_fallbacks() {
+        // Dikey + split + banner: üst şerit (banner dahil), dikey çubuk ve ayırıcı kopyalanır, WebView içleri atlanır
+        let w = 1200usize;
+        let h = 800usize;
+        let top = 126.0_f32;
+        let side = VERTICAL_SIDEBAR_WIDTH;
+        let left_wv = (side, top, 488.0, h as f32 - top);
+        let right_wv = (side + 492.0, top, 488.0, h as f32 - top);
+        let rects = compute_render_blit_rects(w, h, 1.0, false, true, false, false, &[left_wv, right_wv]);
+        let copied_pixels: usize = rects.iter().map(|r| r.w * r.h).sum();
+        assert!(copied_pixels < (w * h) / 2, "WebView alanları kopyalanmamalı: {copied_pixels}");
+
+        let mut src = Pixmap::new(w as u32, h as u32).unwrap();
+        for px in src.data_mut().chunks_exact_mut(4) {
+            px[0] = 0x12;
+            px[1] = 0x34;
+            px[2] = 0x56;
+            px[3] = 0xFF;
+        }
+        let mut dst = vec![0xDEADBEEFu32; w * h];
+        blit_pixmap_rects_to_xrgb(&src, &mut dst, w, &rects);
+
+        // Banner/chrome, dikey kenar çubuğu ve divider pikselleri kopyalanmış olmalı
+        assert_eq!(dst[120 * w + 600], 0x00123456);
+        assert_eq!(dst[400 * w + 100], 0x00123456);
+        assert_eq!(dst[400 * w + 709], 0x00123456);
+        // Sol ve sağ WebView iç pikselleri dokunulmamış olmalı
+        assert_eq!(dst[400 * w + 400], 0xDEADBEEF);
+        assert_eq!(dst[400 * w + 900], 0xDEADBEEF);
+
+        // Kesirli DPI (1.5x): sınır pikselleri içe doğru yuvarlandığı için boşluk kalmaz
+        let dpi_rects = compute_render_blit_rects(1500, 1000, 1.5, false, true, false, false, &[(220.5, 86.5, 279.0, 500.0)]);
+        let mut dpi_dst = vec![0xCAFEBABEu32; 1500 * 1000];
+        let mut dpi_src = Pixmap::new(1500, 1000).unwrap();
+        for px in dpi_src.data_mut().chunks_exact_mut(4) {
+            px[0] = 0xAA;
+            px[1] = 0xBB;
+            px[2] = 0xCC;
+            px[3] = 0xFF;
+        }
+        blit_pixmap_rects_to_xrgb(&dpi_src, &mut dpi_dst, 1500, &dpi_rects);
+        assert_eq!(dpi_dst[130 * 1500 + 330], 0x00AABBCC); // ceil(220.5*1.5)=331 -> x=330 kopyalanır
+        assert_eq!(dpi_dst[500 * 1500 + 750], 0x00AABBCC); // floor(499.5*1.5)=749 -> x=750 kopyalanır
+        assert_eq!(dpi_dst[500 * 1500 + 500], 0xCAFEBABE); // WebView içi atlanır
+
+        // Sağ split WebView henüz görünür değilse sağ panel de kopyalanır
+        let partial_split = compute_render_blit_rects(w, h, 1.0, false, true, false, false, &[left_wv]);
+        let mut p_dst = vec![0x11111111u32; w * h];
+        blit_pixmap_rects_to_xrgb(&src, &mut p_dst, w, &partial_split);
+        assert_eq!(p_dst[400 * w + 400], 0x11111111);
+        assert_eq!(p_dst[400 * w + 900], 0x00123456);
+
+        // Özel renderer, WebView yok ve resize fallback tam blit döndürür; tam ekran WebView 0 rect döndürür
+        let full = vec![BlitRect { x: 0, y: 0, w, h }];
+        assert_eq!(compute_render_blit_rects(w, h, 1.0, false, true, true, false, &[left_wv, right_wv]), full);
+        assert_eq!(compute_render_blit_rects(w, h, 1.0, false, false, false, false, &[left_wv, right_wv]), full);
+        assert_eq!(compute_render_blit_rects(w, h, 1.0, false, true, false, true, &[left_wv, right_wv]), full);
+        assert!(compute_render_blit_rects(w, h, 1.0, true, true, false, false, &[left_wv, right_wv]).is_empty());
     }
 }

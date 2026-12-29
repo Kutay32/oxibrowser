@@ -600,8 +600,48 @@ pub fn install_win11_nchittest_subclass(window: &winit::window::Window) {
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
 const MAX_PICKER_OUTPUT_BYTES: usize = 64 * 1024;
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+const UNIX_CLIPBOARD_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+const UNIX_CLIPBOARD_TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1000);
+#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
+const UNIX_DBUS_SHOW_ITEMS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+const UNIX_PIPE_JOIN_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
+#[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
+const UNIX_PIPE_DRAIN_GRACE_MAX: std::time::Duration = std::time::Duration::from_millis(200);
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+const UNIX_IO_POLL_INITIAL: std::time::Duration = std::time::Duration::from_millis(2);
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+const UNIX_IO_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(10);
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+const UNIX_IO_POLL_BACKOFF_AFTER: std::time::Duration = std::time::Duration::from_millis(20);
 #[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
 const FOLDER_PICKER_PROMPT_TR: &str = "İndirme klasörünü seçin";
+
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+fn remaining_attempt_timeout(
+    total_budget: std::time::Duration,
+    elapsed: std::time::Duration,
+    per_attempt_cap: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let remaining = total_budget.checked_sub(elapsed)?;
+    let capped = remaining.min(per_attempt_cap);
+    (!capped.is_zero()).then_some(capped)
+}
+
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+fn unix_io_poll_interval(
+    elapsed: std::time::Duration,
+    remaining: std::time::Duration,
+) -> std::time::Duration {
+    let base = if elapsed < UNIX_IO_POLL_BACKOFF_AFTER {
+        UNIX_IO_POLL_INITIAL
+    } else {
+        UNIX_IO_POLL_MAX
+    };
+    base.min(remaining)
+}
 
 #[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
 fn clipboard_read_candidates(
@@ -748,6 +788,9 @@ mod unix_cmd {
         timeout: Duration,
         max_bytes: usize,
     ) -> Option<String> {
+        if timeout.is_zero() {
+            return None;
+        }
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -755,30 +798,47 @@ mod unix_cmd {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let mut stdout = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let mut buf = Vec::new();
             let limit = max_bytes.saturating_add(1) as u64;
             let _ = stdout.by_ref().take(limit).read_to_end(&mut buf);
-            buf
+            let _ = tx.send(buf);
         });
 
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
-                Ok(None) if start.elapsed() < timeout => {
-                    std::thread::sleep(Duration::from_millis(10));
+                Ok(None) => {
+                    let elapsed = start.elapsed();
+                    let Some(remaining) = timeout.checked_sub(elapsed) else {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE);
+                        return None;
+                    };
+                    std::thread::sleep(super::unix_io_poll_interval(elapsed, remaining));
                 }
-                _ => {
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
+                    let _ = rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE);
                     return None;
                 }
             }
         };
-        let bytes = reader.join().ok()?;
+        // Normal çıkışta boru tamponunun boşalması için sınırlı ek süre tanı.
+        let drain_grace = timeout
+            .saturating_sub(start.elapsed())
+            .max(super::UNIX_PIPE_JOIN_GRACE)
+            .min(super::UNIX_PIPE_DRAIN_GRACE_MAX);
+        let bytes = rx.recv_timeout(drain_grace).ok()?;
         if !status.success() || bytes.len() > max_bytes {
             return None;
         }
@@ -791,6 +851,9 @@ mod unix_cmd {
         input: &[u8],
         timeout: Duration,
     ) -> bool {
+        if timeout.is_zero() {
+            return false;
+        }
         let mut child = match Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -801,31 +864,42 @@ mod unix_cmd {
             Ok(c) => c,
             Err(_) => return false,
         };
-        let writer = child.stdin.take().map(|mut stdin| {
-            let payload = input.to_vec();
-            std::thread::spawn(move || {
-                stdin.write_all(&payload).is_ok()
-            })
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let payload = input.to_vec();
+        std::thread::spawn(move || {
+            let ok = stdin.write_all(&payload).is_ok();
+            drop(stdin);
+            let _ = tx.send(ok);
         });
 
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
-                Ok(None) if start.elapsed() < timeout => {
-                    std::thread::sleep(Duration::from_millis(10));
+                Ok(None) => {
+                    let elapsed = start.elapsed();
+                    let Some(remaining) = timeout.checked_sub(elapsed) else {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE);
+                        return false;
+                    };
+                    std::thread::sleep(super::unix_io_poll_interval(elapsed, remaining));
                 }
-                _ => {
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(h) = writer {
-                        let _ = h.join();
-                    }
+                    let _ = rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE);
                     return false;
                 }
             }
         };
-        writer.is_some_and(|h| h.join().unwrap_or(false)) && status.success()
+        rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE).unwrap_or(false) && status.success()
     }
 
     pub fn run_picker(
@@ -908,8 +982,15 @@ pub fn clipboard_get_text() -> Option<String> {
         let is_macos = cfg!(target_os = "macos");
         let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let timeout = std::time::Duration::from_secs(3);
+        let started = std::time::Instant::now();
         for (prog, args) in clipboard_read_candidates(is_macos, has_wayland, has_x11) {
+            let Some(timeout) = remaining_attempt_timeout(
+                UNIX_CLIPBOARD_TOTAL_BUDGET,
+                started.elapsed(),
+                UNIX_CLIPBOARD_ATTEMPT_TIMEOUT,
+            ) else {
+                break;
+            };
             if let Some(text) = unix_cmd::read_stdout_bounded(prog, args, timeout, MAX_CLIPBOARD_BYTES) {
                 return Some(text);
             }
@@ -973,8 +1054,15 @@ pub fn clipboard_set_text(text: &str) -> bool {
         let is_macos = cfg!(target_os = "macos");
         let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let timeout = std::time::Duration::from_secs(3);
+        let started = std::time::Instant::now();
         for (prog, args) in clipboard_write_candidates(is_macos, has_wayland, has_x11) {
+            let Some(timeout) = remaining_attempt_timeout(
+                UNIX_CLIPBOARD_TOTAL_BUDGET,
+                started.elapsed(),
+                UNIX_CLIPBOARD_ATTEMPT_TIMEOUT,
+            ) else {
+                break;
+            };
             if unix_cmd::write_stdin_with_timeout(prog, args, text.as_bytes(), timeout) {
                 return true;
             }
@@ -1067,7 +1155,7 @@ pub fn show_in_folder(path: &std::path::Path) -> bool {
             if unix_cmd::read_stdout_bounded(
                 "dbus-send",
                 &args,
-                std::time::Duration::from_secs(3),
+                UNIX_DBUS_SHOW_ITEMS_TIMEOUT,
                 MAX_PICKER_OUTPUT_BYTES,
             )
             .is_some()
@@ -1450,5 +1538,44 @@ mod tests {
         let kd = build_kdialog_folder_picker_args(Some(&dir));
         assert_eq!(kd[0], "--getexistingdirectory");
         assert_eq!(kd[1], dir.as_os_str());
+    }
+
+    #[test]
+    fn unix_timeout_budget_and_poll_interval_stay_bounded() {
+        use std::time::Duration;
+        assert!(UNIX_CLIPBOARD_ATTEMPT_TIMEOUT <= Duration::from_millis(1000));
+        assert!(UNIX_CLIPBOARD_TOTAL_BUDGET <= Duration::from_millis(1500));
+        assert!(UNIX_DBUS_SHOW_ITEMS_TIMEOUT <= Duration::from_millis(1000));
+        assert!(UNIX_PIPE_JOIN_GRACE <= Duration::from_millis(100));
+
+        assert_eq!(
+            remaining_attempt_timeout(UNIX_CLIPBOARD_TOTAL_BUDGET, Duration::ZERO, UNIX_CLIPBOARD_ATTEMPT_TIMEOUT),
+            Some(UNIX_CLIPBOARD_ATTEMPT_TIMEOUT)
+        );
+        assert_eq!(
+            remaining_attempt_timeout(UNIX_CLIPBOARD_TOTAL_BUDGET, Duration::from_millis(850), UNIX_CLIPBOARD_ATTEMPT_TIMEOUT),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(
+            remaining_attempt_timeout(UNIX_CLIPBOARD_TOTAL_BUDGET, UNIX_CLIPBOARD_TOTAL_BUDGET, UNIX_CLIPBOARD_ATTEMPT_TIMEOUT),
+            None
+        );
+        assert_eq!(
+            remaining_attempt_timeout(UNIX_CLIPBOARD_TOTAL_BUDGET, Duration::from_secs(5), UNIX_CLIPBOARD_ATTEMPT_TIMEOUT),
+            None
+        );
+
+        assert_eq!(
+            unix_io_poll_interval(Duration::from_millis(1), Duration::from_millis(50)),
+            UNIX_IO_POLL_INITIAL
+        );
+        assert_eq!(
+            unix_io_poll_interval(Duration::from_millis(25), Duration::from_millis(50)),
+            UNIX_IO_POLL_MAX
+        );
+        assert_eq!(
+            unix_io_poll_interval(Duration::from_millis(25), Duration::from_millis(3)),
+            Duration::from_millis(3)
+        );
     }
 }

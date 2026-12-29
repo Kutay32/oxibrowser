@@ -280,6 +280,16 @@ pub fn hit_test_tab_close_slots(mx: f32, my: f32, slots: &[TabSlot]) -> Option<u
         .map(|s| s.index)
 }
 
+pub fn hit_test_tab_close_slots_unpinned(
+    mx: f32,
+    my: f32,
+    slots: &[TabSlot],
+    pinned_flags: &[bool],
+) -> Option<usize> {
+    hit_test_tab_close_slots(mx, my, slots)
+        .filter(|&idx| !pinned_flags.get(idx).copied().unwrap_or(false))
+}
+
 /// Sabitlenmiş (pinned) sekmeler `[0, pinned_count)`, normal sekmeler `[pinned_count, len)`
 /// aralığında kalır; sürükleme bu sınırı aşamaz.
 pub fn compute_pinned_move_bounds(pinned_flags: &[bool], from_idx: usize) -> Option<(usize, usize)> {
@@ -486,5 +496,19 @@ mod tests {
         assert_eq!(layout.plus_x, expected_plus);
         assert!(layout.scroll_left_btn.is_none());
         assert!(layout.scroll_right_btn.is_none());
+    }
+
+    #[test]
+    fn pinned_tab_has_no_close_target_but_remains_selectable_and_draggable() {
+        let (slots, _) = compute_tab_slots(3, 1000.0, 182.0);
+        let pinned = [true, false, false];
+        let p_cx = slots[0].close_x + slots[0].close_size * 0.5;
+        let p_cy = slots[0].close_y + slots[0].close_size * 0.5;
+        assert_eq!(hit_test_tab_close_slots_unpinned(p_cx, p_cy, &slots, &pinned), None);
+        assert_eq!(hit_test_tab_slots(p_cx, p_cy, &slots), Some(0));
+
+        let u_cx = slots[1].close_x + slots[1].close_size * 0.5;
+        let u_cy = slots[1].close_y + slots[1].close_size * 0.5;
+        assert_eq!(hit_test_tab_close_slots_unpinned(u_cx, u_cy, &slots, &pinned), Some(1));
     }
 }
