@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
@@ -15,6 +16,11 @@ pub const MAX_CACHED_FAVICONS: usize = 128;
 pub const MAX_FAVICON_BYTES: usize = 64 * 1024;
 pub const MAX_FAVICON_URL_LEN: usize = 1024;
 pub const FAVICON_FAILURE_TTL: Duration = Duration::from_secs(60);
+pub const FAVICON_MAX_IN_FLIGHT: usize = 16;
+
+const FAVICON_WORKER_THREADS: usize = 2;
+
+pub type FaviconFetchResult = (u32, String, Option<Arc<Pixmap>>);
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const ICO_MAGIC: &[u8; 4] = b"\x00\x00\x01\x00";
@@ -434,6 +440,207 @@ pub fn draw_favicon_or_monogram(
     );
 }
 
+struct FaviconInFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for FaviconInFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Görev başarısız olsa, paniklese veya iptal edilse bile bekleme kaydının temizlenmesi için
+/// sonuç kuyruğuna mutlaka bir kayıt (hata durumunda `None`) yazar ve sayacı sonra düşürür.
+struct FaviconCompletionGuard {
+    tab_id: u32,
+    host: String,
+    results: Arc<Mutex<Vec<FaviconFetchResult>>>,
+    finished: bool,
+    _in_flight: FaviconInFlightGuard,
+}
+
+impl FaviconCompletionGuard {
+    fn complete(mut self, icon: Option<Arc<Pixmap>>) {
+        self.finished = true;
+        let mut out = self.results.lock().unwrap_or_else(|p| p.into_inner());
+        out.push((self.tab_id, std::mem::take(&mut self.host), icon));
+    }
+}
+
+impl Drop for FaviconCompletionGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut out = self.results.lock().unwrap_or_else(|p| p.into_inner());
+            out.push((self.tab_id, std::mem::take(&mut self.host), None));
+        }
+    }
+}
+
+/// Tembel başlatılan, sınırlı ve paylaşılan Tokio runtime + `reqwest::Client` favicon indiricisi.
+pub struct FaviconFetcher {
+    jobs: Option<std::sync::mpsc::SyncSender<(FaviconCompletionGuard, String)>>,
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: usize,
+    init_failed: bool,
+}
+
+impl FaviconFetcher {
+    pub fn new(max_in_flight: usize) -> Self {
+        Self {
+            jobs: None,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight,
+            init_failed: false,
+        }
+    }
+
+    pub fn init_failed(&self) -> bool {
+        self.init_failed
+    }
+
+    #[cfg(test)]
+    fn has_worker(&self) -> bool {
+        self.jobs.is_some()
+    }
+
+    #[cfg(test)]
+    fn in_flight_count(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    fn try_acquire(&self) -> Option<FaviconInFlightGuard> {
+        self.in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < self.max_in_flight).then_some(cur + 1)
+            })
+            .ok()?;
+        Some(FaviconInFlightGuard(self.in_flight.clone()))
+    }
+
+    // TLS ve runtime kurulurken UI beklemez. Kanal kapanınca bekleyen
+    // işler de düşer ve tamamlanma koruyucuları bekleme kayıtlarını temizler.
+    fn start_worker(&self) -> Option<std::sync::mpsc::SyncSender<(FaviconCompletionGuard, String)>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(FaviconCompletionGuard, String)>(
+            self.max_in_flight,
+        );
+        std::thread::Builder::new()
+            .name("oxibrowser-favicon-queue".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(FAVICON_WORKER_THREADS)
+                    .thread_name("oxibrowser-favicon")
+                    .enable_all()
+                    .build()
+                else { return };
+                let Some(client) = build_favicon_client() else { return };
+                for (guard, url) in rx {
+                    let client = client.clone();
+                    Self::spawn_with_guard(&runtime, guard, async move {
+                        let bytes = fetch_favicon_bytes_ssrf_safe(&client, &url).await;
+                        bytes.and_then(|b| decode_favicon_png_or_ico(&b)).map(Arc::new)
+                    });
+                }
+                runtime.shutdown_background();
+            })
+            .ok()?;
+        Some(tx)
+    }
+
+    fn spawn_with_guard<F>(
+        runtime: &tokio::runtime::Runtime,
+        guard: FaviconCompletionGuard,
+        fut: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: std::future::Future<Output = Option<Arc<Pixmap>>> + Send + 'static,
+    {
+        runtime.spawn(async move {
+            let icon = fut.await;
+            guard.complete(icon);
+        })
+    }
+
+    pub fn spawn(
+        &mut self,
+        tab_id: u32,
+        host: String,
+        url: String,
+        results: Arc<Mutex<Vec<FaviconFetchResult>>>,
+    ) -> bool {
+        if !is_safe_favicon_url(&url) {
+            return false;
+        }
+        let Some(in_flight_guard) = self.try_acquire() else {
+            return false;
+        };
+        if self.jobs.is_none() {
+            self.jobs = self.start_worker();
+            self.init_failed = false;
+        }
+        let Some(jobs) = self.jobs.as_ref() else {
+            self.init_failed = true;
+            return false;
+        };
+        let completion = FaviconCompletionGuard {
+            tab_id,
+            host,
+            results,
+            finished: false,
+            _in_flight: in_flight_guard,
+        };
+        // Başlatma hatasında guard tek sonuç üretir; sonraki istekte yeniden dene.
+        if jobs.try_send((completion, url)).is_err() {
+            self.jobs.take();
+        }
+        true
+    }
+}
+
+fn build_favicon_client() -> Option<reqwest::Client> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            return attempt.stop();
+        }
+        if is_safe_favicon_url(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .redirect(policy)
+        .build()
+        .ok()
+}
+
+/// SSRF ve boyut sınırı (`<= MAX_FAVICON_BYTES`) korumalı favicon indirici.
+/// Yönlendirmeler her adımda `is_safe_favicon_url` ile denetlenir.
+async fn fetch_favicon_bytes_ssrf_safe(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+    if !is_safe_favicon_url(url) {
+        return None;
+    }
+    let mut resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if !is_safe_favicon_url(resp.url().as_str()) {
+        return None;
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_FAVICON_BYTES as u64 {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_FAVICON_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,5 +863,105 @@ mod tests {
         draw_favicon_or_monogram(&mut canvas, "gizli.example", Some(&icon), 28.0, 8.0, 16.0, true, true);
         let px = canvas.pixel(36, 16).unwrap();
         assert_eq!((px.red(), px.green(), px.blue()), (16, 185, 129));
+    }
+
+    #[test]
+    fn favicon_fetcher_is_lazy_rejects_unsafe_urls_and_enforces_bound() {
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let mut fetcher = FaviconFetcher::new(FAVICON_MAX_IN_FLIGHT);
+        assert!(!fetcher.has_worker());
+
+        assert!(!fetcher.spawn(
+            1,
+            "example.com".to_string(),
+            "http://example.com/favicon.ico".to_string(),
+            results.clone()
+        ));
+        assert!(!fetcher.spawn(
+            1,
+            "127.0.0.1".to_string(),
+            "https://127.0.0.1/favicon.ico".to_string(),
+            results.clone()
+        ));
+        assert!(!fetcher.has_worker());
+        assert_eq!(fetcher.in_flight_count(), 0);
+
+        let mut capped = FaviconFetcher::new(0);
+        assert!(!capped.spawn(
+            1,
+            "example.com".to_string(),
+            "https://example.com/favicon.ico".to_string(),
+            results
+        ));
+        assert!(!capped.has_worker());
+        assert_eq!(capped.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn favicon_completion_guard_clears_pending_on_panic_and_failure() {
+        let in_flight = Arc::new(AtomicUsize::new(1));
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let panic_guard = FaviconCompletionGuard {
+            tab_id: 7,
+            host: "panic.example".to_string(),
+            results: Arc::clone(&results),
+            finished: false,
+            _in_flight: FaviconInFlightGuard(Arc::clone(&in_flight)),
+        };
+        let handle = FaviconFetcher::spawn_with_guard(&rt, panic_guard, async move {
+            panic!("simulated favicon worker panic");
+        });
+        assert!(rt.block_on(handle).unwrap_err().is_panic());
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        {
+            let mut out = results.lock().unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].0, 7);
+            assert_eq!(out[0].1, "panic.example");
+            assert!(out[0].2.is_none());
+            out.clear();
+        }
+
+        in_flight.store(1, Ordering::Release);
+        let none_guard = FaviconCompletionGuard {
+            tab_id: 8,
+            host: "failed.example".to_string(),
+            results: Arc::clone(&results),
+            finished: false,
+            _in_flight: FaviconInFlightGuard(Arc::clone(&in_flight)),
+        };
+        let handle = FaviconFetcher::spawn_with_guard(&rt, none_guard, async move { None });
+        rt.block_on(handle).unwrap();
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        {
+            let mut out = results.lock().unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].0, 8);
+            assert_eq!(out[0].1, "failed.example");
+            assert!(out[0].2.is_none());
+            out.clear();
+        }
+
+        in_flight.store(1, Ordering::Release);
+        {
+            let _dropped = FaviconCompletionGuard {
+                tab_id: 9,
+                host: "dropped.example".to_string(),
+                results: Arc::clone(&results),
+                finished: false,
+                _in_flight: FaviconInFlightGuard(Arc::clone(&in_flight)),
+            };
+        }
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        let out = results.lock().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 9);
+        assert_eq!(out[0].1, "dropped.example");
+        assert!(out[0].2.is_none());
     }
 }
