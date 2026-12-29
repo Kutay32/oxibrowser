@@ -572,7 +572,7 @@ pub fn parse_css_value(text: &str) -> CssDeclarationValue {
     CssDeclarationValue::Keyword(text.to_lowercase())
 }
 
-fn parse_color(text: &str) -> Option<CssDeclarationValue> {
+pub(crate) fn parse_color(text: &str) -> Option<CssDeclarationValue> {
     let text = text.trim();
 
     // #rrggbb

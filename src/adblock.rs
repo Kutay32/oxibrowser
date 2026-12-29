@@ -346,6 +346,25 @@ pub fn sync_active_extensions_dir(profile_dir: &Path, enabled: bool) -> Option<P
     }
 }
 
+fn append_bounded(bytes: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), String> {
+    if chunk.len() > limit.saturating_sub(bytes.len()) {
+        return Err("İndirilen veri boyut sınırını aşıyor".into());
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|len| len > limit as u64) {
+        return Err("İndirilen veri boyut sınırını aşıyor".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| format!("Veri okunamadı: {e}"))? {
+        append_bounded(&mut bytes, &chunk, limit)?;
+    }
+    Ok(bytes)
+}
+
 /// Resmi GitHub sürümünden uBlock Origin Lite'ı indirir, doğrular ve profile kurar.
 pub fn install_or_update_ubol(profile_dir: &Path) -> Result<UbolMetadata, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -384,10 +403,7 @@ pub fn install_or_update_ubol(profile_dir: &Path) -> Result<UbolMetadata, String
             return Err(format!("GitHub API HTTP {}", release_resp.status()));
         }
 
-        let release_bytes = release_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("GitHub sürüm yanıtı okunamadı: {e}"))?;
+        let release_bytes = read_bounded(release_resp, 2 * 1024 * 1024).await?;
         let release_json: serde_json::Value = serde_json::from_slice(&release_bytes)
             .map_err(|e| format!("GitHub sürüm JSON hatası: {e}"))?;
         let (_tag, dl_url) = select_ubol_release_asset(&release_json)
@@ -401,16 +417,8 @@ pub fn install_or_update_ubol(profile_dir: &Path) -> Result<UbolMetadata, String
         if !zip_resp.status().is_success() {
             return Err(format!("İndirme HTTP {}", zip_resp.status()));
         }
-        if let Some(len) = zip_resp.content_length() {
-            if len > MAX_ZIP_BYTES as u64 {
-                return Err("İndirilen paket üst boyut sınırını aşıyor".to_string());
-            }
-        }
-        let bytes = zip_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Paket verisi okunamadı: {e}"))?;
-        Ok::<(String, Vec<u8>), String>((dl_url, bytes.to_vec()))
+        let bytes = read_bounded(zip_resp, MAX_ZIP_BYTES).await?;
+        Ok::<(String, Vec<u8>), String>((dl_url, bytes))
     })?;
 
     let sha256 = crate::crypto::sha256_hex(&zip_bytes);
@@ -458,6 +466,15 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn chunks_without_content_length_cannot_cross_limit() {
+        let mut buf = Vec::new();
+        append_bounded(&mut buf, b"abc", 5).unwrap();
+        append_bounded(&mut buf, b"de", 5).unwrap();
+        assert!(append_bounded(&mut buf, b"f", 5).is_err());
+        assert_eq!(buf, b"abcde");
+    }
 
     struct TempDirGuard(PathBuf);
     impl TempDirGuard {

@@ -607,10 +607,6 @@ const UNIX_CLIPBOARD_TOTAL_BUDGET: std::time::Duration = std::time::Duration::fr
 #[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
 const UNIX_DBUS_SHOW_ITEMS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 #[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
-const UNIX_PIPE_JOIN_GRACE: std::time::Duration = std::time::Duration::from_millis(50);
-#[cfg(all(unix, not(target_os = "ios"), not(target_os = "android")))]
-const UNIX_PIPE_DRAIN_GRACE_MAX: std::time::Duration = std::time::Duration::from_millis(200);
-#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
 const UNIX_IO_POLL_INITIAL: std::time::Duration = std::time::Duration::from_millis(2);
 #[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
 const UNIX_IO_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(10);
@@ -782,67 +778,111 @@ mod unix_cmd {
         NotFound,
     }
 
+    // Only the parent endpoint is nonblocking. No detached I/O thread can
+    // outlive the deadline when a clipboard helper forks and inherits a pipe.
+    fn command_io(
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+        input: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        if timeout.is_zero() {
+            return None;
+        }
+        let start = Instant::now();
+        let (mut local, remote) = UnixStream::pair().ok()?;
+        local.set_nonblocking(true).ok()?;
+        let io = Stdio::from(OwnedFd::from(remote));
+        let (stdin, stdout) = if input.is_some() {
+            (io, Stdio::null())
+        } else {
+            (Stdio::null(), io)
+        };
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut output = Vec::new();
+        let mut pending = input;
+        let mut buf = [0u8; 8192];
+        let mut finished = false;
+        let mut exited = false;
+        let result = loop {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                break None;
+            }
+            if !finished {
+                let progress = if let Some(bytes) = pending {
+                    if bytes.is_empty() {
+                        if local.shutdown(std::net::Shutdown::Write).is_err() {
+                            break None;
+                        }
+                        finished = true;
+                        Ok(0)
+                    } else {
+                        local.write(bytes).map(|n| {
+                            pending = Some(&bytes[n..]);
+                            n
+                        })
+                    }
+                } else {
+                    local.read(&mut buf).map(|n| {
+                        finished = n == 0;
+                        output.extend_from_slice(&buf[..n]);
+                        n
+                    })
+                };
+                if output.len() > max_bytes {
+                    break None;
+                }
+                match progress {
+                    Ok(0) if !finished => break None,
+                    Ok(0) => {}
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => break None,
+                }
+            }
+            if !exited {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = true;
+                        if !status.success() {
+                            break None;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => break None,
+                }
+            }
+            if finished && exited {
+                break Some(output);
+            }
+            std::thread::sleep(super::unix_io_poll_interval(elapsed, timeout - elapsed));
+        };
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    }
+
     pub fn read_stdout_bounded(
         program: &str,
         args: &[&str],
         timeout: Duration,
         max_bytes: usize,
     ) -> Option<String> {
-        if timeout.is_zero() {
-            return None;
-        }
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let limit = max_bytes.saturating_add(1) as u64;
-            let _ = stdout.by_ref().take(limit).read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
-
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    let elapsed = start.elapsed();
-                    let Some(remaining) = timeout.checked_sub(elapsed) else {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE);
-                        return None;
-                    };
-                    std::thread::sleep(super::unix_io_poll_interval(elapsed, remaining));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE);
-                    return None;
-                }
-            }
-        };
-        // Normal çıkışta boru tamponunun boşalması için sınırlı ek süre tanı.
-        let drain_grace = timeout
-            .saturating_sub(start.elapsed())
-            .max(super::UNIX_PIPE_JOIN_GRACE)
-            .min(super::UNIX_PIPE_DRAIN_GRACE_MAX);
-        let bytes = rx.recv_timeout(drain_grace).ok()?;
-        if !status.success() || bytes.len() > max_bytes {
-            return None;
-        }
-        String::from_utf8(bytes).ok()
+        String::from_utf8(command_io(program, args, timeout, None, max_bytes)?).ok()
     }
 
     pub fn write_stdin_with_timeout(
@@ -851,55 +891,22 @@ mod unix_cmd {
         input: &[u8],
         timeout: Duration,
     ) -> bool {
-        if timeout.is_zero() {
-            return false;
-        }
-        let mut child = match Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let payload = input.to_vec();
-        std::thread::spawn(move || {
-            let ok = stdin.write_all(&payload).is_ok();
-            drop(stdin);
-            let _ = tx.send(ok);
-        });
+        command_io(program, args, timeout, Some(input), 0).is_some()
+    }
 
+    #[cfg(test)]
+    #[test]
+    fn clipboard_helpers_bound_io_and_wait_for_success() {
+        let budget = Duration::from_secs(2);
+        assert_eq!(read_stdout_bounded("printf", &["hello"], budget, 5).as_deref(), Some("hello"));
+        assert_eq!(read_stdout_bounded("printf", &["hello"], budget, 4), None);
+        assert_eq!(read_stdout_bounded("false", &[], budget, 5), None);
+        assert!(write_stdin_with_timeout("cat", &[], &vec![1; 256 * 1024], budget));
+        assert!(!write_stdin_with_timeout("false", &[], b"input", budget));
         let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    let elapsed = start.elapsed();
-                    let Some(remaining) = timeout.checked_sub(elapsed) else {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE);
-                        return false;
-                    };
-                    std::thread::sleep(super::unix_io_poll_interval(elapsed, remaining));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE);
-                    return false;
-                }
-            }
-        };
-        rx.recv_timeout(super::UNIX_PIPE_JOIN_GRACE).unwrap_or(false) && status.success()
+        assert_eq!(read_stdout_bounded("sh", &["-c", "sleep 2 &"], Duration::from_millis(80), 100), None);
+        assert!(!write_stdin_with_timeout("sleep", &["2"], &vec![1; 1024 * 1024], Duration::from_millis(80)));
+        assert!(start.elapsed() < Duration::from_millis(1700));
     }
 
     pub fn run_picker(
@@ -1546,7 +1553,6 @@ mod tests {
         assert!(UNIX_CLIPBOARD_ATTEMPT_TIMEOUT <= Duration::from_millis(1000));
         assert!(UNIX_CLIPBOARD_TOTAL_BUDGET <= Duration::from_millis(1500));
         assert!(UNIX_DBUS_SHOW_ITEMS_TIMEOUT <= Duration::from_millis(1000));
-        assert!(UNIX_PIPE_JOIN_GRACE <= Duration::from_millis(100));
 
         assert_eq!(
             remaining_attempt_timeout(UNIX_CLIPBOARD_TOTAL_BUDGET, Duration::ZERO, UNIX_CLIPBOARD_ATTEMPT_TIMEOUT),

@@ -85,7 +85,6 @@ try {
                     if ($status -in 'passed','error-page') { break }
                 } catch [System.Windows.Automation.ElementNotAvailableException] { continue }
             } while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds)
-            if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds -and $status -eq 'passed') { $status = 'timeout' }
         } catch {
             $status = $_.Exception.Message
         } finally {

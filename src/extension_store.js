@@ -50,7 +50,15 @@
     if (!event.isTrusted || button.disabled) return;
     send(state === 'installed' ? 'cws-manage' : 'cws-install');
   }, true);
-  new MutationObserver(render).observe(document, {childList: true, subtree: true});
+  let queued = false;
+  new MutationObserver(() => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      render();
+    });
+  }).observe(document, {childList: true, subtree: true});
   window.addEventListener('popstate', render);
   render();
 })();
