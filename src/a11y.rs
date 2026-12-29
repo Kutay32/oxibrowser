@@ -15,8 +15,28 @@ pub const BTN_HOME_ID: u64 = 6;
 pub const BTN_NEW_TAB_ID: u64 = 7;
 pub const BTN_MENU_ID: u64 = 8;
 pub const URL_BAR_ID: u64 = 9;
+pub const BTN_TAB_SCROLL_LEFT_ID: u64 = 10;
+pub const BTN_TAB_SCROLL_RIGHT_ID: u64 = 11;
 pub const TAB_ID_BASE: u64 = 1000;
 pub const GROUP_ID_BASE: u64 = 1 << 34;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct A11yTabScrollButton {
+    pub bounds: (f64, f64, f64, f64),
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct A11yTabScrollControls {
+    pub left: Option<A11yTabScrollButton>,
+    pub right: Option<A11yTabScrollButton>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChromeA11yState {
+    pub snapshot: ChromeA11ySnapshot,
+    pub tab_scroll: A11yTabScrollControls,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct A11yTabSnapshot {
@@ -68,6 +88,21 @@ fn button_node(label: &str, bounds: (f64, f64, f64, f64)) -> Node {
     node
 }
 
+fn scroll_button_node(label: &str, button: A11yTabScrollButton) -> Node {
+    let mut node = Node::new(Role::Button);
+    if button.enabled {
+        node.add_action(accesskit::Action::Click);
+    }
+    node.set_label(label.to_string());
+    node.set_bounds(sanitize_a11y_rect(
+        button.bounds.0,
+        button.bounds.1,
+        button.bounds.2,
+        button.bounds.3,
+    ));
+    node
+}
+
 fn allocate_tab_node_id(raw_id: u32, fallback_index: usize, used: &mut HashSet<NodeId>) -> NodeId {
     let candidate = NodeId(TAB_ID_BASE.saturating_add(raw_id as u64));
     if used.insert(candidate) {
@@ -85,6 +120,14 @@ fn allocate_tab_node_id(raw_id: u32, fallback_index: usize, used: &mut HashSet<N
 
 /// Tarayıcı kabuğunun anlık görünümünden tam ve geçerli bir AccessKit `TreeUpdate` üretir.
 pub fn build_chrome_a11y_tree(snapshot: &ChromeA11ySnapshot) -> TreeUpdate {
+    build_chrome_a11y_tree_with_scroll(snapshot, &A11yTabScrollControls::default())
+}
+
+/// Yatay sekme taşma oklarını da içerecek şekilde tam ve geçerli bir AccessKit `TreeUpdate` üretir.
+pub fn build_chrome_a11y_tree_with_scroll(
+    snapshot: &ChromeA11ySnapshot,
+    tab_scroll: &A11yTabScrollControls,
+) -> TreeUpdate {
     let root_id = NodeId(WINDOW_ROOT_ID);
     let tablist_id = NodeId(TABLIST_ID);
     let back_id = NodeId(BTN_BACK_ID);
@@ -94,6 +137,8 @@ pub fn build_chrome_a11y_tree(snapshot: &ChromeA11ySnapshot) -> TreeUpdate {
     let new_tab_id = NodeId(BTN_NEW_TAB_ID);
     let menu_id = NodeId(BTN_MENU_ID);
     let url_bar_id = NodeId(URL_BAR_ID);
+    let scroll_left_id = NodeId(BTN_TAB_SCROLL_LEFT_ID);
+    let scroll_right_id = NodeId(BTN_TAB_SCROLL_RIGHT_ID);
 
     let mut used_ids: HashSet<NodeId> = [
         root_id,
@@ -105,6 +150,8 @@ pub fn build_chrome_a11y_tree(snapshot: &ChromeA11ySnapshot) -> TreeUpdate {
         new_tab_id,
         menu_id,
         url_bar_id,
+        scroll_left_id,
+        scroll_right_id,
     ]
     .into_iter()
     .collect();
@@ -158,8 +205,15 @@ pub fn build_chrome_a11y_tree(snapshot: &ChromeA11ySnapshot) -> TreeUpdate {
         snapshot.window_title.clone()
     };
     root.set_label(win_title);
-    root.set_children(vec![
-        tablist_id,
+    let mut root_children = Vec::with_capacity(10);
+    if tab_scroll.left.is_some() {
+        root_children.push(scroll_left_id);
+    }
+    root_children.push(tablist_id);
+    if tab_scroll.right.is_some() {
+        root_children.push(scroll_right_id);
+    }
+    root_children.extend_from_slice(&[
         back_id,
         forward_id,
         reload_id,
@@ -168,6 +222,7 @@ pub fn build_chrome_a11y_tree(snapshot: &ChromeA11ySnapshot) -> TreeUpdate {
         menu_id,
         url_bar_id,
     ]);
+    root.set_children(root_children);
 
     let mut tablist = Node::new(Role::TabList);
     tablist.set_label("Sekmeler".to_string());
@@ -199,9 +254,16 @@ pub fn build_chrome_a11y_tree(snapshot: &ChromeA11ySnapshot) -> TreeUpdate {
         selected_tab_id.unwrap_or(root_id)
     };
 
-    let mut nodes = Vec::with_capacity(9 + tab_nodes.len());
+    let extra_scroll = usize::from(tab_scroll.left.is_some()) + usize::from(tab_scroll.right.is_some());
+    let mut nodes = Vec::with_capacity(9 + extra_scroll + tab_nodes.len());
     nodes.push((root_id, root));
+    if let Some(left) = tab_scroll.left {
+        nodes.push((scroll_left_id, scroll_button_node("Sekmeleri sola kaydır", left)));
+    }
     nodes.push((tablist_id, tablist));
+    if let Some(right) = tab_scroll.right {
+        nodes.push((scroll_right_id, scroll_button_node("Sekmeleri sağa kaydır", right)));
+    }
     nodes.push((back_id, button_node("Geri", snapshot.back_bounds)));
     nodes.push((forward_id, button_node("İleri", snapshot.forward_bounds)));
     nodes.push((reload_id, button_node("Yenile", snapshot.reload_bounds)));
@@ -348,5 +410,37 @@ mod tests {
         assert_eq!(r2.y0, 20.0);
         assert_eq!(r2.x1, 40.0);
         assert_eq!(r2.y1, 60.0);
+    }
+
+    #[test]
+    fn overflow_scroll_buttons_expose_nodes_and_actions_when_enabled() {
+        use accesskit::Action;
+        let snap = sample_snapshot(vec![], false);
+        let controls = A11yTabScrollControls {
+            left: Some(A11yTabScrollButton {
+                bounds: (10.0, 10.0, 24.0, 26.0),
+                enabled: true,
+            }),
+            right: Some(A11yTabScrollButton {
+                bounds: (690.0, 10.0, 24.0, 26.0),
+                enabled: false,
+            }),
+        };
+        let tree = build_chrome_a11y_tree_with_scroll(&snap, &controls);
+        let unique: HashSet<NodeId> = tree.nodes.iter().map(|(id, _)| *id).collect();
+        assert_eq!(unique.len(), tree.nodes.len());
+        assert_eq!(tree.nodes.len(), 11);
+
+        let left = &tree.nodes.iter().find(|(id, _)| id.0 == BTN_TAB_SCROLL_LEFT_ID).unwrap().1;
+        assert_eq!(left.role(), Role::Button);
+        assert!(left.supports_action(Action::Click));
+
+        let right = &tree.nodes.iter().find(|(id, _)| id.0 == BTN_TAB_SCROLL_RIGHT_ID).unwrap().1;
+        assert_eq!(right.role(), Role::Button);
+        assert!(!right.supports_action(Action::Click));
+
+        let root_children = tree.nodes[0].1.children();
+        assert!(root_children.contains(&NodeId(BTN_TAB_SCROLL_LEFT_ID)));
+        assert!(root_children.contains(&NodeId(BTN_TAB_SCROLL_RIGHT_ID)));
     }
 }
