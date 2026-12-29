@@ -17,7 +17,25 @@ use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ExtensionBadge {
     pub text: String,
-    pub color: Option<String>,
+    pub color: Option<[u8; 4]>,
+}
+
+fn badge_rgba(value: &serde_json::Value) -> Option<[u8; 4]> {
+    if let Some(text) = value.as_str() {
+        if let crate::css::CssDeclarationValue::ColorValue(r, g, b, a) = crate::css::parse_color(text)? {
+            return Some([r, g, b, a]);
+        }
+        return None;
+    }
+    let channels = value.as_array()?;
+    if channels.len() != 4 {
+        return None;
+    }
+    let mut rgba = [0; 4];
+    for (channel, number) in rgba.iter_mut().zip(channels) {
+        *channel = u8::try_from(number.as_u64()?).ok()?;
+    }
+    Some(rgba)
 }
 
 #[derive(Debug, Clone)]
@@ -25,7 +43,7 @@ pub(super) enum PopupHostAction {
     OpenOptions { folder_key: String, ext_index: usize },
     OpenSidePanel { folder_key: String, ext_index: usize },
     SetBadge { folder_key: String, text: String },
-    SetBadgeColor { folder_key: String, color: String },
+    SetBadgeColor { folder_key: String, color: [u8; 4] },
 }
 
 #[derive(Default)]
@@ -73,6 +91,30 @@ fn register(
 }
 
 impl ExtensionUi {
+    pub(super) fn draw_badges(&self, pixmap: &mut Pixmap, chrome: &ChromeSnapshot, width: f32, scale: f32) {
+        if chrome.incognito || self.badges.is_empty() {
+            return;
+        }
+        let visible = visible_toolbar_ext_count(width, chrome.toolbar_extensions.len());
+        for (idx, item) in chrome.toolbar_extensions.iter().take(visible).enumerate() {
+            let Some(key) = active_folder_name_for_item(&item.path) else { continue };
+            let Some(badge) = self.badges.get(&key).filter(|b| !b.text.is_empty()) else { continue };
+            let [r, g, b, a] = badge.color.unwrap_or([38, 94, 186, 255]);
+            let ink = if 299 * r as u32 + 587 * g as u32 + 114 * b as u32 > 145000 {
+                Color::BLACK
+            } else {
+                Color::WHITE
+            };
+            let (x, y, w, h) = extension_btn_rect(width, visible, idx);
+            let label = crate::render::fit_text_exact(&badge.text, 9.0, 21.0);
+            let bw = (crate::render::measure_ui_text_width(&label, 9.0) + 4.0).clamp(13.0, 25.0);
+            let left = (x + w - bw) * scale;
+            let top = (y + h - 11.0) * scale;
+            fill_rounded_rect(pixmap, left, top, bw * scale, 13.0 * scale, 4.0 * scale, Color::new(r, g, b, a));
+            crate::render::draw_ui_text(pixmap, &label, left, top + scale, bw * scale, 9.0 * scale, ink, TextAlign::Center);
+        }
+    }
+
     pub fn sync(&mut self, view: &WebView, root: Option<&Path>) {
         self.initialized = true;
         self.popup = None;
@@ -86,6 +128,7 @@ impl ExtensionUi {
             }
             false
         });
+        self.badges.retain(|key, _| self.loaded.contains_key(key));
         self.errors.clear();
         let Some(entries) = root.and_then(|dir| dir.read_dir().ok()) else {
             return;
@@ -270,6 +313,7 @@ impl BrowserApp {
                     self.open_extension_page(event_loop, ext_index, false, Some((&folder_key, true)));
                 }
                 PopupHostAction::SetBadge { folder_key, text } => {
+                    if !self.extension_ui.loaded.contains_key(&folder_key) { continue; }
                     let entry = self.extension_ui.badges.entry(folder_key).or_default();
                     if entry.text != text {
                         entry.text = text;
@@ -277,8 +321,9 @@ impl BrowserApp {
                     }
                 }
                 PopupHostAction::SetBadgeColor { folder_key, color } => {
+                    if !self.extension_ui.loaded.contains_key(&folder_key) { continue; }
                     let entry = self.extension_ui.badges.entry(folder_key).or_default();
-                    if entry.color.as_deref() != Some(color.as_str()) {
+                    if entry.color != Some(color) {
                         entry.color = Some(color);
                         redraw = true;
                     }
@@ -409,13 +454,7 @@ impl BrowserApp {
                         }
                     }
                     Some("ext-badge-color") => {
-                        let color = v
-                            .get("color")
-                            .and_then(|c| c.as_str())
-                            .unwrap_or("")
-                            .chars()
-                            .take(24)
-                            .collect();
+                        let Some(color) = v.get("color").and_then(badge_rgba) else { return };
                         PopupHostAction::SetBadgeColor {
                             folder_key: folder_key.clone(),
                             color,
@@ -444,6 +483,16 @@ impl BrowserApp {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn badge_supports_css_and_chrome_rgba_arrays() {
+    use serde_json::json;
+    assert_eq!(badge_rgba(&json!("#ff8000")), Some([255, 128, 0, 255]));
+    assert_eq!(badge_rgba(&json!([20, 50, 200, 230])), Some([20, 50, 200, 230]));
+    assert_eq!(badge_rgba(&json!([1, 2, 3, 256])), None);
+    assert_eq!(badge_rgba(&json!([1, 2, 3])), None);
 }
 
 #[cfg(test)]

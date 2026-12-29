@@ -748,10 +748,19 @@ pub struct PendingTab {
 }
 
 struct PendingDownload {
+    id: u64,
     tab_id: u32,
     url: String,
     path: PathBuf,
     incognito: bool,
+}
+
+struct AmbiguousDownloadFailure {
+    tab_id: u32,
+    url: String,
+    incognito: bool,
+    candidate_ids: Vec<u64>,
+    finished_at: u64,
 }
 
 /// Tek profil kapsamlı `about:purge-tracker-cookies` isteği.
@@ -791,6 +800,8 @@ pub struct Browser {
     pub profile: ProfileStore,
     pub pending_new_tabs: Vec<PendingTab>,
     pending_downloads: Vec<PendingDownload>,
+    ambiguous_download_failures: Vec<AmbiguousDownloadFailure>,
+    next_download_id: u64,
     pub pending_internal_navs: Vec<(u32, String)>,
     pub last_find_query: String,
     pub find_bar_active: bool,
@@ -823,7 +834,19 @@ impl Browser {
         browser
     }
 
-    pub fn with_profile(profile: ProfileStore) -> Self {
+    pub fn with_profile(mut profile: ProfileStore) -> Self {
+        let interrupted_at = now_secs();
+        let mut interrupted_downloads = false;
+        for item in &mut profile.data.downloads {
+            if item.state == DownloadState::InProgress {
+                item.state = DownloadState::Failed;
+                item.finished_at.get_or_insert(interrupted_at);
+                interrupted_downloads = true;
+            }
+        }
+        if interrupted_downloads {
+            profile.save_background();
+        }
         let vault_locker = crate::vault_locker::VaultLocker::load_for_profile(&profile.path);
         let profile_dir = profile
             .path
@@ -866,6 +889,8 @@ impl Browser {
             profile,
             pending_new_tabs: Vec::new(),
             pending_downloads: Vec::new(),
+            ambiguous_download_failures: Vec::new(),
+            next_download_id: 1,
             pending_internal_navs: Vec::new(),
             sync_preview: None,
             last_find_query: String::new(),
@@ -2404,7 +2429,10 @@ impl Browser {
             return;
         };
         let incognito = tab.incognito;
+        let id = self.next_download_id;
+        self.next_download_id = self.next_download_id.saturating_add(1);
         self.pending_downloads.push(PendingDownload {
+            id,
             tab_id,
             url: url.clone(),
             path: path.clone(),
@@ -2446,34 +2474,13 @@ impl Browser {
         self.profile.save_background();
     }
 
-    pub fn record_download_finished_for_tab(
+    fn mark_normal_download_state(
         &mut self,
-        tab_id: u32,
-        url: String,
-        path: Option<PathBuf>,
-        success: bool,
-    ) {
-        // Wry başarısız indirmelerde dosya yolunu bildirmiyor.
-        let mut matches = self.pending_downloads.iter().enumerate().filter(|(_, download)| {
-            download.tab_id == tab_id
-                && download.url == url
-                && path.as_ref().is_none_or(|p| *p == download.path)
-        });
-        let Some((index, _)) = matches.next() else {
-            return;
-        };
-        if matches.next().is_some() {
-            return;
-        }
-        let download = self.pending_downloads.remove(index);
-        if download.incognito {
-            self.status_message = if success {
-                "Gizli indirme tamamlandı".to_string()
-            } else {
-                "Gizli indirme başarısız".to_string()
-            };
-            return;
-        }
+        url: &str,
+        path: &std::path::Path,
+        state: DownloadState,
+        finished_at: u64,
+    ) -> bool {
         let Some(item) = self
             .profile
             .data
@@ -2483,22 +2490,232 @@ impl Browser {
             .find(|item| {
                 item.url == url
                     && item.state == DownloadState::InProgress
-                    && item.path.as_ref() == Some(&download.path)
+                    && item.path.as_ref().is_some_and(|p| p == path)
             })
         else {
+            return false;
+        };
+        item.state = state;
+        item.finished_at = Some(finished_at);
+        true
+    }
+
+    fn reconcile_ambiguous_download_failures(
+        &mut self,
+        tab_id: u32,
+        url: &str,
+        incognito: bool,
+    ) -> (usize, bool) {
+        let mut failed_count = 0usize;
+        let mut normal_changed = false;
+        loop {
+            let mut group: Vec<(usize, usize)> = self
+                .ambiguous_download_failures
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.tab_id == tab_id && f.url == url && f.incognito == incognito)
+                .map(|(idx, f)| (idx, f.candidate_ids.len()))
+                .collect();
+            if group.is_empty() {
+                break;
+            }
+            group.sort_by_key(|&(idx, len)| (len, idx));
+
+            let mut union: Vec<u64> = Vec::new();
+            let mut resolved_failure_indices: Vec<usize> = Vec::new();
+            let mut resolved_finished_at = 0u64;
+            for (k, &(idx, _)) in group.iter().enumerate() {
+                let failure = &self.ambiguous_download_failures[idx];
+                resolved_finished_at = resolved_finished_at.max(failure.finished_at);
+                for &cid in &failure.candidate_ids {
+                    if !union.contains(&cid) {
+                        union.push(cid);
+                    }
+                }
+                if !union.is_empty() && k + 1 >= union.len() {
+                    resolved_failure_indices = group[..=k].iter().map(|&(i, _)| i).collect();
+                    break;
+                }
+            }
+            if resolved_failure_indices.is_empty() {
+                break;
+            }
+
+            resolved_failure_indices.sort_unstable_by(|a, b| b.cmp(a));
+            for idx in resolved_failure_indices {
+                self.ambiguous_download_failures.remove(idx);
+            }
+            for failure in &mut self.ambiguous_download_failures {
+                if failure.tab_id == tab_id && failure.url == url && failure.incognito == incognito
+                {
+                    failure.candidate_ids.retain(|id| !union.contains(id));
+                }
+            }
+            self.ambiguous_download_failures
+                .retain(|f| !f.candidate_ids.is_empty());
+
+            for cid in union {
+                if let Some(pos) = self.pending_downloads.iter().position(|d| {
+                    d.id == cid
+                        && d.tab_id == tab_id
+                        && d.url == url
+                        && d.incognito == incognito
+                }) {
+                    let removed = self.pending_downloads.remove(pos);
+                    failed_count += 1;
+                    if !removed.incognito
+                        && self.mark_normal_download_state(
+                            &removed.url,
+                            &removed.path,
+                            DownloadState::Failed,
+                            resolved_finished_at,
+                        )
+                    {
+                        normal_changed = true;
+                    }
+                }
+            }
+        }
+        (failed_count, normal_changed)
+    }
+
+    fn resolve_download_id_in_ambiguous(
+        &mut self,
+        tab_id: u32,
+        url: &str,
+        incognito: bool,
+        resolved_id: u64,
+    ) -> (usize, bool) {
+        for failure in &mut self.ambiguous_download_failures {
+            if failure.tab_id == tab_id && failure.url == url && failure.incognito == incognito {
+                failure.candidate_ids.retain(|&id| id != resolved_id);
+            }
+        }
+        self.ambiguous_download_failures
+            .retain(|f| !f.candidate_ids.is_empty());
+        self.reconcile_ambiguous_download_failures(tab_id, url, incognito)
+    }
+
+    fn drop_deleted_download_from_ambiguous(
+        &mut self,
+        tab_id: u32,
+        url: &str,
+        incognito: bool,
+        deleted_id: u64,
+    ) -> bool {
+        let drop_idx = self
+            .ambiguous_download_failures
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                f.tab_id == tab_id
+                    && f.url == url
+                    && f.incognito == incognito
+                    && f.candidate_ids.contains(&deleted_id)
+            })
+            .min_by_key(|&(idx, f)| (f.candidate_ids.len(), idx))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = drop_idx {
+            self.ambiguous_download_failures.remove(idx);
+        }
+        self.resolve_download_id_in_ambiguous(tab_id, url, incognito, deleted_id)
+            .1
+    }
+
+    pub fn record_download_finished_for_tab(
+        &mut self,
+        tab_id: u32,
+        url: String,
+        path: Option<PathBuf>,
+        success: bool,
+    ) {
+        // Wry başarısız indirmelerde dosya yolunu bildirmiyor.
+        let matching_indices: Vec<usize> = self
+            .pending_downloads
+            .iter()
+            .enumerate()
+            .filter(|(_, download)| {
+                download.tab_id == tab_id
+                    && download.url == url
+                    && path.as_ref().is_none_or(|p| *p == download.path)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if matching_indices.is_empty() {
             return;
-        };
-        item.state = if success {
-            DownloadState::Completed
+        }
+        if matching_indices.len() > 1 {
+            if success || path.is_some() {
+                return;
+            }
+            let incognito = self.pending_downloads[matching_indices[0]].incognito;
+            if matching_indices
+                .iter()
+                .any(|&idx| self.pending_downloads[idx].incognito != incognito)
+            {
+                return;
+            }
+            let candidate_ids: Vec<u64> = matching_indices
+                .iter()
+                .map(|&idx| self.pending_downloads[idx].id)
+                .collect();
+            self.ambiguous_download_failures.push(AmbiguousDownloadFailure {
+                tab_id,
+                url: url.clone(),
+                incognito,
+                candidate_ids,
+                finished_at: now_secs(),
+            });
+            let (_, normal_changed) =
+                self.reconcile_ambiguous_download_failures(tab_id, &url, incognito);
+            self.status_message = if incognito {
+                "Gizli indirme başarısız".to_string()
+            } else {
+                "İndirme başarısız".to_string()
+            };
+            if normal_changed {
+                self.profile.save_background();
+            }
+            return;
+        }
+        let download = self.pending_downloads.remove(matching_indices[0]);
+        let mut normal_changed = false;
+        let finished_at = now_secs();
+        if !download.incognito {
+            let state = if success {
+                DownloadState::Completed
+            } else {
+                DownloadState::Failed
+            };
+            normal_changed = self.mark_normal_download_state(&url, &download.path, state, finished_at);
+        }
+        let (reconciled_failures, reconciled_normal_changed) = self
+            .resolve_download_id_in_ambiguous(
+                download.tab_id,
+                &download.url,
+                download.incognito,
+                download.id,
+            );
+        if download.incognito {
+            self.status_message = match (success, reconciled_failures) {
+                (true, 0) => "Gizli indirme tamamlandı".to_string(),
+                (true, n) => format!("Gizli indirme tamamlandı ({n} indirme başarısız)"),
+                (false, _) => "Gizli indirme başarısız".to_string(),
+            };
+            return;
+        }
+        if !normal_changed && !reconciled_normal_changed {
+            return;
+        }
+        if normal_changed {
+            self.status_message = match (success, reconciled_failures) {
+                (true, 0) => "İndirme tamamlandı".to_string(),
+                (true, n) => format!("İndirme tamamlandı ({n} indirme başarısız)"),
+                (false, _) => "İndirme başarısız".to_string(),
+            };
         } else {
-            DownloadState::Failed
-        };
-        item.finished_at = Some(now_secs());
-        self.status_message = if success {
-            "İndirme tamamlandı".to_string()
-        } else {
-            "İndirme başarısız".to_string()
-        };
+            self.status_message = "İndirme başarısız".to_string();
+        }
         self.profile.save_background();
     }
 
@@ -2512,6 +2729,7 @@ impl Browser {
         self.profile.data.history.clear();
         self.profile.data.downloads.clear();
         self.pending_downloads.clear();
+        self.ambiguous_download_failures.clear();
         self.profile.data.cookies.clear();
         self.status_message = "Geçmiş, indirme ve cookie kayıtları temizlendi".to_string();
         let _ = self.profile.save();
@@ -2685,11 +2903,19 @@ impl Browser {
         }
         let removed = self.profile.data.downloads.remove(idx);
         if removed.state == DownloadState::InProgress {
+            let mut removed_ids = Vec::new();
             self.pending_downloads.retain(|pending| {
-                pending.incognito
-                    || pending.url != removed.url
-                    || removed.path.as_ref() != Some(&pending.path)
+                let drop_pending = !pending.incognito
+                    && pending.url == removed.url
+                    && removed.path.as_ref() == Some(&pending.path);
+                if drop_pending {
+                    removed_ids.push((pending.tab_id, pending.url.clone(), pending.id));
+                }
+                !drop_pending
             });
+            for (tab_id, url, id) in removed_ids {
+                self.drop_deleted_download_from_ambiguous(tab_id, &url, false, id);
+            }
         }
         self.status_message = "İndirme kaydı listeden kaldırıldı".to_string();
         let _ = self.profile.save();
@@ -6693,6 +6919,122 @@ mod tests {
         assert_eq!(browser.profile.data.downloads[0].state, DownloadState::Completed);
         assert_eq!(browser.profile.data.downloads[1].state, DownloadState::Failed);
         assert_eq!(browser.profile.data.downloads[1].path, Some(path_b));
+    }
+
+    #[test]
+    fn duplicate_same_tab_downloads_reconcile_ambiguous_failures_and_release_paths() {
+        let guard = TempProfileGuard::new("download_ambiguous");
+        let mut browser = guard.browser();
+        let tab = browser.new_tab("https://one.example");
+        let other_tab = browser.new_tab("https://two.example");
+        let private_tab = browser.new_incognito_tab("https://secret.example");
+        let url = "https://files.example/report.pdf";
+        let path_1 = guard.dir.join("report.pdf");
+        let path_2 = guard.dir.join("report (1).pdf");
+        let path_3 = guard.dir.join("report (2).pdf");
+        let other_path = guard.dir.join("other.pdf");
+        let private_1 = guard.dir.join("priv1.pdf");
+        let private_2 = guard.dir.join("priv2.pdf");
+
+        // 1) One no-path failure followed by path-based completion reconciles the other
+        //    same-tab download to Failed without touching other tabs or private tabs.
+        browser.record_download_started_for_tab(tab, url.into(), path_1.clone());
+        browser.record_download_started_for_tab(tab, url.into(), path_2.clone());
+        browser.record_download_started_for_tab(other_tab, url.into(), other_path.clone());
+        browser.record_download_started_for_tab(private_tab, url.into(), private_1.clone());
+        browser.record_download_started_for_tab(private_tab, url.into(), private_2.clone());
+
+        browser.record_download_finished_for_tab(tab, url.into(), None, false);
+        assert_eq!(browser.profile.data.downloads[0].state, DownloadState::InProgress);
+        assert_eq!(browser.profile.data.downloads[1].state, DownloadState::InProgress);
+        assert_eq!(browser.profile.data.downloads[2].state, DownloadState::InProgress);
+
+        // A third download started after the failure must not be blamed for it.
+        browser.record_download_started_for_tab(tab, url.into(), path_3.clone());
+        browser.record_download_finished_for_tab(tab, url.into(), Some(path_1.clone()), true);
+        assert_eq!(browser.profile.data.downloads[0].state, DownloadState::Completed);
+        assert_eq!(browser.profile.data.downloads[1].state, DownloadState::Failed);
+        assert!(browser.profile.data.downloads[1].finished_at.is_some());
+        assert_eq!(browser.profile.data.downloads[2].state, DownloadState::InProgress);
+        assert_eq!(browser.profile.data.downloads[3].state, DownloadState::InProgress);
+        // Released target path is reusable once reconciled.
+        assert_eq!(browser.available_download_path(path_2.clone()), path_2);
+
+        // Private ambiguous failures resolve independently without entering profile downloads.
+        browser.record_download_finished_for_tab(private_tab, url.into(), None, false);
+        browser.record_download_finished_for_tab(private_tab, url.into(), None, false);
+        assert_eq!(browser.available_download_path(private_1.clone()), private_1);
+        assert_eq!(browser.available_download_path(private_2.clone()), private_2);
+        assert_eq!(browser.profile.data.downloads.len(), 4);
+
+        // Remaining normal downloads on tab 1 & tab 2 remain unaffected.
+        browser.record_download_finished_for_tab(tab, url.into(), Some(path_3), true);
+        browser.record_download_finished_for_tab(other_tab, url.into(), Some(other_path), true);
+        assert_eq!(browser.profile.data.downloads[2].state, DownloadState::Completed);
+        assert_eq!(browser.profile.data.downloads[3].state, DownloadState::Completed);
+        assert!(browser.pending_downloads.is_empty());
+        assert!(browser.ambiguous_download_failures.is_empty());
+
+        // 2) All no-path failures resolve immediately when failure count reaches pending count.
+        let p_a = guard.dir.join("dup_a.bin");
+        let p_b = guard.dir.join("dup_b.bin");
+        let dup_url = "https://files.example/dup.bin";
+        browser.record_download_started_for_tab(tab, dup_url.into(), p_a.clone());
+        browser.record_download_started_for_tab(tab, dup_url.into(), p_b.clone());
+        browser.record_download_finished_for_tab(tab, dup_url.into(), None, false);
+        browser.record_download_finished_for_tab(tab, dup_url.into(), None, false);
+        assert_eq!(browser.profile.data.downloads[4].state, DownloadState::Failed);
+        assert_eq!(browser.profile.data.downloads[5].state, DownloadState::Failed);
+        assert_eq!(browser.available_download_path(p_a.clone()), p_a);
+        assert_eq!(browser.available_download_path(p_b.clone()), p_b);
+        assert!(browser.pending_downloads.is_empty());
+        assert!(browser.ambiguous_download_failures.is_empty());
+
+        // 3) Deleting one in-progress download does not falsely fail its healthy sibling.
+        let d_a = guard.dir.join("del_a.bin");
+        let d_b = guard.dir.join("del_b.bin");
+        let del_url = "https://files.example/del.bin";
+        browser.record_download_started_for_tab(tab, del_url.into(), d_a);
+        browser.record_download_started_for_tab(tab, del_url.into(), d_b.clone());
+        browser.record_download_finished_for_tab(tab, del_url.into(), None, false);
+        assert!(browser.delete_download_at(6));
+        assert_eq!(browser.profile.data.downloads[6].state, DownloadState::InProgress);
+        browser.record_download_finished_for_tab(tab, del_url.into(), Some(d_b), true);
+        assert_eq!(browser.profile.data.downloads[6].state, DownloadState::Completed);
+        assert!(browser.pending_downloads.is_empty());
+        assert!(browser.ambiguous_download_failures.is_empty());
+    }
+
+    #[test]
+    fn with_profile_marks_interrupted_downloads_failed_after_restart() {
+        let guard = TempProfileGuard::new("download_restart");
+        {
+            let mut browser = guard.browser();
+            browser.profile.data.downloads.push(DownloadItem {
+                url: "https://files.example/unfinished.zip".to_string(),
+                path: Some(guard.dir.join("unfinished.zip")),
+                state: DownloadState::InProgress,
+                started_at: 100,
+                finished_at: None,
+            });
+            browser.profile.data.downloads.push(DownloadItem {
+                url: "https://files.example/done.zip".to_string(),
+                path: Some(guard.dir.join("done.zip")),
+                state: DownloadState::Completed,
+                started_at: 101,
+                finished_at: Some(102),
+            });
+            browser.profile.save().unwrap();
+        }
+        let restarted = guard.browser();
+        assert_eq!(restarted.profile.data.downloads[0].state, DownloadState::Failed);
+        assert!(restarted.profile.data.downloads[0].finished_at.is_some());
+        assert_eq!(restarted.profile.data.downloads[1].state, DownloadState::Completed);
+        assert_eq!(restarted.profile.data.downloads[1].finished_at, Some(102));
+        restarted.profile.flush().unwrap();
+        let disk = std::fs::read_to_string(&guard.path).unwrap();
+        assert!(disk.contains("\"Failed\""));
+        assert!(!disk.contains("\"InProgress\""));
     }
 
     #[test]

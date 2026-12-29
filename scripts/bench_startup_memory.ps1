@@ -53,6 +53,8 @@ function Get-TreeMemoryMb([int]$rootPid) {
     $shellPrivBytes = 0L
     $wvBytes = 0L
     $wvPrivBytes = 0L
+    $otherBytes = 0L
+    $otherPrivBytes = 0L
     $wvCount = 0
     $treeCount = 0
     while ($queue.Count -gt 0) {
@@ -69,6 +71,9 @@ function Get-TreeMemoryMb([int]$rootPid) {
                 $wvBytes += $ws
                 $wvPrivBytes += $priv
                 $wvCount++
+            } else {
+                $otherBytes += $ws
+                $otherPrivBytes += $priv
             }
         }
         if ($childrenByParent.ContainsKey($cur)) {
@@ -87,9 +92,12 @@ function Get-TreeMemoryMb([int]$rootPid) {
         webview2_private_mb = [Math]::Round($wvPrivBytes / 1MB, 2)
         webview2_procs = $wvCount
         other_procs = $otherCount
+        other_mb = [Math]::Round($otherBytes / 1MB, 2)
+        other_private_mb = [Math]::Round($otherPrivBytes / 1MB, 2)
         tree_procs = $treeCount
-        total_mb = [Math]::Round(($shellBytes + $wvBytes) / 1MB, 2)
-        total_private_mb = [Math]::Round(($shellPrivBytes + $wvPrivBytes) / 1MB, 2)
+        # Per-process working sets can include the same shared pages.
+        total_mb = [Math]::Round(($shellBytes + $wvBytes + $otherBytes) / 1MB, 2)
+        total_private_mb = [Math]::Round(($shellPrivBytes + $wvPrivBytes + $otherPrivBytes) / 1MB, 2)
     }
 }
 
@@ -132,7 +140,12 @@ function Select-TabForWake([int]$tabIndex) {
                 if ($items.Count -gt $tabIndex) { $target = $items.Item($tabIndex) }
             }
         } catch [System.InvalidOperationException] {
-            return $sw.ElapsedMilliseconds
+            # Only report a switch when the selection is actually observed.
+            $bar = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $barFilter)
+            if ($bar) {
+                $items = $bar.FindAll([System.Windows.Automation.TreeScope]::Children, $tabFilter)
+                if ($items.Count -gt $tabIndex) { $target = $items.Item($tabIndex) }
+            }
         }
         Start-Sleep -Milliseconds 20
     } while ($sw.ElapsedMilliseconds -lt 7000)
@@ -167,6 +180,7 @@ $tabFilter = [System.Windows.Automation.PropertyCondition]::new($control,[System
 $newFilter = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Yeni Sekme')
 $oldProfile = $env:OXIBROWSER_PROFILE_DIR
 $oldOffline = $env:OXIBROWSER_OFFLINE
+$oldLog = $env:RUST_LOG
 $rows = @()
 $counts = @($TabCounts | Sort-Object -Unique)
 if (!$counts.Count -or $counts[0] -lt 1) { throw 'Positive tab counts required' }
@@ -179,7 +193,13 @@ try {
         $env:OXIBROWSER_PROFILE_DIR = Join-Path $OutDir ('profile-' + [guid]::NewGuid().ToString('N'))
         try {
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $proc = Start-Process -FilePath $ExePath -WindowStyle Hidden -PassThru
+            $options = @{}
+            if ($MeasureWake) {
+                $env:RUST_LOG = 'oxibrowser_bench=debug'
+                $trace = Join-Path $OutDir ("lifecycle-$n-" + [guid]::NewGuid().ToString('N') + '.log')
+                $options.RedirectStandardError = $trace
+            }
+            $proc = Start-Process -FilePath $ExePath -WindowStyle Hidden -PassThru @options
             do {
                 $proc.Refresh()
                 if ($proc.HasExited) { throw 'Browser exited before opening a window' }
@@ -225,6 +245,8 @@ try {
                         webview2_private_mb = $idleMem.webview2_private_mb
                         webview2_procs = $idleMem.webview2_procs
                         other_procs = $idleMem.other_procs
+                        other_mb = $idleMem.other_mb
+                        other_private_mb = $idleMem.other_private_mb
                         tree_procs = $idleMem.tree_procs
                         total_mb = $idleMem.total_mb
                         total_private_mb = $idleMem.total_private_mb
@@ -238,6 +260,8 @@ try {
                     webview2_private_mb = $mem.webview2_private_mb
                     webview2_procs = $mem.webview2_procs
                     other_procs = $mem.other_procs
+                    other_mb = $mem.other_mb
+                    other_private_mb = $mem.other_private_mb
                     tree_procs = $mem.tree_procs
                     total_mb = $mem.total_mb
                     total_private_mb = $mem.total_private_mb
@@ -258,16 +282,25 @@ try {
                         Start-Sleep -Milliseconds $WakeSettleMs
                     }
                     $afterWake = Get-TreeMemoryMb $proc.Id
+                    # The first created tab is selected again. A renderer may be reused.
+                    $events = @(Get-Content -LiteralPath $trace | Where-Object { $_ -match 'view-(created|slept) id=\d+' })
+                    $woke = $null
+                    if ($events.Count -and $events[0] -match 'view-created id=(\d+)') {
+                        $firstId = $Matches[1]
+                        $woke = ($events -join "`n") -match "(?s)view-slept id=$firstId\b.*view-created id=$firstId\b"
+                    }
                     $wake = [pscustomobject]@{
                         tab_index = 0
                         wait_ms = $WakeIdleMs
                         switch_ms = $switchMs
+                        selection_ms = $switchMs
                         before = $beforeWake
                         after = $afterWake
                         delta_mb = [Math]::Round($afterWake.total_mb - $beforeWake.total_mb, 2)
                         delta_private_mb = [Math]::Round($afterWake.total_private_mb - $beforeWake.total_private_mb, 2)
                         delta_webview2_procs = $afterWake.webview2_procs - $beforeWake.webview2_procs
-                        wake_detected = ($afterWake.webview2_procs -gt $beforeWake.webview2_procs)
+                        wake_detected = $woke
+                        renderer_count_increased = ($afterWake.webview2_procs -gt $beforeWake.webview2_procs)
                     }
                 }
             }
@@ -348,4 +381,5 @@ try {
 } finally {
     $env:OXIBROWSER_PROFILE_DIR = $oldProfile
     $env:OXIBROWSER_OFFLINE = $oldOffline
+    $env:RUST_LOG = $oldLog
 }

@@ -464,6 +464,10 @@ impl FaviconCompletionGuard {
         let mut out = self.results.lock().unwrap_or_else(|p| p.into_inner());
         out.push((self.tab_id, std::mem::take(&mut self.host), icon));
     }
+
+    fn disarm(mut self) {
+        self.finished = true;
+    }
 }
 
 impl Drop for FaviconCompletionGuard {
@@ -475,12 +479,17 @@ impl Drop for FaviconCompletionGuard {
     }
 }
 
+const FAVICON_RETRY_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const FAVICON_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
 /// Tembel başlatılan, sınırlı ve paylaşılan Tokio runtime + `reqwest::Client` favicon indiricisi.
 pub struct FaviconFetcher {
     jobs: Option<std::sync::mpsc::SyncSender<(FaviconCompletionGuard, String)>>,
     in_flight: Arc<AtomicUsize>,
     max_in_flight: usize,
     init_failed: bool,
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
 }
 
 impl FaviconFetcher {
@@ -490,11 +499,35 @@ impl FaviconFetcher {
             in_flight: Arc::new(AtomicUsize::new(0)),
             max_in_flight,
             init_failed: false,
+            consecutive_failures: 0,
+            retry_after: None,
         }
     }
 
     pub fn init_failed(&self) -> bool {
         self.init_failed
+    }
+
+    fn compute_retry_backoff(consecutive_failures: u32) -> Duration {
+        let shift = consecutive_failures.saturating_sub(1).min(6);
+        let secs = FAVICON_RETRY_INITIAL_BACKOFF
+            .as_secs()
+            .saturating_mul(1u64 << shift)
+            .min(FAVICON_RETRY_MAX_BACKOFF.as_secs());
+        Duration::from_secs(secs)
+    }
+
+    fn record_worker_failure(&mut self, now: Instant) {
+        self.init_failed = true;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = Self::compute_retry_backoff(self.consecutive_failures);
+        self.retry_after = now.checked_add(delay);
+    }
+
+    fn record_worker_ready(&mut self) {
+        self.init_failed = false;
+        self.consecutive_failures = 0;
+        self.retry_after = None;
     }
 
     #[cfg(test)]
@@ -559,25 +592,36 @@ impl FaviconFetcher {
         })
     }
 
-    pub fn spawn(
+    fn spawn_with<S>(
         &mut self,
         tab_id: u32,
         host: String,
         url: String,
         results: Arc<Mutex<Vec<FaviconFetchResult>>>,
-    ) -> bool {
+        now: Instant,
+        start_worker: S,
+    ) -> bool
+    where
+        S: FnOnce(&Self) -> Option<std::sync::mpsc::SyncSender<(FaviconCompletionGuard, String)>>,
+    {
         if !is_safe_favicon_url(&url) {
+            return false;
+        }
+        if self.jobs.is_none() && self.retry_after.is_some_and(|until| now < until) {
             return false;
         }
         let Some(in_flight_guard) = self.try_acquire() else {
             return false;
         };
         if self.jobs.is_none() {
-            self.jobs = self.start_worker();
-            self.init_failed = false;
+            let Some(tx) = start_worker(self) else {
+                self.record_worker_failure(now);
+                return false;
+            };
+            self.jobs = Some(tx);
         }
         let Some(jobs) = self.jobs.as_ref() else {
-            self.init_failed = true;
+            self.record_worker_failure(now);
             return false;
         };
         let completion = FaviconCompletionGuard {
@@ -587,11 +631,34 @@ impl FaviconFetcher {
             finished: false,
             _in_flight: in_flight_guard,
         };
-        // Başlatma hatasında guard tek sonuç üretir; sonraki istekte yeniden dene.
-        if jobs.try_send((completion, url)).is_err() {
-            self.jobs.take();
+        match jobs.try_send((completion, url)) {
+            Ok(()) => {
+                self.record_worker_ready();
+                true
+            }
+            Err(std::sync::mpsc::TrySendError::Full((guard, _))) => {
+                // Worker yaşıyor ama kanal geçici olarak dolu: kanalı kapatma ve
+                // host için sahte negatif önbellek sonucu üretme.
+                guard.disarm();
+                false
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected((guard, _))) => {
+                self.jobs.take();
+                self.record_worker_failure(now);
+                guard.disarm();
+                false
+            }
         }
-        true
+    }
+
+    pub fn spawn(
+        &mut self,
+        tab_id: u32,
+        host: String,
+        url: String,
+        results: Arc<Mutex<Vec<FaviconFetchResult>>>,
+    ) -> bool {
+        self.spawn_with(tab_id, host, url, results, Instant::now(), Self::start_worker)
     }
 }
 
@@ -963,5 +1030,155 @@ mod tests {
         assert_eq!(out[0].0, 9);
         assert_eq!(out[0].1, "dropped.example");
         assert!(out[0].2.is_none());
+    }
+
+    #[test]
+    fn favicon_fetcher_backs_off_on_launch_and_disconnect_and_keeps_worker_when_full() {
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let mut fetcher = FaviconFetcher::new(2);
+        let t0 = Instant::now();
+        let mut launches = 0usize;
+
+        // 1) Launch failure triggers exponential backoff (1s, then 2s).
+        assert!(!fetcher.spawn_with(
+            1,
+            "a.example".to_string(),
+            "https://a.example/favicon.ico".to_string(),
+            results.clone(),
+            t0,
+            |_| {
+                launches += 1;
+                None
+            },
+        ));
+        assert!(fetcher.init_failed());
+        assert_eq!(launches, 1);
+        assert_eq!(fetcher.in_flight_count(), 0);
+        assert!(results.lock().unwrap().is_empty());
+
+        // Inside 1s window: starter is not invoked again.
+        assert!(!fetcher.spawn_with(
+            1,
+            "b.example".to_string(),
+            "https://b.example/favicon.ico".to_string(),
+            results.clone(),
+            t0 + Duration::from_millis(999),
+            |_| {
+                launches += 1;
+                None
+            },
+        ));
+        assert_eq!(launches, 1);
+        assert!(fetcher.init_failed());
+
+        // At 1s: retries once; failing again doubles backoff to 2s.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(!fetcher.spawn_with(
+            1,
+            "c.example".to_string(),
+            "https://c.example/favicon.ico".to_string(),
+            results.clone(),
+            t1,
+            |_| {
+                launches += 1;
+                None
+            },
+        ));
+        assert_eq!(launches, 2);
+
+        // Inside 2s window: skipped.
+        assert!(!fetcher.spawn_with(
+            1,
+            "d.example".to_string(),
+            "https://d.example/favicon.ico".to_string(),
+            results.clone(),
+            t1 + Duration::from_millis(1999),
+            |_| {
+                launches += 1;
+                None
+            },
+        ));
+        assert_eq!(launches, 2);
+
+        // 2) Disconnected worker clears jobs, records backoff, emits no spurious result, and frees slot.
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(!fetcher.spawn_with(
+            1,
+            "disc.example".to_string(),
+            "https://disc.example/favicon.ico".to_string(),
+            results.clone(),
+            t2,
+            |_| {
+                launches += 1;
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                drop(rx);
+                Some(tx)
+            },
+        ));
+        assert_eq!(launches, 3);
+        assert!(!fetcher.has_worker());
+        assert!(fetcher.init_failed());
+        assert_eq!(fetcher.in_flight_count(), 0);
+        assert!(results.lock().unwrap().is_empty());
+
+        // Backoff is now 4s.
+        assert!(!fetcher.spawn_with(
+            1,
+            "wait.example".to_string(),
+            "https://wait.example/favicon.ico".to_string(),
+            results.clone(),
+            t2 + Duration::from_millis(3999),
+            |_| {
+                launches += 1;
+                None
+            },
+        ));
+        assert_eq!(launches, 3);
+
+        // 3) Full channel keeps worker alive without setting init_failed or pushing failure results.
+        let t3 = t2 + Duration::from_secs(4);
+        let (full_tx, full_rx) = std::sync::mpsc::sync_channel(0);
+        assert!(!fetcher.spawn_with(
+            1,
+            "full.example".to_string(),
+            "https://full.example/favicon.ico".to_string(),
+            results.clone(),
+            t3,
+            |_| {
+                launches += 1;
+                Some(full_tx.clone())
+            },
+        ));
+        assert_eq!(launches, 4);
+        assert!(fetcher.has_worker());
+        assert_eq!(fetcher.in_flight_count(), 0);
+        assert!(results.lock().unwrap().is_empty());
+        drop(full_rx);
+
+        // 4) Healthy worker clears failure state and resets backoff.
+        let (live_tx, live_rx) = std::sync::mpsc::sync_channel(1);
+        fetcher.jobs = Some(live_tx);
+        assert!(fetcher.spawn_with(
+            2,
+            "ok.example".to_string(),
+            "https://ok.example/favicon.ico".to_string(),
+            results.clone(),
+            t3,
+            |_| panic!("existing live worker must be reused"),
+        ));
+        assert!(!fetcher.init_failed());
+        assert_eq!(fetcher.consecutive_failures, 0);
+        assert!(fetcher.retry_after.is_none());
+        let (guard, url) = live_rx.try_recv().unwrap();
+        assert_eq!(url, "https://ok.example/favicon.ico");
+        guard.complete(None);
+        assert_eq!(fetcher.in_flight_count(), 0);
+        assert_eq!(results.lock().unwrap().len(), 1);
+
+        // Backoff cap check.
+        assert_eq!(FaviconFetcher::compute_retry_backoff(1), Duration::from_secs(1));
+        assert_eq!(FaviconFetcher::compute_retry_backoff(2), Duration::from_secs(2));
+        assert_eq!(FaviconFetcher::compute_retry_backoff(7), FAVICON_RETRY_MAX_BACKOFF);
+        assert_eq!(FaviconFetcher::compute_retry_backoff(100), FAVICON_RETRY_MAX_BACKOFF);
     }
 }

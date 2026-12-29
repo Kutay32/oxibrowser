@@ -2676,6 +2676,15 @@ fn should_apply_audio_signal(native_audio_supported: bool, is_native: bool) -> b
     is_native || !native_audio_supported
 }
 
+#[cfg(any(windows, test))]
+fn js_set_dom_audio_enabled_script(enabled: bool) -> &'static str {
+    if enabled {
+        "(function(){if(typeof window.__oxiSetDomAudioEnabled==='function'){window.__oxiSetDomAudioEnabled(true);}})();"
+    } else {
+        "(function(){if(typeof window.__oxiSetDomAudioEnabled==='function'){window.__oxiSetDomAudioEnabled(false);}})();"
+    }
+}
+
 fn js_mute_tab_script(muted: bool) -> String {
     let muted_js = if muted { "true" } else { "false" };
     format!(
@@ -2963,8 +2972,11 @@ mod webview_sync_tests {
         let mute_off = js_mute_tab_script(false);
         assert!(mute_on.contains("__oxiMutedMedia"));
         assert!(mute_on.contains("__oxiTabMuted"));
+        assert!(mute_on.contains("shadowRoot"));
         assert!(mute_on.contains("})(true);"));
         assert!(mute_off.contains("})(false);"));
+        assert!(js_set_dom_audio_enabled_script(false).contains("__oxiSetDomAudioEnabled(false)"));
+        assert!(js_set_dom_audio_enabled_script(true).contains("__oxiSetDomAudioEnabled(true)"));
     }
 
     #[test]
@@ -4211,6 +4223,7 @@ impl BrowserApp {
                 #[cfg(windows)]
                 if native_audio {
                     if let Some(playing) = query_webview_native_playing_audio(webview) {
+                        let _ = webview.evaluate_script(js_set_dom_audio_enabled_script(false));
                         events.push((tab_id, playing, true));
                     }
                 }
@@ -4838,6 +4851,7 @@ impl BrowserApp {
                     Ok(created) => {
                         self.lock_browser().startup_metrics.record_first_webview();
                         self.webviews.insert(id, created.webview);
+                        log::debug!(target: "oxibrowser_bench", "view-created id={id}");
                         let mut state = WebViewAppliedState::default();
                         #[cfg(windows)]
                         {
@@ -5030,6 +5044,7 @@ impl BrowserApp {
         for tab_id in to_sleep {
             let incognito = incognito_ids.contains(&tab_id);
             if let Some(webview) = self.webviews.remove(&tab_id) {
+                log::debug!(target: "oxibrowser_bench", "view-slept id={tab_id}");
                 self.webview_states.remove(&tab_id);
                 self.tab_last_active.remove(&tab_id);
                 self.last_autofill_keys.remove(&tab_id);
@@ -5492,6 +5507,10 @@ impl BrowserApp {
             self.pending_media_audio.clone(),
         );
         #[cfg(windows)]
+        if native_audio_supported {
+            let _ = view.evaluate_script(js_set_dom_audio_enabled_script(false));
+        }
+        #[cfg(windows)]
         let needs_js_mute_resync = initial_muted && !native_mute_supported;
         #[cfg(not(windows))]
         let needs_js_mute_resync = initial_muted;
@@ -5748,8 +5767,16 @@ impl BrowserApp {
                 let _ = webview.clear_all_browsing_data();
             }
         }
-        self.webview_states.remove(&tab_id);
-        self.tab_last_active.remove(&tab_id);
+        clear_tab_runtime_state(
+            tab_id,
+            &mut self.webview_states,
+            &mut self.tab_last_active,
+            &mut self.last_autofill_keys,
+            &self.pending_media_audio,
+            &self.pending_audio_resync,
+            &self.pending_cookie_sweeps,
+            &self.pending_favicon_requests,
+        );
         self.sync_webviews();
         self.tab_scroll_follow_active = true;
         if active_changed {
@@ -6177,30 +6204,15 @@ impl BrowserApp {
         }
     }
 
-    fn sweep_webview_tracker_cookies(
+    fn sweep_webview_tracker_cookies_with_prepared(
         &mut self,
         tab_id: u32,
-        site_url: Option<&str>,
+        sweep: &mut crate::cookies::PreparedCookieSweep,
         force: bool,
     ) -> usize {
-        let (policy, auto_purge, allowlist) = {
-            let browser = self.lock_browser();
-            (
-                browser.profile.data.settings.cookie_policy,
-                browser.profile.data.settings.auto_purge_tracker_cookies,
-                browser.profile.data.settings.cookie_allowlist.clone(),
-            )
-        };
-        if !force && !auto_purge {
+        if sweep.policy() == crate::cookies::CookiePolicyMode::AllowAll {
             return 0;
         }
-        if policy == crate::cookies::CookiePolicyMode::AllowAll {
-            return 0;
-        }
-        let site_host = site_url
-            .and_then(|u| url::Url::parse(u).ok())
-            .and_then(|p| p.host_str().map(str::to_string));
-
         let Some(wv) = self.webviews.get(&tab_id) else {
             return 0;
         };
@@ -6209,12 +6221,16 @@ impl BrowserApp {
             return 0;
         };
 
-        let (surviving, purged, failed) = apply_cookie_sweep(
+        let (surviving, purged, failed) = apply_cookie_sweep_prepared(
             raw_cookies,
-            site_host.as_deref(),
-            policy,
-            &allowlist,
-            |c| (c.name().to_string(), c.domain().unwrap_or("").to_string(), c.path().unwrap_or("/").to_string()),
+            sweep,
+            |c| {
+                (
+                    c.name().to_string(),
+                    c.domain().unwrap_or("").to_string(),
+                    c.path().unwrap_or("/").to_string(),
+                )
+            },
             |c| wv.delete_cookie(c).map_err(|e| e.to_string()),
         );
         if failed > 0 {
@@ -6242,18 +6258,63 @@ impl BrowserApp {
         purged
     }
 
+    #[allow(dead_code)]
+    fn sweep_webview_tracker_cookies(
+        &mut self,
+        tab_id: u32,
+        site_url: Option<&str>,
+        force: bool,
+    ) -> usize {
+        let (policy, auto_purge, allowlist) = {
+            let browser = self.lock_browser();
+            (
+                browser.profile.data.settings.cookie_policy,
+                browser.profile.data.settings.auto_purge_tracker_cookies,
+                browser.profile.data.settings.cookie_allowlist.clone(),
+            )
+        };
+        if !force && !auto_purge {
+            return 0;
+        }
+        if policy == crate::cookies::CookiePolicyMode::AllowAll {
+            return 0;
+        }
+        let site_host = site_url
+            .and_then(|u| url::Url::parse(u).ok())
+            .and_then(|p| p.host_str().map(str::to_string));
+        let mut sweep =
+            crate::cookies::PreparedCookieSweep::new(policy, site_host.as_deref(), &allowlist);
+        self.sweep_webview_tracker_cookies_with_prepared(tab_id, &mut sweep, force)
+    }
+
     fn drain_pending_cookie_sweeps(&mut self) {
         let queued_tab_ids: Vec<u32> = match self.pending_cookie_sweeps.lock() {
             Ok(mut queue) => queue.drain().collect(),
             Err(_) => return,
         };
 
-        let (pending_global_force, scoped_purges) = {
+        let (pending_global_force, scoped_purges, policy, auto_purge, allowlist) = {
             let mut browser = self.lock_browser();
             let global = browser.pending_cookie_purge;
             browser.pending_cookie_purge = false;
             let scoped = std::mem::take(&mut browser.pending_cookie_purge_requests);
-            (global, scoped)
+            let has_force = global || !scoped.is_empty();
+            if !has_force && queued_tab_ids.is_empty() {
+                return;
+            }
+            let policy = browser.profile.data.settings.cookie_policy;
+            let auto_purge = browser.profile.data.settings.auto_purge_tracker_cookies;
+            if !has_force
+                && (!auto_purge || policy == crate::cookies::CookiePolicyMode::AllowAll)
+            {
+                return;
+            }
+            let allowlist = if policy == crate::cookies::CookiePolicyMode::AllowAll {
+                Vec::new()
+            } else {
+                browser.profile.data.settings.cookie_allowlist.clone()
+            };
+            (global, scoped, policy, auto_purge, allowlist)
         };
         let mut pending_normal_force = false;
         let mut pending_incognito_force = Vec::new();
@@ -6270,35 +6331,47 @@ impl BrowserApp {
         let has_force =
             pending_global_force || pending_normal_force || !pending_incognito_force.is_empty();
 
-        if !has_force && queued_tab_ids.is_empty() {
-            return;
-        }
-        let mut live_ids: Vec<u32> = self.webviews.keys().copied().collect();
-        live_ids.sort_unstable();
-        let targets = {
-            let browser = self.lock_browser();
-            let private: HashSet<u32> = browser.tabs.iter()
-                .filter(|tab| tab.incognito)
-                .map(|tab| tab.id)
-                .collect();
-            plan_cookie_sweep_targets(
-                &queued_tab_ids,
-                &live_ids,
-                pending_global_force,
-                pending_normal_force,
-                &pending_incognito_force,
-                |id| private.contains(&id),
-            )
-        };
-
         let mut total_purged = 0usize;
-        for (tab_id, force) in targets {
-            // `wry::WebView::cookies()` normal profildeki tüm alan adlarının çerezlerini döndürdüğü
-            // için normal sekmeler tek turda yalnızca bir kez, `None` ile süpürülür; gizli sekmeler
-            // ise birbirleriyle ve normal depoyla birleştirilmeden ayrı ayrı süpürülür.
-            let purged = self.sweep_webview_tracker_cookies(tab_id, None, force);
-            if force {
-                total_purged += purged;
+        if policy != crate::cookies::CookiePolicyMode::AllowAll {
+            let auto_queue = if auto_purge {
+                queued_tab_ids.as_slice()
+            } else {
+                &[]
+            };
+            let mut live_ids: Vec<u32> = self.webviews.keys().copied().collect();
+            live_ids.sort_unstable();
+            let targets = {
+                let browser = self.lock_browser();
+                let private: HashSet<u32> = browser
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.incognito)
+                    .map(|tab| tab.id)
+                    .collect();
+                plan_cookie_sweep_targets(
+                    auto_queue,
+                    &live_ids,
+                    pending_global_force,
+                    pending_normal_force,
+                    &pending_incognito_force,
+                    |id| private.contains(&id),
+                )
+            };
+
+            if !targets.is_empty() {
+                let mut sweep =
+                    crate::cookies::PreparedCookieSweep::new(policy, None, &allowlist);
+                for (tab_id, force) in targets {
+                    // `wry::WebView::cookies()` normal profildeki tüm alan adlarının çerezlerini
+                    // döndürdüğü için normal sekmeler tek turda yalnızca bir kez, `None` ile
+                    // süpürülür; gizli sekmeler ise birbirleriyle ve normal depoyla
+                    // birleştirilmeden ayrı ayrı süpürülür.
+                    let purged =
+                        self.sweep_webview_tracker_cookies_with_prepared(tab_id, &mut sweep, force);
+                    if force {
+                        total_purged += purged;
+                    }
+                }
             }
         }
 
@@ -7234,6 +7307,8 @@ impl BrowserApp {
                 logical_width,
                 &palette,
             );
+            #[cfg(windows)]
+            self.extension_ui.draw_badges(pixmap, &chrome, logical_width, scale);
         }
         if chrome.bookmarks_bar_open && !self.fullscreen.is_active() {
             chrome_menu::draw_bookmarks_bar(
@@ -7974,11 +8049,9 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
     }
 }
 
-pub fn apply_cookie_sweep<T, M, D>(
+fn apply_cookie_sweep_prepared<T, M, D>(
     raw_cookies: Vec<T>,
-    site_host: Option<&str>,
-    policy: crate::cookies::CookiePolicyMode,
-    allowlist: &[String],
+    sweep: &mut crate::cookies::PreparedCookieSweep,
     meta_fn: M,
     mut delete_fn: D,
 ) -> (Vec<CookieItem>, usize, usize)
@@ -7992,13 +8065,7 @@ where
 
     for raw_cookie in raw_cookies {
         let (name, domain, path) = meta_fn(&raw_cookie);
-        let keep = if crate::cookies::should_purge_cookie(
-            &name,
-            &domain,
-            site_host,
-            policy,
-            allowlist,
-        ) {
+        let keep = if sweep.should_purge(&name, &domain) {
             match delete_fn(&raw_cookie) {
                 Ok(()) => {
                     purged += 1;
@@ -8026,6 +8093,22 @@ where
     }
 
     (surviving, purged, failed)
+}
+
+pub fn apply_cookie_sweep<T, M, D>(
+    raw_cookies: Vec<T>,
+    site_host: Option<&str>,
+    policy: crate::cookies::CookiePolicyMode,
+    allowlist: &[String],
+    meta_fn: M,
+    delete_fn: D,
+) -> (Vec<CookieItem>, usize, usize)
+where
+    M: Fn(&T) -> (String, String, String),
+    D: FnMut(&T) -> Result<(), String>,
+{
+    let mut sweep = crate::cookies::PreparedCookieSweep::new(policy, site_host, allowlist);
+    apply_cookie_sweep_prepared(raw_cookies, &mut sweep, meta_fn, delete_fn)
 }
 
 pub fn build_tab_init_script(
@@ -8092,9 +8175,11 @@ fn shortcut_forwarder_script() -> &'static str {
     reportFavicon();
   }
   window.addEventListener('load', reportFavicon, { once: true });
+  var domAudioEnabled = true;
   var lastAudible = false;
   var audioCheckTimer = null;
   var audioSyncQueued = false;
+  var mediaObserver = null;
   function isElementAudible(el) {
     if (!el || el.paused || el.ended) return false;
     var browserMuted = document.__oxiMutedMedia && document.__oxiMutedMedia.has(el);
@@ -8122,6 +8207,10 @@ fn shortcut_forwarder_script() -> &'static str {
   }
   function syncMediaAudio() {
     audioSyncQueued = false;
+    if (!domAudioEnabled) {
+      stopAudioCheck();
+      return;
+    }
     var audible = hasAudibleMedia(document);
     if (audible !== lastAudible) {
       lastAudible = audible;
@@ -8137,10 +8226,20 @@ fn shortcut_forwarder_script() -> &'static str {
     }
   }
   function scheduleAudioSync() {
-    if (audioSyncQueued) return;
+    if (!domAudioEnabled || audioSyncQueued) return;
     audioSyncQueued = true;
     setTimeout(syncMediaAudio, 100);
   }
+  window.__oxiSetDomAudioEnabled = function (enabled) {
+    domAudioEnabled = !!enabled;
+    if (!domAudioEnabled) {
+      audioSyncQueued = false;
+      lastAudible = false;
+      stopAudioCheck();
+    } else {
+      syncMediaAudio();
+    }
+  };
   function enforceTabMuteOn(el) {
     if (!document.__oxiTabMuted || !el || el.muted) return;
     var set = document.__oxiMutedMedia;
@@ -8159,11 +8258,11 @@ fn shortcut_forwarder_script() -> &'static str {
   }
   document.addEventListener('play', function (e) {
     enforceTabMuteOn(e.target);
-    syncMediaAudio();
+    if (domAudioEnabled) syncMediaAudio();
   }, true);
   document.addEventListener('playing', function (e) {
     enforceTabMuteOn(e.target);
-    syncMediaAudio();
+    if (domAudioEnabled) syncMediaAudio();
   }, true);
   document.addEventListener('pause', syncMediaAudio, true);
   document.addEventListener('ended', syncMediaAudio, true);
@@ -8187,8 +8286,8 @@ fn shortcut_forwarder_script() -> &'static str {
   // play/playing capture handles dynamically added players. Only watch for
   // removal while a player is active, without walking every added subtree.
   if (typeof MutationObserver !== 'undefined') {
-    var mediaObserver = new MutationObserver(function (mutations) {
-      if (!lastAudible) return;
+    mediaObserver = new MutationObserver(function (mutations) {
+      if (!domAudioEnabled || !lastAudible) return;
       for (var i = 0; i < mutations.length; i++) {
         if (mutations[i].removedNodes.length) {
           scheduleAudioSync();
@@ -8538,6 +8637,33 @@ fn should_store_favicon_result(tab: Option<&crate::browser::Tab>, host: &str) ->
         .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
         .as_deref()
         == Some(host)
+}
+
+fn clear_tab_runtime_state(
+    tab_id: u32,
+    webview_states: &mut HashMap<u32, WebViewAppliedState>,
+    tab_last_active: &mut HashMap<u32, Instant>,
+    last_autofill_keys: &mut HashMap<u32, String>,
+    pending_media_audio: &Arc<Mutex<Vec<(u32, bool, bool)>>>,
+    pending_audio_resync: &Arc<Mutex<HashSet<u32>>>,
+    pending_cookie_sweeps: &Arc<Mutex<HashSet<u32>>>,
+    pending_favicon_requests: &Arc<Mutex<Vec<(u32, String, String)>>>,
+) {
+    webview_states.remove(&tab_id);
+    tab_last_active.remove(&tab_id);
+    last_autofill_keys.remove(&tab_id);
+    if let Ok(mut q) = pending_media_audio.lock() {
+        q.retain(|&(id, _, _)| id != tab_id);
+    }
+    if let Ok(mut q) = pending_audio_resync.lock() {
+        q.remove(&tab_id);
+    }
+    if let Ok(mut q) = pending_cookie_sweeps.lock() {
+        q.remove(&tab_id);
+    }
+    if let Ok(mut q) = pending_favicon_requests.lock() {
+        q.retain(|&(id, _, _)| id != tab_id);
+    }
 }
 
 /// Tek bir süpürme turunda ortak normal çerez deposunu en fazla bir kez seçer;
@@ -10918,6 +11044,9 @@ mod tests {
         assert!(!script.contains("node.querySelector('audio, video')"));
         assert!(script.contains("__oxiMutedMedia"));
         assert!(script.contains("__oxiTabMuted"));
+        assert!(script.contains("__oxiSetDomAudioEnabled"));
+        assert!(script.contains("if (!domAudioEnabled)"));
+        assert!(script.contains("if (!domAudioEnabled || !lastAudible) return;"));
         assert!(script.contains("setInterval(syncMediaAudio, 1500)"));
         assert!(script.contains("clearInterval(audioCheckTimer)"));
     }
@@ -10948,6 +11077,68 @@ mod tests {
         assert_eq!(failed, 1);
         let names: Vec<&str> = surviving.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["SAPISID", "_fbp"]);
+
+        let allowlist = vec![" .Example.COM. ".to_string(), "   ".to_string()];
+        let (allow_surviving, allow_purged, allow_failed) = apply_cookie_sweep(
+            vec![
+                ("_ga", ".sub.example.com", "/"),
+                ("_fbp", "other.example", "/"),
+                ("SAPISID", ".google.com", "/"),
+            ],
+            None,
+            CookiePolicyMode::StandardBlockTrackers,
+            &allowlist,
+            |&(n, d, p)| (n.to_string(), d.to_string(), p.to_string()),
+            |_| Ok(()),
+        );
+        assert_eq!(allow_purged, 1);
+        assert_eq!(allow_failed, 0);
+        let allow_names: Vec<&str> = allow_surviving.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(allow_names, vec!["_ga", "SAPISID"]);
+    }
+
+    #[test]
+    fn clear_tab_runtime_state_matches_sleep_cleanup_and_preserves_other_tabs() {
+        let mut webview_states = HashMap::new();
+        webview_states.insert(1, WebViewAppliedState::default());
+        webview_states.insert(2, WebViewAppliedState::default());
+        let mut tab_last_active = HashMap::new();
+        let now = Instant::now();
+        tab_last_active.insert(1, now);
+        tab_last_active.insert(2, now);
+        let mut last_autofill_keys = HashMap::new();
+        last_autofill_keys.insert(1, "k1".to_string());
+        last_autofill_keys.insert(2, "k2".to_string());
+        let pending_media_audio = Arc::new(Mutex::new(vec![(1, true, false), (1, false, true), (2, true, true)]));
+        let pending_audio_resync = Arc::new(Mutex::new([1u32, 2u32].into_iter().collect()));
+        let pending_cookie_sweeps = Arc::new(Mutex::new([1u32, 2u32].into_iter().collect()));
+        let pending_favicon_requests = Arc::new(Mutex::new(vec![
+            (1, "https://a.example".to_string(), "https://a.example/favicon.ico".to_string()),
+            (2, "https://b.example".to_string(), "https://b.example/favicon.ico".to_string()),
+        ]));
+
+        clear_tab_runtime_state(
+            1,
+            &mut webview_states,
+            &mut tab_last_active,
+            &mut last_autofill_keys,
+            &pending_media_audio,
+            &pending_audio_resync,
+            &pending_cookie_sweeps,
+            &pending_favicon_requests,
+        );
+
+        assert!(!webview_states.contains_key(&1));
+        assert!(webview_states.contains_key(&2));
+        assert!(!tab_last_active.contains_key(&1));
+        assert!(tab_last_active.contains_key(&2));
+        assert!(!last_autofill_keys.contains_key(&1));
+        assert!(last_autofill_keys.contains_key(&2));
+        assert_eq!(*pending_media_audio.lock().unwrap(), vec![(2, true, true)]);
+        assert_eq!(*pending_audio_resync.lock().unwrap(), [2u32].into_iter().collect());
+        assert_eq!(*pending_cookie_sweeps.lock().unwrap(), [2u32].into_iter().collect());
+        assert_eq!(pending_favicon_requests.lock().unwrap().len(), 1);
+        assert_eq!(pending_favicon_requests.lock().unwrap()[0].0, 2);
     }
 
     #[test]
