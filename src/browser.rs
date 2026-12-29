@@ -39,7 +39,7 @@ pub struct Tab {
     pub history_pos: usize,
     #[serde(default = "default_zoom_percent")]
     pub zoom_percent: u16,
-    #[serde(default)]
+    #[serde(skip)]
     pub loading: bool,
     #[serde(default)]
     pub incognito: bool,
@@ -127,7 +127,7 @@ fn default_avatar_color() -> u32 {
     0x4285F4
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfile {
     #[serde(default = "default_display_name")]
     pub display_name: String,
@@ -160,7 +160,7 @@ pub enum HistoryClearRange {
     All,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserSettings {
     pub default_search_url: String,
@@ -298,12 +298,221 @@ fn compact_snapshot_json(raw: &str) -> String {
     result
 }
 
+struct Shared<T: ?Sized>(Arc<T>);
+
+impl<T: ?Sized> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized + Serialize> Serialize for Shared<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+fn empty_shared_slice<T>() -> Shared<[T]> {
+    Shared(Arc::from(Vec::<T>::new()))
+}
+
+fn refresh_shared_slice<T: Clone + PartialEq>(
+    slot: &mut Shared<[T]>,
+    current: &[T],
+) -> Shared<[T]> {
+    if slot.0.as_ref() != current {
+        slot.0 = Arc::from(current);
+    }
+    slot.clone()
+}
+
+#[derive(Clone, Serialize)]
+struct TabSnapshot {
+    id: u32,
+    title: Shared<str>,
+    url: Shared<str>,
+    history: Shared<[String]>,
+    history_pos: usize,
+    zoom_percent: u16,
+    incognito: bool,
+    pinned: bool,
+    group_id: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct ProfileSnapshot {
+    tab_groups: Shared<[crate::tab_groups::TabGroup]>,
+    settings: Shared<BrowserSettings>,
+    bookmarks: Shared<[Bookmark]>,
+    history: Shared<[HistoryEntry]>,
+    downloads: Shared<[DownloadItem]>,
+    passwords: Shared<[PasswordCredential]>,
+    cookies: Shared<[CookieItem]>,
+    extensions: Shared<[ExtensionItem]>,
+    session_tabs: Shared<[TabSnapshot]>,
+    active_tab: usize,
+}
+
+struct CachedProfileSnapshot {
+    tab_groups: Shared<[crate::tab_groups::TabGroup]>,
+    settings: Option<Shared<BrowserSettings>>,
+    bookmarks: Shared<[Bookmark]>,
+    history: Shared<[HistoryEntry]>,
+    downloads: Shared<[DownloadItem]>,
+    passwords: Shared<[PasswordCredential]>,
+    cookies: Shared<[CookieItem]>,
+    extensions: Shared<[ExtensionItem]>,
+    session_tabs: Shared<[TabSnapshot]>,
+}
+
+impl Default for CachedProfileSnapshot {
+    fn default() -> Self {
+        Self {
+            tab_groups: empty_shared_slice(),
+            settings: None,
+            bookmarks: empty_shared_slice(),
+            history: empty_shared_slice(),
+            downloads: empty_shared_slice(),
+            passwords: empty_shared_slice(),
+            cookies: empty_shared_slice(),
+            extensions: empty_shared_slice(),
+            session_tabs: empty_shared_slice(),
+        }
+    }
+}
+
+fn tab_matches_snapshot(snap: &TabSnapshot, tab: &Tab) -> bool {
+    snap.id == tab.id
+        && snap.title.0.as_ref() == tab.title.as_str()
+        && snap.url.0.as_ref() == tab.url.as_str()
+        && snap.history.0.as_ref() == tab.history.as_slice()
+        && snap.history_pos == tab.history_pos
+        && snap.zoom_percent == tab.zoom_percent
+        && snap.incognito == tab.incognito
+        && snap.pinned == tab.pinned
+        && snap.group_id == tab.group_id
+}
+
+fn build_tab_snapshot(tab: &Tab, prev: Option<&TabSnapshot>) -> TabSnapshot {
+    match prev {
+        Some(p) => TabSnapshot {
+            id: tab.id,
+            title: if p.title.0.as_ref() == tab.title.as_str() {
+                p.title.clone()
+            } else {
+                Shared(Arc::from(tab.title.as_str()))
+            },
+            url: if p.url.0.as_ref() == tab.url.as_str() {
+                p.url.clone()
+            } else {
+                Shared(Arc::from(tab.url.as_str()))
+            },
+            history: if p.history.0.as_ref() == tab.history.as_slice() {
+                p.history.clone()
+            } else {
+                Shared(Arc::from(tab.history.as_slice()))
+            },
+            history_pos: tab.history_pos,
+            zoom_percent: tab.zoom_percent,
+            incognito: tab.incognito,
+            pinned: tab.pinned,
+            group_id: tab.group_id,
+        },
+        None => TabSnapshot {
+            id: tab.id,
+            title: Shared(Arc::from(tab.title.as_str())),
+            url: Shared(Arc::from(tab.url.as_str())),
+            history: Shared(Arc::from(tab.history.as_slice())),
+            history_pos: tab.history_pos,
+            zoom_percent: tab.zoom_percent,
+            incognito: tab.incognito,
+            pinned: tab.pinned,
+            group_id: tab.group_id,
+        },
+    }
+}
+
+fn refresh_session_tabs(
+    slot: &mut Shared<[TabSnapshot]>,
+    current: &[Tab],
+) -> Shared<[TabSnapshot]> {
+    let rebuilt = {
+        let prev_tabs = slot.0.as_ref();
+        let unchanged = prev_tabs.len() == current.len()
+            && prev_tabs
+                .iter()
+                .zip(current.iter())
+                .all(|(snap, tab)| tab_matches_snapshot(snap, tab));
+        if unchanged {
+            None
+        } else {
+            let ids_match = prev_tabs.len() == current.len()
+                && prev_tabs
+                    .iter()
+                    .zip(current.iter())
+                    .all(|(snap, tab)| snap.id == tab.id);
+            let prev_by_id: Option<HashMap<u32, &TabSnapshot>> = if ids_match {
+                None
+            } else {
+                Some(prev_tabs.iter().map(|snap| (snap.id, snap)).collect())
+            };
+            Some(
+                current
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tab)| {
+                        let prev = match &prev_by_id {
+                            Some(map) => map.get(&tab.id).copied(),
+                            None => prev_tabs.get(idx),
+                        };
+                        build_tab_snapshot(tab, prev)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    if let Some(rebuilt) = rebuilt {
+        slot.0 = Arc::from(rebuilt);
+    }
+    slot.clone()
+}
+
+impl CachedProfileSnapshot {
+    fn snapshot(&mut self, data: &ProfileData) -> ProfileSnapshot {
+        let settings = match &self.settings {
+            Some(prev) if prev.0.as_ref() == &data.settings => prev.clone(),
+            _ => {
+                let next = Shared(Arc::new(data.settings.clone()));
+                self.settings = Some(next.clone());
+                next
+            }
+        };
+        ProfileSnapshot {
+            tab_groups: refresh_shared_slice(&mut self.tab_groups, &data.tab_groups),
+            settings,
+            bookmarks: refresh_shared_slice(&mut self.bookmarks, &data.bookmarks),
+            history: refresh_shared_slice(&mut self.history, &data.history),
+            downloads: refresh_shared_slice(&mut self.downloads, &data.downloads),
+            passwords: refresh_shared_slice(&mut self.passwords, &data.passwords),
+            cookies: refresh_shared_slice(&mut self.cookies, &data.cookies),
+            extensions: refresh_shared_slice(&mut self.extensions, &data.extensions),
+            session_tabs: refresh_session_tabs(&mut self.session_tabs, &data.session_tabs),
+            active_tab: data.active_tab,
+        }
+    }
+}
+
+struct ProfileWriterState {
+    writer: crate::hw_accel::AsyncProfileWriter,
+    cache: std::sync::Mutex<CachedProfileSnapshot>,
+}
+
 #[derive(Clone)]
 pub struct ProfileStore {
     pub path: PathBuf,
     pub data: ProfileData,
     pub vault: VaultCipher,
-    bg_writer: Arc<OnceLock<crate::hw_accel::AsyncProfileWriter>>,
+    bg_writer: Arc<OnceLock<ProfileWriterState>>,
 }
 
 impl std::fmt::Debug for ProfileStore {
@@ -365,11 +574,15 @@ impl ProfileStore {
     }
 
     fn queue_save(&self) -> Result<(), String> {
-        let writer = self.bg_writer.get_or_init(|| {
-            crate::hw_accel::AsyncProfileWriter::new(self.path.clone())
+        let state = self.bg_writer.get_or_init(|| ProfileWriterState {
+            writer: crate::hw_accel::AsyncProfileWriter::new(self.path.clone()),
+            cache: std::sync::Mutex::new(CachedProfileSnapshot::default()),
         });
-        let snapshot = self.data.clone();
-        writer.enqueue_serialize(move || {
+        let snapshot = match state.cache.lock() {
+            Ok(mut cache) => cache.snapshot(&self.data),
+            Err(poisoned) => poisoned.into_inner().snapshot(&self.data),
+        };
+        state.writer.enqueue_serialize(move || {
             serde_json::to_vec_pretty(&snapshot)
                 .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
         })
@@ -386,13 +599,13 @@ impl ProfileStore {
 
     pub fn flush(&self) -> Result<(), String> {
         match self.bg_writer.get() {
-            Some(writer) => writer.flush(),
+            Some(state) => state.writer.flush(),
             None => Ok(()),
         }
     }
 
     pub fn last_write_error(&self) -> Option<String> {
-        self.bg_writer.get().and_then(|w| w.last_error())
+        self.bg_writer.get().and_then(|s| s.writer.last_error())
     }
 }
 
@@ -704,7 +917,7 @@ impl Browser {
     pub fn toggle_auto_purge_tracker_cookies(&mut self) {
         let next = !self.profile.data.settings.auto_purge_tracker_cookies;
         self.profile.data.settings.auto_purge_tracker_cookies = next;
-        let _ = self.profile.save();
+        self.profile.save_background();
         self.status_message = if next {
             "Otomatik izleyici çerez temizliği açıldı.".to_string()
         } else {
@@ -751,22 +964,27 @@ impl Browser {
         }
     }
 
-    pub fn toggle_ubol_adblock(&mut self) -> bool {
+    fn toggle_ubol_adblock_state(&mut self) -> bool {
         let next = !self.profile.data.settings.adblock_ubol_enabled;
         self.profile.data.settings.adblock_ubol_enabled = next;
         self.profile.data.settings.shield_enabled = Some(next);
         self.shield.enabled = next;
-        let _ = crate::extensions::sync_all_active_extensions(
-            &self.profile_dir(),
-            next,
-            &self.profile.data.extensions,
-        );
-        let _ = self.profile.save();
         self.status_message = if next {
             "Reklam engelleyici (uBlock Origin Lite + OxiShield) açıldı.".to_string()
         } else {
             "Reklam engelleyici kapatıldı (tehlikeli şemalar hâlâ engellenir).".to_string()
         };
+        next
+    }
+
+    pub fn toggle_ubol_adblock(&mut self) -> bool {
+        let next = self.toggle_ubol_adblock_state();
+        let _ = crate::extensions::sync_all_active_extensions(
+            &self.profile_dir(),
+            next,
+            &self.profile.data.extensions,
+        );
+        self.profile.save_background();
         next
     }
 
@@ -811,7 +1029,7 @@ impl Browser {
     pub fn toggle_new_tab_uses_home(&mut self) -> bool {
         let next = !self.profile.data.settings.new_tab_uses_home;
         self.profile.data.settings.new_tab_uses_home = next;
-        let _ = self.profile.save();
+        self.profile.save_background();
         self.status_message = if next {
             "Yeni sekmeler artık ana sayfa adresini açacak.".to_string()
         } else {
@@ -1107,13 +1325,13 @@ impl Browser {
     pub fn toggle_bookmarks_bar(&mut self) -> bool {
         let next = !self.profile.data.settings.show_bookmarks_bar;
         self.profile.data.settings.show_bookmarks_bar = next;
-        let _ = self.profile.save();
+        self.profile.save_background();
         next
     }
 
     pub fn set_theme_mode(&mut self, mode: crate::theme::ThemeMode) {
         self.profile.data.settings.theme_mode = mode;
-        let _ = self.profile.save();
+        self.profile.save_background();
         self.status_message = format!("Tema: {}", mode.label_tr());
     }
 
@@ -1130,7 +1348,7 @@ impl Browser {
     pub fn toggle_vertical_tabs(&mut self) -> bool {
         let next = !self.profile.data.settings.vertical_tabs;
         self.profile.data.settings.vertical_tabs = next;
-        let _ = self.profile.save();
+        self.profile.save_background();
         self.status_message = if next {
             "Dikey sekmeler açıldı.".to_string()
         } else {
@@ -1202,7 +1420,7 @@ impl Browser {
         item.enabled = !item.enabled;
         let name = item.name.clone();
         let enabled = item.enabled;
-        let _ = self.profile.save();
+        self.profile.save_background();
         self.status_message = if enabled {
             format!("{name} etkinleştirildi (yeni sekmelerde yüklenir).")
         } else {
@@ -1357,7 +1575,6 @@ impl Browser {
                     "HTTPS-Only modu kapatıldı.".to_string()
                 };
             }
-            let _ = self.profile.save();
             let target_page = if url == "about:shield-https-toggle"
                 && self.current_url == "about:settings"
             {
@@ -1622,7 +1839,7 @@ impl Browser {
         }
 
         if url == "about:adblock-toggle" {
-            self.toggle_ubol_adblock();
+            self.toggle_ubol_adblock_state();
             return self.finish_internal_action("about:settings");
         }
 
@@ -3253,16 +3470,58 @@ impl Browser {
         self.profile.save_background();
     }
 
+    fn sync_tab_in_place(dst: &mut Tab, src: &Tab) {
+        dst.id = src.id;
+        if dst.title != src.title {
+            dst.title.clone_from(&src.title);
+        }
+        if dst.url != src.url {
+            dst.url.clone_from(&src.url);
+        }
+        if dst.history != src.history {
+            dst.history.clone_from(&src.history);
+        }
+        dst.history_pos = src.history_pos;
+        dst.zoom_percent = src.zoom_percent;
+        dst.loading = src.loading;
+        dst.incognito = src.incognito;
+        dst.pinned = src.pinned;
+        dst.group_id = src.group_id;
+        dst.audible = src.audible;
+        dst.muted = src.muted;
+        if dst.favicon_url != src.favicon_url {
+            dst.favicon_url.clone_from(&src.favicon_url);
+        }
+    }
+
     fn store_session(data: &mut ProfileData, tabs: &[Tab], active: usize, groups: &crate::tab_groups::TabGroupRegistry) {
-        let normal: Vec<_> = tabs.iter()
-            .filter(|tab| !tab.incognito && tab.url != "about:profile-save")
-            .cloned().collect();
+        let mut pos = 0usize;
+        for tab in tabs.iter().filter(|tab| !tab.incognito && tab.url != "about:profile-save") {
+            if let Some(dst) = data.session_tabs.get_mut(pos) {
+                Self::sync_tab_in_place(dst, tab);
+            } else {
+                data.session_tabs.push(tab.clone());
+            }
+            pos += 1;
+        }
+        data.session_tabs.truncate(pos);
         data.active_tab = tabs.get(active)
-            .and_then(|selected| normal.iter().position(|tab| tab.id == selected.id))
-            .unwrap_or_else(|| active.min(normal.len().saturating_sub(1)));
-        data.tab_groups = groups.groups().iter()
-            .filter(|g| normal.iter().any(|t| t.group_id == Some(g.id))).cloned().collect();
-        data.session_tabs = normal;
+            .and_then(|selected| data.session_tabs.iter().position(|tab| tab.id == selected.id))
+            .unwrap_or_else(|| active.min(data.session_tabs.len().saturating_sub(1)));
+        let mut group_pos = 0usize;
+        for g in groups.groups() {
+            if data.session_tabs.iter().any(|t| t.group_id == Some(g.id)) {
+                if let Some(dst) = data.tab_groups.get_mut(group_pos) {
+                    if dst != g {
+                        dst.clone_from(g);
+                    }
+                } else {
+                    data.tab_groups.push(g.clone());
+                }
+                group_pos += 1;
+            }
+        }
+        data.tab_groups.truncate(group_pos);
     }
 
     pub fn origin_for_url(url: &str) -> Option<String> {
@@ -3322,7 +3581,6 @@ impl Browser {
             let extra = self.profile.data.history.len() - 2000;
             self.profile.data.history.drain(0..extra);
         }
-        self.profile.save_background();
     }
 
 
@@ -6074,6 +6332,116 @@ mod tests {
     }
 
     #[test]
+    fn profile_snapshot_reuses_unchanged_arcs_and_matches_pretty_json() {
+        let g = TempProfileGuard::new("snapshot_share");
+        let mut browser = g.browser();
+        let t1 = browser.new_tab("https://one.example");
+        let t2 = browser.new_tab("https://two.example");
+        browser.new_incognito_tab("https://secret.example");
+        browser.new_tab("about:profile-save");
+        if let Some(tab) = browser.tab_mut(t1) {
+            tab.history = (0..20).map(|i| format!("https://one.example/{i}")).collect();
+            tab.history_pos = 19;
+        }
+        if let Some(tab) = browser.tab_mut(t2) {
+            tab.history = (0..10).map(|i| format!("https://two.example/{i}")).collect();
+            tab.history_pos = 9;
+        }
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Rust".to_string(),
+            url: "https://www.rust-lang.org".to_string(),
+            created_at: 1,
+        });
+        browser.profile.data.history.push(HistoryEntry {
+            title: "One".to_string(),
+            url: "https://one.example/19".to_string(),
+            visited_at: 2,
+        });
+        browser.profile.data.settings.shield_enabled = Some(true);
+        browser.persist_session();
+        browser.profile.flush().unwrap();
+
+        let mut cache = CachedProfileSnapshot::default();
+        let first = cache.snapshot(&browser.profile.data);
+        let first_json = serde_json::to_string_pretty(&first).unwrap();
+        let expected_first = serde_json::to_string_pretty(&browser.profile.data).unwrap();
+        assert_eq!(first_json, expected_first);
+        assert_eq!(first.session_tabs.0.len(), 2);
+
+        browser.update_tab_title(t1, "Güncel Başlık");
+        browser.profile.flush().unwrap();
+
+        let second = cache.snapshot(&browser.profile.data);
+        assert!(Arc::ptr_eq(&first.bookmarks.0, &second.bookmarks.0));
+        assert!(Arc::ptr_eq(&first.history.0, &second.history.0));
+        assert!(Arc::ptr_eq(&first.settings.0, &second.settings.0));
+        assert!(Arc::ptr_eq(&first.tab_groups.0, &second.tab_groups.0));
+        assert!(Arc::ptr_eq(&first.session_tabs.0[0].url.0, &second.session_tabs.0[0].url.0));
+        assert!(Arc::ptr_eq(
+            &first.session_tabs.0[0].history.0,
+            &second.session_tabs.0[0].history.0
+        ));
+        assert!(Arc::ptr_eq(
+            &first.session_tabs.0[1].title.0,
+            &second.session_tabs.0[1].title.0
+        ));
+        assert!(Arc::ptr_eq(
+            &first.session_tabs.0[1].history.0,
+            &second.session_tabs.0[1].history.0
+        ));
+        assert!(!Arc::ptr_eq(
+            &first.session_tabs.0[0].title.0,
+            &second.session_tabs.0[0].title.0
+        ));
+        assert_eq!(second.session_tabs.0[0].title.0.as_ref(), "Güncel Başlık");
+
+        let disk = std::fs::read_to_string(&g.path).unwrap();
+        let expected_second = serde_json::to_string_pretty(&browser.profile.data).unwrap();
+        assert_eq!(disk, expected_second);
+        assert!(!disk.contains("secret.example"));
+        assert!(!disk.contains("about:profile-save"));
+    }
+
+    #[test]
+    fn finish_tab_load_persists_history_and_session_together() {
+        let g = TempProfileGuard::new("finish_load_history");
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("about:welcome");
+        browser.update_tab_title(tab_id, "Örnek Sayfa");
+        browser.finish_tab_load(tab_id, "https://example.test/page");
+        browser.profile.flush().unwrap();
+
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.history.len(), 1);
+        assert_eq!(reloaded.data.history[0].url, "https://example.test/page");
+        assert_eq!(reloaded.data.session_tabs.len(), 1);
+        assert_eq!(reloaded.data.session_tabs[0].url, "https://example.test/page");
+        assert_eq!(reloaded.data.session_tabs[0].title, "Örnek Sayfa");
+    }
+
+    #[test]
+    fn interactive_preferences_persist_after_flush() {
+        let g = TempProfileGuard::new("interactive_prefs_flush");
+        let mut browser = g.browser();
+        browser.set_theme_mode(crate::theme::ThemeMode::Dark);
+        assert!(browser.toggle_vertical_tabs());
+        assert!(browser.toggle_bookmarks_bar());
+        assert!(browser.toggle_new_tab_uses_home());
+        browser.toggle_auto_purge_tracker_cookies();
+        assert!(!browser.toggle_ubol_adblock());
+        browser.profile.flush().unwrap();
+
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.settings.theme_mode, crate::theme::ThemeMode::Dark);
+        assert!(reloaded.data.settings.vertical_tabs);
+        assert!(reloaded.data.settings.show_bookmarks_bar);
+        assert!(reloaded.data.settings.new_tab_uses_home);
+        assert!(!reloaded.data.settings.auto_purge_tracker_cookies);
+        assert!(!reloaded.data.settings.adblock_ubol_enabled);
+        assert_eq!(reloaded.data.settings.shield_enabled, Some(false));
+    }
+
+    #[test]
     fn restore_session_rehydrates_tabs_and_active_index() {
         let g = TempProfileGuard::new("session_restore");
         let mut browser = g.browser();
@@ -7573,6 +7941,7 @@ mod tests {
 
         let _ = browser.plan_navigation("about:action/toggle-vertical-tabs");
         assert!(browser.profile.data.settings.vertical_tabs);
+        browser.profile.flush().unwrap();
 
         let reloaded = ProfileStore::load_from_path(guard.path.clone());
         assert!(reloaded.data.settings.vertical_tabs);
@@ -7595,6 +7964,7 @@ mod tests {
         assert!(browser.profile.data.settings.adblock_ubol_enabled);
         assert_eq!(browser.profile.data.settings.shield_enabled, Some(false));
         assert!(browser.profile.data.settings.shield_https_only);
+        browser.profile.flush().unwrap();
 
         let reloaded = Browser::with_profile(ProfileStore::load_from_path(guard.path.clone()));
         assert!(!reloaded.shield.enabled);
@@ -7604,6 +7974,7 @@ mod tests {
         let mut browser = reloaded;
         let _ = browser.plan_navigation("about:shield-toggle");
         let _ = browser.plan_navigation("about:shield-https-toggle");
+        browser.profile.flush().unwrap();
         let reloaded2 = Browser::with_profile(ProfileStore::load_from_path(guard.path.clone()));
         assert!(reloaded2.shield.enabled);
         assert!(!reloaded2.shield.https_only);
