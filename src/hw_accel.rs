@@ -165,7 +165,33 @@ pub fn protect_split_panes(candidates: &mut Vec<u32>, split: &crate::tab_groups:
 
 /// Ses çalan (`audible`) sekmeleri hem otomatik hem manuel uyutma listesinden çıkarır.
 pub fn protect_audible_tabs(candidates: &mut Vec<u32>, audible_tab_ids: &[u32]) {
-    candidates.retain(|id| !audible_tab_ids.contains(id));
+    if audible_tab_ids.is_empty() {
+        return;
+    }
+    if audible_tab_ids.len() <= 8 {
+        candidates.retain(|id| !audible_tab_ids.contains(id));
+    } else {
+        let audible: std::collections::HashSet<u32> = audible_tab_ids.iter().copied().collect();
+        candidates.retain(|id| !audible.contains(id));
+    }
+}
+
+/// Pencere küçültülmüş veya boyutsuzsa çizim ve animasyon zamanlayıcılarını bekletir.
+pub fn is_window_drawable(is_minimized: Option<bool>, width: u32, height: u32) -> bool {
+    is_minimized != Some(true) && width > 0 && height > 0
+}
+
+/// Yükleme animasyonunun başlangıç anını aktif sekme bazında korur;
+/// aynı sekmede uzun yükleme ve yönlendirmeler süre tavanını sıfırlamaz.
+pub fn resolve_loading_anim_start(
+    previous: Option<(Option<u32>, std::time::Instant)>,
+    active_tab_id: Option<u32>,
+    now: std::time::Instant,
+) -> (std::time::Instant, bool) {
+    match previous {
+        Some((prev_tab_id, started)) if prev_tab_id == active_tab_id => (started, false),
+        _ => (now, true),
+    }
 }
 
 /// Yükleme animasyonunun süre sınırı içinde kalan süresini döndürür;
@@ -600,6 +626,57 @@ mod tests {
             protect_audible_tabs(&mut ids, &[2]);
             assert_eq!(ids, vec![6]);
         }
+
+        let mut many_candidates: Vec<u32> = (0..50).collect();
+        let many_audible: Vec<u32> = (0..50).filter(|id| id % 2 == 0).collect();
+        protect_audible_tabs(&mut many_candidates, &[]);
+        assert_eq!(many_candidates.len(), 50);
+        protect_audible_tabs(&mut many_candidates, &many_audible);
+        assert_eq!(many_candidates, (0..50).filter(|id| id % 2 == 1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn minimized_or_zero_size_window_is_not_drawable() {
+        assert!(!is_window_drawable(Some(true), 1200, 800));
+        assert!(!is_window_drawable(Some(true), 0, 0));
+        assert!(!is_window_drawable(Some(false), 0, 800));
+        assert!(!is_window_drawable(Some(false), 1200, 0));
+        assert!(!is_window_drawable(None, 0, 0));
+        assert!(is_window_drawable(Some(false), 1200, 800));
+        assert!(is_window_drawable(None, 1200, 800));
+    }
+
+    #[test]
+    fn loading_animation_cap_persists_across_redirects_on_same_tab() {
+        let t0 = std::time::Instant::now();
+        let (started, reset) = resolve_loading_anim_start(None, Some(1), t0);
+        assert_eq!(started, t0);
+        assert!(reset);
+
+        // Yönlendirmeler aynı sekmede tavanı sıfırlamaz.
+        let t5 = t0 + std::time::Duration::from_secs(5);
+        let (kept, reset) = resolve_loading_anim_start(Some((Some(1), t0)), Some(1), t5);
+        assert_eq!(kept, t0);
+        assert!(!reset);
+        assert_eq!(
+            loading_animation_remaining(t5, kept),
+            Some(LOADING_ANIMATION_MAX_DURATION - std::time::Duration::from_secs(5))
+        );
+
+        let t13 = t0 + LOADING_ANIMATION_MAX_DURATION + std::time::Duration::from_secs(1);
+        let (still_expired, reset) = resolve_loading_anim_start(Some((Some(1), t0)), Some(1), t13);
+        assert_eq!(still_expired, t0);
+        assert!(!reset);
+        assert_eq!(loading_animation_remaining(t13, still_expired), None);
+
+        // Başka bir sekmeye geçildiğinde yeni animasyon oturumu başlar.
+        let (switched, reset) = resolve_loading_anim_start(Some((Some(1), t0)), Some(2), t13);
+        assert_eq!(switched, t13);
+        assert!(reset);
+        assert_eq!(
+            loading_animation_remaining(t13, switched),
+            Some(LOADING_ANIMATION_MAX_DURATION)
+        );
     }
 
     #[test]

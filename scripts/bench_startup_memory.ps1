@@ -2,7 +2,13 @@ param(
     [string]$ExePath = (Join-Path $PSScriptRoot '../target/release/oxibrowser.exe'),
     [int[]]$TabCounts = @(1,3,5,10),
     [ValidateRange(1,100)][int]$Runs = 5,
-    [string]$OutDir = (Join-Path $env:TEMP ('oxibrowser-bench-' + [guid]::NewGuid().ToString('N')))
+    [string]$OutDir = (Join-Path $env:TEMP ('oxibrowser-bench-' + [guid]::NewGuid().ToString('N'))),
+    [ValidateRange(0,600000)][int]$StartupSettleMs = 2600,
+    [ValidateRange(0,600000)][int]$SettleMs = 1200,
+    [int[]]$IdleWaitMs = @(),
+    [switch]$MeasureWake,
+    [ValidateRange(0,600000)][int]$WakeIdleMs = 0,
+    [ValidateRange(0,600000)][int]$WakeSettleMs = 1200
 )
 $ErrorActionPreference = 'Stop'
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
@@ -27,37 +33,110 @@ function Invoke-NewTabButton {
     throw 'New tab button InvokePattern unavailable'
 }
 function Get-TreeMemoryMb([int]$rootPid) {
-    $all = Get-CimInstance -Query 'SELECT ProcessId, ParentProcessId, Name, WorkingSetSize FROM Win32_Process'
+    $all = Get-CimInstance -Query 'SELECT ProcessId, ParentProcessId, Name, WorkingSetSize, PrivatePageCount FROM Win32_Process'
+    $byId = [System.Collections.Generic.Dictionary[int, object]]::new()
+    $childrenByParent = [System.Collections.Generic.Dictionary[int, System.Collections.Generic.List[int]]]::new()
+    foreach ($item in $all) {
+        $procId = [int]$item.ProcessId
+        $parentId = [int]$item.ParentProcessId
+        $byId[$procId] = $item
+        if (!$childrenByParent.ContainsKey($parentId)) {
+            $childrenByParent[$parentId] = [System.Collections.Generic.List[int]]::new()
+        }
+        $childrenByParent[$parentId].Add($procId)
+    }
     $queue = [System.Collections.Generic.Queue[int]]::new()
     $seen = [System.Collections.Generic.HashSet[int]]::new()
     $queue.Enqueue($rootPid)
     [void]$seen.Add($rootPid)
     $shellBytes = 0L
+    $shellPrivBytes = 0L
     $wvBytes = 0L
+    $wvPrivBytes = 0L
     $wvCount = 0
+    $treeCount = 0
     while ($queue.Count -gt 0) {
         $cur = $queue.Dequeue()
-        $row = $all | Where-Object { $_.ProcessId -eq $cur }
-        if ($row) {
+        if ($byId.ContainsKey($cur)) {
+            $row = $byId[$cur]
+            $treeCount++
+            $ws = if ($null -ne $row.WorkingSetSize) { [long]$row.WorkingSetSize } else { 0L }
+            $priv = if ($null -ne $row.PrivatePageCount) { [long]$row.PrivatePageCount } else { 0L }
             if ($cur -eq $rootPid) {
-                $shellBytes += [long]$row.WorkingSetSize
-            } elseif ($row.Name -like "*webview2*") {
-                $wvBytes += [long]$row.WorkingSetSize
+                $shellBytes += $ws
+                $shellPrivBytes += $priv
+            } elseif ($row.Name -like '*webview2*') {
+                $wvBytes += $ws
+                $wvPrivBytes += $priv
                 $wvCount++
             }
         }
-        foreach ($child in ($all | Where-Object { $_.ParentProcessId -eq $cur })) {
-            if ($seen.Add([int]$child.ProcessId)) {
-                $queue.Enqueue([int]$child.ProcessId)
+        if ($childrenByParent.ContainsKey($cur)) {
+            foreach ($childPid in $childrenByParent[$cur]) {
+                if ($seen.Add($childPid)) {
+                    $queue.Enqueue($childPid)
+                }
             }
         }
     }
+    $otherCount = [Math]::Max(0, $treeCount - 1 - $wvCount)
     return [pscustomobject]@{
         shell_mb = [Math]::Round($shellBytes / 1MB, 2)
+        shell_private_mb = [Math]::Round($shellPrivBytes / 1MB, 2)
         webview2_mb = [Math]::Round($wvBytes / 1MB, 2)
+        webview2_private_mb = [Math]::Round($wvPrivBytes / 1MB, 2)
         webview2_procs = $wvCount
+        other_procs = $otherCount
+        tree_procs = $treeCount
         total_mb = [Math]::Round(($shellBytes + $wvBytes) / 1MB, 2)
+        total_private_mb = [Math]::Round(($shellPrivBytes + $wvPrivBytes) / 1MB, 2)
     }
+}
+
+function Select-TabForWake([int]$tabIndex) {
+    $bar = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $barFilter)
+    if (!$bar) { throw 'Tab strip unavailable for wake measurement' }
+    $items = $bar.FindAll([System.Windows.Automation.TreeScope]::Children, $tabFilter)
+    if ($items.Count -le $tabIndex) { throw "Tab index $tabIndex out of range ($($items.Count))" }
+    $target = $items.Item($tabIndex)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $invoked = $false
+    try {
+        $invokePattern = $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $invokePattern.Invoke()
+        $invoked = $true
+    } catch [System.Windows.Automation.ElementNotAvailableException] {
+    } catch [System.InvalidOperationException] {
+    }
+    if (!$invoked) {
+        try {
+            $selPattern = $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            $selPattern.Select()
+            $invoked = $true
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+        } catch [System.InvalidOperationException] {
+        }
+    }
+    if (!$invoked) {
+        $target.SetFocus()
+    }
+    do {
+        if ($proc.HasExited) { throw 'Browser closed during wake measurement' }
+        try {
+            $selPattern = $target.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            if ($selPattern.Current.IsSelected) { return $sw.ElapsedMilliseconds }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            $bar = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $barFilter)
+            if ($bar) {
+                $items = $bar.FindAll([System.Windows.Automation.TreeScope]::Children, $tabFilter)
+                if ($items.Count -gt $tabIndex) { $target = $items.Item($tabIndex) }
+            }
+        } catch [System.InvalidOperationException] {
+            return $sw.ElapsedMilliseconds
+        }
+        Start-Sleep -Milliseconds 20
+    } while ($sw.ElapsedMilliseconds -lt 7000)
+    throw "Timed out waiting for tab $tabIndex selection during wake measurement"
 }
 
 
@@ -91,6 +170,8 @@ $oldOffline = $env:OXIBROWSER_OFFLINE
 $rows = @()
 $counts = @($TabCounts | Sort-Object -Unique)
 if (!$counts.Count -or $counts[0] -lt 1) { throw 'Positive tab counts required' }
+$idleWaits = @($IdleWaitMs | Sort-Object -Unique)
+if ($idleWaits.Count -and $idleWaits[0] -lt 0) { throw 'IdleWaitMs values must be non-negative' }
 try {
     $env:OXIBROWSER_OFFLINE = '1'
     foreach ($n in 1..$Runs) {
@@ -108,7 +189,9 @@ try {
             } while ($sw.ElapsedMilliseconds -lt 15000)
             if ($hwnd -eq [IntPtr]::Zero -or $proc.MainWindowTitle -notmatch 'OxiBrowser') { throw 'Window timeout' }
             $ready = $sw.ElapsedMilliseconds
-            Start-Sleep -Milliseconds 2600
+            if ($StartupSettleMs -gt 0) {
+                Start-Sleep -Milliseconds $StartupSettleMs
+            }
             $proc.Refresh()
             $hwnd = $proc.MainWindowHandle
             $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
@@ -119,14 +202,77 @@ try {
                     Invoke-NewTabButton
                     $tabs = Wait-TabCount ($tabs + 1)
                 }
-                Start-Sleep -Milliseconds 1200
+                if ($SettleMs -gt 0) {
+                    Start-Sleep -Milliseconds $SettleMs
+                }
                 $actual = Wait-TabCount $target
                 $mem = Get-TreeMemoryMb $proc.Id
                 if (!$mem.shell_mb -or !$mem.webview2_procs) { throw 'Missing browser or WebView2 process' }
-                $samples += [pscustomobject]@{tabs=$actual; shell_mb=$mem.shell_mb; webview2_mb=$mem.webview2_mb; webview2_procs=$mem.webview2_procs; total_mb=$mem.total_mb}
+                $idleSamples = @()
+                $prevWait = 0
+                foreach ($waitMs in $idleWaits) {
+                    $deltaWait = $waitMs - $prevWait
+                    if ($deltaWait -gt 0) {
+                        Start-Sleep -Milliseconds $deltaWait
+                    }
+                    $prevWait = $waitMs
+                    $idleMem = Get-TreeMemoryMb $proc.Id
+                    $idleSamples += [pscustomobject]@{
+                        wait_ms = $waitMs
+                        shell_mb = $idleMem.shell_mb
+                        shell_private_mb = $idleMem.shell_private_mb
+                        webview2_mb = $idleMem.webview2_mb
+                        webview2_private_mb = $idleMem.webview2_private_mb
+                        webview2_procs = $idleMem.webview2_procs
+                        other_procs = $idleMem.other_procs
+                        tree_procs = $idleMem.tree_procs
+                        total_mb = $idleMem.total_mb
+                        total_private_mb = $idleMem.total_private_mb
+                    }
+                }
+                $samples += [pscustomobject]@{
+                    tabs = $actual
+                    shell_mb = $mem.shell_mb
+                    shell_private_mb = $mem.shell_private_mb
+                    webview2_mb = $mem.webview2_mb
+                    webview2_private_mb = $mem.webview2_private_mb
+                    webview2_procs = $mem.webview2_procs
+                    other_procs = $mem.other_procs
+                    tree_procs = $mem.tree_procs
+                    total_mb = $mem.total_mb
+                    total_private_mb = $mem.total_private_mb
+                    idle_samples = $idleSamples
+                }
             }
-            $rows += [pscustomobject]@{run=$n; window_ready_ms=$ready; samples=$samples}
-            $rows[-1] | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutDir "run-$n.json")
+            $wake = $null
+            if ($MeasureWake) {
+                if ($tabs -lt 2) {
+                    Write-Warning 'MeasureWake requires at least 2 tabs; skipping wake measurement'
+                } else {
+                    if ($WakeIdleMs -gt 0) {
+                        Start-Sleep -Milliseconds $WakeIdleMs
+                    }
+                    $beforeWake = Get-TreeMemoryMb $proc.Id
+                    $switchMs = Select-TabForWake 0
+                    if ($WakeSettleMs -gt 0) {
+                        Start-Sleep -Milliseconds $WakeSettleMs
+                    }
+                    $afterWake = Get-TreeMemoryMb $proc.Id
+                    $wake = [pscustomobject]@{
+                        tab_index = 0
+                        wait_ms = $WakeIdleMs
+                        switch_ms = $switchMs
+                        before = $beforeWake
+                        after = $afterWake
+                        delta_mb = [Math]::Round($afterWake.total_mb - $beforeWake.total_mb, 2)
+                        delta_private_mb = [Math]::Round($afterWake.total_private_mb - $beforeWake.total_private_mb, 2)
+                        delta_webview2_procs = $afterWake.webview2_procs - $beforeWake.webview2_procs
+                        wake_detected = ($afterWake.webview2_procs -gt $beforeWake.webview2_procs)
+                    }
+                }
+            }
+            $rows += [pscustomobject]@{run=$n; window_ready_ms=$ready; samples=$samples; wake=$wake}
+            $rows[-1] | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutDir "run-$n.json")
         } finally {
             if ($proc -and !$proc.HasExited) {
                 [void]$proc.CloseMainWindow()
@@ -136,11 +282,69 @@ try {
     }
     $medians = foreach ($count in $counts) {
         $group = @($rows.samples | Where-Object tabs -eq $count)
-        [pscustomobject]@{tabs=$count; shell_mb=Get-Median $group.shell_mb; webview2_mb=Get-Median $group.webview2_mb; total_mb=Get-Median $group.total_mb}
+        [pscustomobject]@{
+            tabs = $count
+            shell_mb = Get-Median $group.shell_mb
+            shell_private_mb = Get-Median $group.shell_private_mb
+            webview2_mb = Get-Median $group.webview2_mb
+            webview2_private_mb = Get-Median $group.webview2_private_mb
+            webview2_procs = Get-Median $group.webview2_procs
+            tree_procs = Get-Median $group.tree_procs
+            total_mb = Get-Median $group.total_mb
+            total_private_mb = Get-Median $group.total_private_mb
+        }
     }
-    $result = [pscustomobject]@{exe=$ExePath; runs=$rows; median_window_ms=Get-Median $rows.window_ready_ms; medians=$medians}
-    $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutDir 'bench.json')
-    $result | Select-Object median_window_ms,medians | ConvertTo-Json -Depth 4
+    $idleMedians = @()
+    if ($idleWaits.Count) {
+        $idleMedians = foreach ($count in $counts) {
+            $group = @($rows.samples | Where-Object tabs -eq $count)
+            foreach ($waitMs in $idleWaits) {
+                $ig = @($group | ForEach-Object { $_.idle_samples } | Where-Object wait_ms -eq $waitMs)
+                if ($ig.Count) {
+                    [pscustomobject]@{
+                        tabs = $count
+                        wait_ms = $waitMs
+                        shell_mb = Get-Median $ig.shell_mb
+                        shell_private_mb = Get-Median $ig.shell_private_mb
+                        webview2_mb = Get-Median $ig.webview2_mb
+                        webview2_private_mb = Get-Median $ig.webview2_private_mb
+                        webview2_procs = Get-Median $ig.webview2_procs
+                        tree_procs = Get-Median $ig.tree_procs
+                        total_mb = Get-Median $ig.total_mb
+                        total_private_mb = Get-Median $ig.total_private_mb
+                    }
+                }
+            }
+        }
+    }
+    $wakeMedian = $null
+    $wakeRows = @($rows | Where-Object { $null -ne $_.wake } | ForEach-Object { $_.wake })
+    if ($wakeRows.Count) {
+        $wakeMedian = [pscustomobject]@{
+            runs = $wakeRows.Count
+            wait_ms = $WakeIdleMs
+            switch_ms = Get-Median $wakeRows.switch_ms
+            delta_mb = Get-Median $wakeRows.delta_mb
+            delta_private_mb = Get-Median $wakeRows.delta_private_mb
+            delta_webview2_procs = Get-Median $wakeRows.delta_webview2_procs
+        }
+    }
+    $result = [pscustomobject]@{
+        exe = $ExePath
+        runs = $rows
+        median_window_ms = Get-Median $rows.window_ready_ms
+        medians = $medians
+        idle_medians = $idleMedians
+        wake_median = $wakeMedian
+    }
+    $result | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $OutDir 'bench.json')
+    $summary = [pscustomobject]@{
+        median_window_ms = $result.median_window_ms
+        medians = $medians
+    }
+    if ($idleMedians.Count) { $summary | Add-Member -NotePropertyName idle_medians -NotePropertyValue $idleMedians }
+    if ($null -ne $wakeMedian) { $summary | Add-Member -NotePropertyName wake_median -NotePropertyValue $wakeMedian }
+    $summary | ConvertTo-Json -Depth 5
 } finally {
     $env:OXIBROWSER_PROFILE_DIR = $oldProfile
     $env:OXIBROWSER_OFFLINE = $oldOffline

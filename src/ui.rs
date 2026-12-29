@@ -314,6 +314,7 @@ impl BrowserUI {
             favicon_fetcher: FaviconFetcher::new(FAVICON_MAX_IN_FLIGHT),
             ext_icon_cache: HashMap::new(),
             pending_media_audio: Arc::new(Mutex::new(Vec::new())),
+            pending_audio_resync: Arc::new(Mutex::new(HashSet::new())),
             last_applied_dark_mode: None,
             tab_groups: TabGroupRegistry::default(),
             split_view: SplitViewState::default(),
@@ -390,7 +391,7 @@ struct BrowserApp {
         Arc<Mutex<Vec<(String, Result<crate::extensions::InstalledExtension, String>)>>>,
     tab_last_active: HashMap<u32, Instant>,
     last_sleep_sweep: Instant,
-    loading_anim_started: Option<(Option<u32>, String, Instant)>,
+    loading_anim_started: Option<(Option<u32>, Instant)>,
     scroll_target: f32,
     scroll_animating: bool,
     last_scroll_frame: Option<Instant>,
@@ -457,7 +458,8 @@ struct BrowserApp {
     favicon_cache: FaviconCache,
     favicon_fetcher: FaviconFetcher,
     ext_icon_cache: HashMap<PathBuf, Option<Arc<Pixmap>>>,
-    pending_media_audio: Arc<Mutex<Vec<(u32, bool)>>>,
+    pending_media_audio: Arc<Mutex<Vec<(u32, bool, bool)>>>,
+    pending_audio_resync: Arc<Mutex<HashSet<u32>>>,
     last_applied_dark_mode: Option<bool>,
     tab_groups: TabGroupRegistry,
     split_view: SplitViewState,
@@ -2317,21 +2319,14 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
         self.refresh_autofill_banner();
         self.apply_password_autofill();
         let now = Instant::now();
+        let window_drawable = self.window.as_ref().is_some_and(|w| {
+            let size = w.inner_size();
+            crate::hw_accel::is_window_drawable(w.is_minimized(), size.width, size.height)
+        });
         let (loading_key, auto_lock_wait, sleep_wait) = match self.ui.lock() {
             Ok(browser) => {
                 let active_id = browser.active_tab_id();
-                let loading_key = browser.loading.then(|| {
-                    let url = if !browser.current_url.trim().is_empty() {
-                        browser.current_url.clone()
-                    } else {
-                        browser
-                            .active_tab()
-                            .map(|tab| tab.url.clone())
-                            .filter(|url| !url.trim().is_empty())
-                            .unwrap_or_else(|| "about:welcome".to_string())
-                    };
-                    (active_id, url)
-                });
+                let loading_key = browser.loading.then_some(active_id);
                 let auto_lock_wait = browser.vault_locker.time_until_auto_lock();
                 let oldest_eligible = browser
                     .tabs
@@ -2360,28 +2355,22 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
         let mut loading_frame_wait = None;
         let mut loading_anim_active = false;
         let mut loading_needs_redraw = false;
-        if let Some((active_id, active_url)) = loading_key {
-            let needs_reset = !matches!(
-                self.loading_anim_started.as_ref(),
-                Some((prev_id, prev_url, _)) if *prev_id == active_id && *prev_url == active_url
-            );
-            let started = if needs_reset {
-                self.loading_anim_started = Some((active_id, active_url, now));
+        if let Some(active_id) = loading_key {
+            let (started, reset) =
+                crate::hw_accel::resolve_loading_anim_start(self.loading_anim_started, active_id, now);
+            if reset {
+                self.loading_anim_started = Some((active_id, started));
                 self.loading_phase = 0.0;
-                now
-            } else {
-                self.loading_anim_started
-                    .as_ref()
-                    .map(|(_, _, t)| *t)
-                    .unwrap_or(now)
-            };
+            }
             match crate::hw_accel::next_loading_frame_wait(now, started, self.anim_last_frame) {
                 Some(wait) => {
-                    loading_anim_active = true;
-                    if wait.is_zero() {
-                        loading_needs_redraw = true;
-                    } else if self.window.is_some() {
-                        loading_frame_wait = Some(wait);
+                    loading_anim_active = window_drawable;
+                    if window_drawable {
+                        if wait.is_zero() {
+                            loading_needs_redraw = true;
+                        } else if self.window.is_some() {
+                            loading_frame_wait = Some(wait);
+                        }
                     }
                 }
                 None => {
@@ -2402,12 +2391,15 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
         let close_hover_target = if close_hovered { 1.0 } else { 0.0 };
         let close_hover_animating = (self.close_hover_alpha - close_hover_target).abs() > 0.01;
         let sidebar_animating = self.sidebar_anim.elapsed < self.sidebar_anim.duration;
-        let should_redraw_now = self.needs_redraw
-            || self.scroll_animating
-            || loading_needs_redraw
-            || close_hover_animating
-            || sidebar_animating;
-        if should_redraw_now {
+        let should_redraw_now = window_drawable
+            && (self.needs_redraw
+                || self.scroll_animating
+                || loading_needs_redraw
+                || close_hover_animating
+                || sidebar_animating);
+        if !window_drawable {
+            self.anim_last_frame = None;
+        } else if should_redraw_now {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -2419,7 +2411,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             self.ubol_install_running,
             !self.cws_installs_in_flight.is_empty(),
         );
-        let scheduled_loading_wait = if should_redraw_now {
+        let scheduled_loading_wait = if !window_drawable || should_redraw_now {
             None
         } else {
             loading_frame_wait
@@ -2481,6 +2473,10 @@ struct WebViewAppliedState {
     low_memory: Option<bool>,
     #[cfg(windows)]
     low_memory_unsupported: bool,
+    #[cfg(windows)]
+    native_audio_supported: bool,
+    #[cfg(windows)]
+    native_mute_supported: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2592,6 +2588,126 @@ fn sync_webview_memory_target(
     }
     #[cfg(not(windows))]
     let _ = (webview, state, want_low_memory);
+}
+
+const MAX_PENDING_AUDIO_SIGNALS: usize = 128;
+
+fn enqueue_audio_signal(
+    queue: &Arc<Mutex<Vec<(u32, bool, bool)>>>,
+    tab_id: u32,
+    audible: bool,
+    is_native: bool,
+) {
+    if let Ok(mut q) = queue.lock() {
+        if let Some(existing) = q
+            .iter_mut()
+            .find(|(id, _, native)| *id == tab_id && *native == is_native)
+        {
+            existing.1 = audible;
+            return;
+        }
+        if q.len() < MAX_PENDING_AUDIO_SIGNALS {
+            q.push((tab_id, audible, is_native));
+        }
+    }
+}
+
+fn clear_pending_dom_audio_for_tab(queue: &Arc<Mutex<Vec<(u32, bool, bool)>>>, tab_id: u32) {
+    if let Ok(mut q) = queue.lock() {
+        q.retain(|&(id, _, is_native)| id != tab_id || is_native);
+    }
+}
+
+fn should_apply_audio_signal(native_audio_supported: bool, is_native: bool) -> bool {
+    is_native || !native_audio_supported
+}
+
+fn js_mute_tab_script(muted: bool) -> String {
+    let muted_js = if muted { "true" } else { "false" };
+    format!(
+        r#"(function(muted){{var key='__oxiMutedMedia';var set=document[key];if(!set){{set=new WeakSet();try{{Object.defineProperty(document,key,{{value:set,configurable:false,enumerable:false}});}}catch(_){{document[key]=set;}}}}var flag='__oxiTabMuted';try{{if(!Object.prototype.hasOwnProperty.call(document,flag)){{Object.defineProperty(document,flag,{{value:muted,writable:true,configurable:false,enumerable:false}});}}else{{document[flag]=muted;}}}}catch(_){{}}function visit(root){{var els=root&&root.querySelectorAll?root.querySelectorAll('audio,video'):[];for(var i=0;i<els.length;i++){{var el=els[i];try{{if(muted){{if(!el.muted){{el.muted=true;set.add(el);}}}}else if(set.has(el)){{el.muted=false;set.delete(el);}}}}catch(_){{}}}}var all=root&&root.querySelectorAll?root.querySelectorAll('*'):[];for(var j=0;j<all.length;j++){{if(all[j].shadowRoot)visit(all[j].shadowRoot);}}}}visit(document);}})({muted_js});"#
+    )
+}
+
+struct CreatedWebView {
+    webview: WebView,
+    #[cfg(windows)]
+    native_audio_supported: bool,
+    #[cfg(windows)]
+    native_mute_supported: bool,
+}
+
+#[cfg(windows)]
+fn install_native_audio_and_mute(
+    webview: &WebView,
+    tab_id: u32,
+    initial_muted: bool,
+    audio_queue: Arc<Mutex<Vec<(u32, bool, bool)>>>,
+) -> (bool, bool) {
+    use webview2_com::IsDocumentPlayingAudioChangedEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::{Interface, BOOL};
+    use wry::WebViewExtWindows;
+
+    let Ok(webview8) = webview.webview().cast::<ICoreWebView2_8>() else {
+        return (false, false);
+    };
+    let native_mute_supported = if initial_muted {
+        unsafe { webview8.SetIsMuted(true) }.is_ok()
+    } else {
+        let mut muted = BOOL::default();
+        unsafe { webview8.IsMuted(&mut muted) }.is_ok()
+    };
+
+    let mut token = 0_i64;
+    let queue_cb = audio_queue.clone();
+    let handler =
+        IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _| {
+            let Some(sender) = sender else {
+                return Ok(());
+            };
+            let Ok(wv8) = sender.cast::<ICoreWebView2_8>() else {
+                return Ok(());
+            };
+            let mut playing = BOOL::default();
+            if unsafe { wv8.IsDocumentPlayingAudio(&mut playing) }.is_ok() {
+                enqueue_audio_signal(&queue_cb, tab_id, playing.as_bool(), true);
+            }
+            Ok(())
+        }));
+    let native_audio_supported =
+        unsafe { webview8.add_IsDocumentPlayingAudioChanged(&handler, &mut token) }.is_ok();
+    if native_audio_supported {
+        let mut playing = BOOL::default();
+        if unsafe { webview8.IsDocumentPlayingAudio(&mut playing) }.is_ok() {
+            enqueue_audio_signal(&audio_queue, tab_id, playing.as_bool(), true);
+        }
+    }
+    (native_audio_supported, native_mute_supported)
+}
+
+#[cfg(windows)]
+fn set_webview_native_muted(webview: &WebView, muted: bool) -> bool {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+
+    let Ok(webview8) = webview.webview().cast::<ICoreWebView2_8>() else {
+        return false;
+    };
+    unsafe { webview8.SetIsMuted(muted) }.is_ok()
+}
+
+#[cfg(windows)]
+fn query_webview_native_playing_audio(webview: &WebView) -> Option<bool> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::{Interface, BOOL};
+    use wry::WebViewExtWindows;
+
+    let webview8 = webview.webview().cast::<ICoreWebView2_8>().ok()?;
+    let mut playing = BOOL::default();
+    unsafe { webview8.IsDocumentPlayingAudio(&mut playing) }.ok()?;
+    Some(playing.as_bool())
 }
 
 #[cfg(test)]
@@ -2753,6 +2869,79 @@ mod webview_sync_tests {
             key,
             WebViewBoundsKey::from_logical(0.0, CHROME_HEIGHT as f64, 1200.0, 800.0 - CHROME_HEIGHT as f64, 2.0)
         );
+    }
+
+    #[test]
+    fn audio_queue_coalesces_per_source_and_clears_stale_dom_events() {
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        enqueue_audio_signal(&queue, 1, true, false);
+        enqueue_audio_signal(&queue, 1, false, false);
+        enqueue_audio_signal(&queue, 1, true, true);
+        enqueue_audio_signal(&queue, 2, true, false);
+        assert_eq!(
+            *queue.lock().unwrap(),
+            vec![(1, false, false), (1, true, true), (2, true, false)]
+        );
+
+        clear_pending_dom_audio_for_tab(&queue, 1);
+        assert_eq!(
+            *queue.lock().unwrap(),
+            vec![(1, true, true), (2, true, false)]
+        );
+
+        for id in 10..(10 + MAX_PENDING_AUDIO_SIGNALS as u32 + 20) {
+            enqueue_audio_signal(&queue, id, true, false);
+        }
+        assert_eq!(queue.lock().unwrap().len(), MAX_PENDING_AUDIO_SIGNALS);
+        // Var olan kayıt tavan dolu olsa bile güncel değere çekilir.
+        enqueue_audio_signal(&queue, 1, false, true);
+        assert!(queue.lock().unwrap().contains(&(1, false, true)));
+    }
+
+    #[test]
+    fn native_audio_takes_precedence_and_js_mute_tracks_browser_muted_elements() {
+        assert!(should_apply_audio_signal(true, true));
+        assert!(!should_apply_audio_signal(true, false));
+        assert!(should_apply_audio_signal(false, false));
+        assert!(should_apply_audio_signal(false, true));
+
+        let mute_on = js_mute_tab_script(true);
+        let mute_off = js_mute_tab_script(false);
+        assert!(mute_on.contains("__oxiMutedMedia"));
+        assert!(mute_on.contains("__oxiTabMuted"));
+        assert!(mute_on.contains("})(true);"));
+        assert!(mute_off.contains("})(false);"));
+    }
+
+    #[test]
+    fn recreated_webview_state_starts_normal_and_restores_low_memory_only_when_hidden() {
+        let bounds = WebViewBoundsKey::from_logical(0.0, 87.0, 1200.0, 713.0, 1.0);
+        let fresh = WebViewAppliedState::default();
+        let wake_plan = plan_webview_sync(&fresh, true, bounds, 100, false);
+        assert!(!wake_plan.want_low_memory);
+        #[cfg(windows)]
+        {
+            assert!(!should_apply_memory_target(fresh.low_memory, wake_plan.want_low_memory));
+            assert!(!fresh.native_audio_supported);
+            assert!(!fresh.native_mute_supported);
+        }
+
+        let sleeping_bg = WebViewAppliedState {
+            visible: Some(false),
+            bounds: Some(bounds),
+            zoom_percent: Some(100),
+            #[cfg(windows)]
+            low_memory: Some(true),
+            ..WebViewAppliedState::default()
+        };
+        let restore_plan = plan_webview_sync(&sleeping_bg, true, bounds, 100, false);
+        assert!(!restore_plan.want_low_memory);
+        assert_eq!(restore_plan.apply_visible, Some(true));
+        #[cfg(windows)]
+        assert!(should_apply_memory_target(
+            sleeping_bg.low_memory,
+            restore_plan.want_low_memory
+        ));
     }
 }
 
@@ -3159,11 +3348,22 @@ impl BrowserApp {
         };
         if let Some(muted) = new_muted {
             if let Some(wv) = self.webviews.get(&tab_id) {
-                let script = format!(
-                    "document.querySelectorAll('audio,video').forEach(function(el){{try{{el.muted={};}}catch(_){{}}}});",
-                    if muted { "true" } else { "false" }
-                );
-                let _ = wv.evaluate_script(&script);
+                let mut handled_natively = false;
+                #[cfg(windows)]
+                {
+                    let state = self.webview_states.entry(tab_id).or_default();
+                    if state.native_mute_supported {
+                        if set_webview_native_muted(wv, muted) {
+                            handled_natively = true;
+                        } else {
+                            state.native_mute_supported = false;
+                        }
+                    }
+                }
+                if !handled_natively {
+                    let script = js_mute_tab_script(muted);
+                    let _ = wv.evaluate_script(&script);
+                }
             }
             self.request_redraw();
         }
@@ -3877,10 +4077,47 @@ impl BrowserApp {
     }
 
     fn drain_pending_media_audio(&mut self) {
-        let events: Vec<(u32, bool)> = match self.pending_media_audio.lock() {
+        let resync_ids: Vec<u32> = match self.pending_audio_resync.lock() {
+            Ok(mut q) => q.drain().collect(),
+            Err(_) => Vec::new(),
+        };
+        let mut events: Vec<(u32, bool, bool)> = match self.pending_media_audio.lock() {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => Vec::new(),
         };
+        if !resync_ids.is_empty() {
+            let muted_flags: Vec<(u32, bool)> = {
+                let browser = self.lock_browser();
+                resync_ids
+                    .iter()
+                    .filter_map(|&id| browser.tab(id).map(|t| (id, t.muted)))
+                    .collect()
+            };
+            for (tab_id, is_muted) in muted_flags {
+                let Some(webview) = self.webviews.get(&tab_id) else {
+                    continue;
+                };
+                #[cfg(windows)]
+                let (native_audio, native_mute) = self
+                    .webview_states
+                    .get(&tab_id)
+                    .map(|s| (s.native_audio_supported, s.native_mute_supported))
+                    .unwrap_or((false, false));
+                #[cfg(not(windows))]
+                let (native_audio, native_mute) = (false, false);
+
+                #[cfg(windows)]
+                if native_audio {
+                    if let Some(playing) = query_webview_native_playing_audio(webview) {
+                        events.push((tab_id, playing, true));
+                    }
+                }
+                let _ = native_audio;
+                if is_muted && !native_mute {
+                    let _ = webview.evaluate_script(&js_mute_tab_script(true));
+                }
+            }
+        }
         if events.is_empty() {
             return;
         }
@@ -3888,7 +4125,20 @@ impl BrowserApp {
         let mut memory_updates = Vec::new();
         {
             let mut browser = self.lock_browser();
-            for (tab_id, audible) in events {
+            for (tab_id, audible, is_native) in events {
+                if !self.webviews.contains_key(&tab_id) {
+                    continue;
+                }
+                #[cfg(windows)]
+                let native_audio_supported = self
+                    .webview_states
+                    .get(&tab_id)
+                    .is_some_and(|s| s.native_audio_supported);
+                #[cfg(not(windows))]
+                let native_audio_supported = false;
+                if !should_apply_audio_signal(native_audio_supported, is_native) {
+                    continue;
+                }
                 if let Some(tab) = browser.tab_mut(tab_id) {
                     if tab.audible != audible {
                         tab.audible = audible;
@@ -4483,10 +4733,16 @@ impl BrowserApp {
             if !self.webviews.contains_key(&id) {
                 self.webview_states.remove(&id);
                 match self.create_webview_for_tab(&window, id) {
-                    Ok(webview) => {
+                    Ok(created) => {
                         self.lock_browser().startup_metrics.record_first_webview();
-                        self.webviews.insert(id, webview);
-                        self.webview_states.insert(id, WebViewAppliedState::default());
+                        self.webviews.insert(id, created.webview);
+                        let mut state = WebViewAppliedState::default();
+                        #[cfg(windows)]
+                        {
+                            state.native_audio_supported = created.native_audio_supported;
+                            state.native_mute_supported = created.native_mute_supported;
+                        }
+                        self.webview_states.insert(id, state);
                         self.tab_last_active.insert(id, now);
                     }
                     Err(err) => {
@@ -4506,6 +4762,7 @@ impl BrowserApp {
         }
 
         let size = window.inner_size();
+        let window_has_size = size.width > 0 && size.height > 0;
         let scale = self.scale_factor;
         let logical_w = size.width as f32 / scale as f32;
         let logical_h = size.height as f32 / scale as f32;
@@ -4577,7 +4834,7 @@ impl BrowserApp {
                 }
                 if visible {
                     sync_webview_memory_target(webview, state, plan.want_low_memory);
-                    if plan.apply_bounds && webview.set_bounds(bounds).is_ok() {
+                    if window_has_size && plan.apply_bounds && webview.set_bounds(bounds).is_ok() {
                         state.bounds = Some(bounds_key);
                     }
                     if plan.apply_zoom
@@ -4609,12 +4866,24 @@ impl BrowserApp {
 
     fn sleep_tabs(&mut self, force_all_background: bool) -> usize {
         let now = Instant::now();
-        let (active_id, memory_saver_enabled, threshold_secs, tab_meta, audible_ids, total_tabs) = {
+        let (
+            active_id,
+            memory_saver_enabled,
+            threshold_secs,
+            tab_meta,
+            incognito_ids,
+            audible_ids,
+            total_tabs,
+        ) = {
             let browser = self.lock_browser();
-            let mut meta: Vec<(u32, bool, bool, bool)> = Vec::new();
+            let mut meta: Vec<(u32, bool, bool)> = Vec::new();
+            let mut incognito_ids: HashSet<u32> = HashSet::new();
             let mut audible_ids: Vec<u32> = Vec::new();
             for tab in browser.tabs.iter().filter(|tab| self.webviews.contains_key(&tab.id)) {
-                meta.push((tab.id, tab.pinned, tab.loading, tab.incognito));
+                meta.push((tab.id, tab.pinned, tab.loading));
+                if tab.incognito {
+                    incognito_ids.insert(tab.id);
+                }
                 if tab.audible {
                     audible_ids.push(tab.id);
                 }
@@ -4624,21 +4893,18 @@ impl BrowserApp {
                 browser.profile.data.settings.memory_saver_enabled,
                 u64::from(browser.profile.data.settings.tab_sleep_minutes) * 60,
                 meta,
+                incognito_ids,
                 audible_ids,
                 browser.tabs.len(),
             )
         };
 
         let mut to_sleep = if force_all_background {
-            let candidates: Vec<(u32, bool, bool)> = tab_meta
-                .iter()
-                .map(|&(id, pinned, loading, _)| (id, pinned, loading))
-                .collect();
-            crate::hw_accel::select_all_sleepable_background_tabs(&candidates, active_id)
+            crate::hw_accel::select_all_sleepable_background_tabs(&tab_meta, active_id)
         } else {
             let candidates: Vec<(u32, bool, bool, u64)> = tab_meta
                 .iter()
-                .map(|&(id, pinned, loading, _)| {
+                .map(|&(id, pinned, loading)| {
                     let idle_secs = self
                         .tab_last_active
                         .get(&id)
@@ -4658,19 +4924,27 @@ impl BrowserApp {
         crate::hw_accel::protect_split_panes(&mut to_sleep, &self.split_view);
         crate::hw_accel::protect_audible_tabs(&mut to_sleep, &audible_ids);
         let mut slept = 0usize;
+        let mut slept_ids: HashSet<u32> = HashSet::new();
         for tab_id in to_sleep {
-            let incognito = tab_meta
-                .iter()
-                .find(|&&(id, _, _, _)| id == tab_id)
-                .map(|&(_, _, _, incog)| incog)
-                .unwrap_or(false);
+            let incognito = incognito_ids.contains(&tab_id);
             if let Some(webview) = self.webviews.remove(&tab_id) {
                 self.webview_states.remove(&tab_id);
+                self.tab_last_active.remove(&tab_id);
+                self.last_autofill_keys.remove(&tab_id);
                 if incognito {
                     let _ = webview.clear_all_browsing_data();
                 }
                 drop(webview);
+                slept_ids.insert(tab_id);
                 slept += 1;
+            }
+        }
+        if !slept_ids.is_empty() {
+            if let Ok(mut q) = self.pending_media_audio.lock() {
+                q.retain(|&(id, _, _)| !slept_ids.contains(&id));
+            }
+            if let Ok(mut q) = self.pending_audio_resync.lock() {
+                q.retain(|id| !slept_ids.contains(id));
             }
         }
 
@@ -4684,17 +4958,23 @@ impl BrowserApp {
         slept
     }
 
-    fn create_webview_for_tab(&mut self, window: &Arc<Window>, tab_id: u32) -> Result<WebView, String> {
-        let (target, incognito, adblock_enabled, cookie_policy) = {
+    fn create_webview_for_tab(
+        &mut self,
+        window: &Arc<Window>,
+        tab_id: u32,
+    ) -> Result<CreatedWebView, String> {
+        let (target, incognito, initial_muted, adblock_enabled, cookie_policy) = {
             let browser = self.lock_browser();
             let tab = browser.tab(tab_id);
             let incog = tab.map(|t| t.incognito).unwrap_or(false);
+            let muted = tab.map(|t| t.muted).unwrap_or(false);
             let tgt = tab
                 .map(|t| browser.navigation_target_for_url(&t.url))
                 .unwrap_or_else(|| NavigationTarget::Url("https://example.com".to_string()));
             (
                 tgt,
                 incog,
+                muted,
                 browser.profile.data.settings.adblock_ubol_enabled,
                 browser.profile.data.settings.cookie_policy,
             )
@@ -4702,8 +4982,11 @@ impl BrowserApp {
 
         let browser_for_nav = self.ui.clone();
         let upgrades_for_nav = self.pending_https_upgrades.clone();
+        let media_audio_for_nav = self.pending_media_audio.clone();
         let browser_for_title = self.ui.clone();
         let browser_for_load = self.ui.clone();
+        let media_audio_for_load = self.pending_media_audio.clone();
+        let audio_resync_for_load = self.pending_audio_resync.clone();
         let cookie_sweeps_for_load = self.pending_cookie_sweeps.clone();
         let browser_for_new_window = self.ui.clone();
         let browser_for_download_started = self.ui.clone();
@@ -4940,11 +5223,7 @@ impl BrowserApp {
                                 .and_then(|b| b.tab(tab_id).map(|t| same_http_origin(&source_url, &t.url)))
                                 .unwrap_or(false);
                             if authorized {
-                                if let Ok(mut queue) = media_audio_for_ipc.lock() {
-                                    if queue.len() < 64 {
-                                        queue.push((tab_id, audible));
-                                    }
-                                }
+                                enqueue_audio_signal(&media_audio_for_ipc, tab_id, audible, false);
                             }
                         }
                     }
@@ -4967,27 +5246,38 @@ impl BrowserApp {
                     }
                     return false;
                 }
-                if let Ok(mut browser) = browser_for_nav.lock() {
+                let (allow_nav, clear_dom_audio, upgrade_url) = if let Ok(mut browser) = browser_for_nav.lock() {
+                    let prev_audible = browser.tab(tab_id).is_some_and(|t| t.audible);
                     match browser.shield.evaluate_navigation(tab_id, &url) {
                         NavigationDecision::Block { reason, host } => {
                             browser.status_message = format!("OxiShield: {reason} ({host})");
-                            return false;
+                            (false, false, None)
                         }
                         NavigationDecision::UpgradeHttps(https_url) => {
                             browser.status_message =
                                 format!("OxiShield: HTTPS yükseltildi ({https_url})");
                             browser.mark_tab_loading(tab_id, &https_url);
-                            if let Ok(mut queue) = upgrades_for_nav.lock() {
-                                queue.push((tab_id, https_url));
-                            }
-                            return false;
+                            let cleared = prev_audible && browser.tab(tab_id).is_some_and(|t| !t.audible);
+                            (false, cleared, Some(https_url))
                         }
                         NavigationDecision::Allow => {
                             browser.mark_tab_loading(tab_id, &url);
+                            let cleared = prev_audible && browser.tab(tab_id).is_some_and(|t| !t.audible);
+                            (true, cleared, None)
                         }
                     }
+                } else {
+                    (true, false, None)
+                };
+                if clear_dom_audio {
+                    clear_pending_dom_audio_for_tab(&media_audio_for_nav, tab_id);
                 }
-                true
+                if let Some(https_url) = upgrade_url {
+                    if let Ok(mut queue) = upgrades_for_nav.lock() {
+                        queue.push((tab_id, https_url));
+                    }
+                }
+                allow_nav
             })
             .with_document_title_changed_handler(move |title| {
                 if let Ok(mut browser) = browser_for_title.lock() {
@@ -4999,18 +5289,32 @@ impl BrowserApp {
                     return;
                 }
                 let is_http = url.starts_with("http://") || url.starts_with("https://");
+                let mut clear_dom_audio = false;
                 if let Ok(mut browser) = browser_for_load.lock() {
                     match event {
-                        PageLoadEvent::Started => browser.mark_tab_loading(tab_id, &url),
+                        PageLoadEvent::Started => {
+                            let prev_audible = browser.tab(tab_id).is_some_and(|t| t.audible);
+                            browser.mark_tab_loading(tab_id, &url);
+                            clear_dom_audio =
+                                prev_audible && browser.tab(tab_id).is_some_and(|t| !t.audible);
+                        }
                         PageLoadEvent::Finished => {
                             browser.startup_metrics.record_first_page_ready();
                             browser.finish_tab_load(tab_id, &url);
                         }
                     }
                 }
-                if matches!(event, PageLoadEvent::Finished) && is_http {
-                    if let Ok(mut queue) = cookie_sweeps_for_load.lock() {
+                if clear_dom_audio {
+                    clear_pending_dom_audio_for_tab(&media_audio_for_load, tab_id);
+                }
+                if matches!(event, PageLoadEvent::Finished) {
+                    if let Ok(mut queue) = audio_resync_for_load.lock() {
                         queue.insert(tab_id);
+                    }
+                    if is_http {
+                        if let Ok(mut queue) = cookie_sweeps_for_load.lock() {
+                            queue.insert(tab_id);
+                        }
                     }
                 }
             })
@@ -5078,7 +5382,29 @@ impl BrowserApp {
         #[cfg(windows)]
         crate::site_security::install_permission_handler(&view, Arc::downgrade(&self.ui), incognito)
             .map_err(|err| format!("WebView2 izin işleyicisi kurulamadı: {err}"))?;
-        Ok(view)
+        #[cfg(windows)]
+        let (native_audio_supported, native_mute_supported) = install_native_audio_and_mute(
+            &view,
+            tab_id,
+            initial_muted,
+            self.pending_media_audio.clone(),
+        );
+        #[cfg(windows)]
+        let needs_js_mute_resync = initial_muted && !native_mute_supported;
+        #[cfg(not(windows))]
+        let needs_js_mute_resync = initial_muted;
+        if needs_js_mute_resync {
+            if let Ok(mut queue) = self.pending_audio_resync.lock() {
+                queue.insert(tab_id);
+            }
+        }
+        Ok(CreatedWebView {
+            webview: view,
+            #[cfg(windows)]
+            native_audio_supported,
+            #[cfg(windows)]
+            native_mute_supported,
+        })
     }
 
     fn update_webview_bounds(&mut self) {
@@ -6389,7 +6715,10 @@ impl BrowserApp {
     fn request_redraw(&mut self) {
         self.needs_redraw = true;
         if let Some(window) = &self.window {
-            window.request_redraw();
+            let size = window.inner_size();
+            if crate::hw_accel::is_window_drawable(window.is_minimized(), size.width, size.height) {
+                window.request_redraw();
+            }
         }
     }
 
@@ -6692,20 +7021,15 @@ impl BrowserApp {
         }
 
         let loading_anim_active = if chrome.loading {
-            let needs_reset = !matches!(
-                self.loading_anim_started.as_ref(),
-                Some((prev_id, prev_url, _)) if *prev_id == active_tab_id && *prev_url == chrome.url
+            let (started, reset) = crate::hw_accel::resolve_loading_anim_start(
+                self.loading_anim_started,
+                active_tab_id,
+                now,
             );
-            let started = if needs_reset {
-                self.loading_anim_started = Some((active_tab_id, chrome.url.clone(), now));
+            if reset {
+                self.loading_anim_started = Some((active_tab_id, started));
                 self.loading_phase = 0.0;
-                now
-            } else {
-                self.loading_anim_started
-                    .as_ref()
-                    .map(|(_, _, t)| *t)
-                    .unwrap_or(now)
-            };
+            }
             crate::hw_accel::loading_animation_remaining(now, started).is_some()
         } else {
             self.loading_anim_started = None;
@@ -7462,27 +7786,110 @@ fn shortcut_forwarder_script() -> &'static str {
   }
   window.addEventListener('load', reportFavicon, { once: true });
   var lastAudible = false;
-  function syncMediaAudio() {
-    var els = document.querySelectorAll('audio, video');
-    var audible = false;
+  var audioCheckTimer = null;
+  var audioSyncQueued = false;
+  function isElementAudible(el) {
+    if (!el || el.paused || el.ended) return false;
+    var browserMuted = document.__oxiMutedMedia && document.__oxiMutedMedia.has(el);
+    return (!el.muted || browserMuted) && el.volume > 0;
+  }
+  function hasAudibleMedia(root) {
+    if (!root || !root.querySelectorAll) return false;
+    var els = root.querySelectorAll('audio, video');
     for (var i = 0; i < els.length; i++) {
-      var el = els[i];
-      if (!el.paused && !el.ended && !el.muted && el.volume > 0) {
-        audible = true;
-        break;
-      }
+      if (isElementAudible(els[i])) return true;
     }
-    if (audible !== lastAudible) {
-      lastAudible = audible;
-      try {
-        window.ipc.postMessage(JSON.stringify({ kind: 'media-audio', audible: audible }));
-      } catch (_) {}
+    return false;
+  }
+  function postAudio(audible) {
+    try {
+      window.ipc.postMessage(JSON.stringify({ kind: 'media-audio', audible: audible }));
+    } catch (_) {}
+  }
+  function stopAudioCheck() {
+    if (mediaObserver) mediaObserver.disconnect();
+    if (audioCheckTimer !== null) {
+      clearInterval(audioCheckTimer);
+      audioCheckTimer = null;
     }
   }
-  document.addEventListener('play', syncMediaAudio, true);
+  function syncMediaAudio() {
+    audioSyncQueued = false;
+    var audible = hasAudibleMedia(document);
+    if (audible !== lastAudible) {
+      lastAudible = audible;
+      if (audible) {
+        if (audioCheckTimer === null) {
+          if (mediaObserver) mediaObserver.observe(document, { childList: true, subtree: true });
+          audioCheckTimer = setInterval(syncMediaAudio, 1500);
+        }
+      } else {
+        stopAudioCheck();
+      }
+      postAudio(audible);
+    }
+  }
+  function scheduleAudioSync() {
+    if (audioSyncQueued) return;
+    audioSyncQueued = true;
+    setTimeout(syncMediaAudio, 100);
+  }
+  function enforceTabMuteOn(el) {
+    if (!document.__oxiTabMuted || !el || el.muted) return;
+    var set = document.__oxiMutedMedia;
+    if (!set) {
+      set = new WeakSet();
+      try {
+        Object.defineProperty(document, '__oxiMutedMedia', { value: set, configurable: false, enumerable: false });
+      } catch (_) {
+        document.__oxiMutedMedia = set;
+      }
+    }
+    try {
+      el.muted = true;
+      set.add(el);
+    } catch (_) {}
+  }
+  document.addEventListener('play', function (e) {
+    enforceTabMuteOn(e.target);
+    syncMediaAudio();
+  }, true);
+  document.addEventListener('playing', function (e) {
+    enforceTabMuteOn(e.target);
+    syncMediaAudio();
+  }, true);
   document.addEventListener('pause', syncMediaAudio, true);
   document.addEventListener('ended', syncMediaAudio, true);
+  document.addEventListener('emptied', syncMediaAudio, true);
+  document.addEventListener('abort', syncMediaAudio, true);
   document.addEventListener('volumechange', syncMediaAudio, true);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', syncMediaAudio, { once: true });
+  } else {
+    syncMediaAudio();
+  }
+  window.addEventListener('load', syncMediaAudio, { once: true });
+  window.addEventListener('pageshow', syncMediaAudio);
+  window.addEventListener('pagehide', function () {
+    stopAudioCheck();
+    if (lastAudible) {
+      lastAudible = false;
+      postAudio(false);
+    }
+  });
+  // play/playing capture handles dynamically added players. Only watch for
+  // removal while a player is active, without walking every added subtree.
+  if (typeof MutationObserver !== 'undefined') {
+    var mediaObserver = new MutationObserver(function (mutations) {
+      if (!lastAudible) return;
+      for (var i = 0; i < mutations.length; i++) {
+        if (mutations[i].removedNodes.length) {
+          scheduleAudioSync();
+          return;
+        }
+      }
+    });
+  }
   document.addEventListener('keydown', function (e) {
     var altGr = e.ctrlKey && e.altKey && !e.metaKey;
     var editable = isEditable(e.target);
@@ -10081,6 +10488,22 @@ mod tests {
         assert!(!none.contains("data-oxibrowser-adblock"));
         assert!(!none.contains("__oxiTrackerGuardInstalled"));
         assert!(!none.contains("TRACKER_COOKIE_PREFIXES"));
+    }
+
+    #[test]
+    fn shortcut_forwarder_script_tracks_dynamic_media_and_page_lifecycle() {
+        let script = shortcut_forwarder_script();
+        assert!(script.contains("addEventListener('playing'"));
+        assert!(script.contains("addEventListener('emptied'"));
+        assert!(script.contains("addEventListener('abort'"));
+        assert!(script.contains("addEventListener('pagehide'"));
+        assert!(script.contains("addEventListener('pageshow'"));
+        assert!(script.contains("mediaObserver.disconnect()"));
+        assert!(!script.contains("node.querySelector('audio, video')"));
+        assert!(script.contains("__oxiMutedMedia"));
+        assert!(script.contains("__oxiTabMuted"));
+        assert!(script.contains("setInterval(syncMediaAudio, 1500)"));
+        assert!(script.contains("clearInterval(audioCheckTimer)"));
     }
 
     #[test]
