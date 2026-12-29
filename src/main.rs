@@ -9,7 +9,9 @@
 //! - Profile persistence: JSON state (`profile.json`, `vault.key`)
 
 #[cfg(not(target_os = "ios"))]
-use oxibrowser_lib::browser::Browser;
+use oxibrowser_lib::browser::{default_profile_path, Browser};
+#[cfg(not(target_os = "ios"))]
+use oxibrowser_lib::instance::{acquire_or_forward_for_profile_path, LaunchOutcome};
 #[cfg(target_os = "macos")]
 use oxibrowser_lib::platform;
 #[cfg(not(target_os = "ios"))]
@@ -39,16 +41,31 @@ fn main() {
         option_env!("CARGO_PKG_RUST_VERSION").unwrap_or("bilinmiyor")
     );
 
+    let startup_url = std::env::args()
+        .nth(1)
+        .filter(|arg| !arg.trim().is_empty())
+        .map(|arg| oxibrowser_lib::net::normalize_url(&arg));
+
+    let profile_path = default_profile_path();
+    let instance_lock =
+        match acquire_or_forward_for_profile_path(&profile_path, startup_url.as_deref()) {
+            Ok(LaunchOutcome::Primary(lock)) => lock,
+            Ok(LaunchOutcome::Forwarded) => {
+                log::info!("İstek aynı profilde çalışan OxiBrowser örneğine yönlendirildi.");
+                return;
+            }
+            Err(err) => {
+                log::error!("Tek-yazıcı profil kilidi alınamadı: {err}");
+                eprintln!("OxiBrowser hatası: {err}");
+                std::process::exit(1);
+            }
+        };
+
     setup_macos_app();
 
     let mut browser = Browser::new();
 
-    let args: Vec<String> = std::env::args().collect();
-    let startup_url = args.get(1).map(|url| {
-        log::info!("URL yükleniyor: {}", url);
-        url.as_str()
-    });
-    browser.restore_session_or_welcome(startup_url);
+    browser.restore_session_or_welcome(startup_url.as_deref());
 
     if browser.tabs.is_empty() {
         browser.new_tab("");
@@ -57,6 +74,7 @@ fn main() {
     log::info!("UI başlatılıyor...");
 
     let mut browser_ui = BrowserUI::new(browser);
+    browser_ui.set_instance_mailbox(instance_lock.mailbox_dir().to_path_buf());
     match browser_ui.run() {
         Ok(()) => {
             log::info!("OxiBrowser kapatıldı.");
@@ -66,4 +84,6 @@ fn main() {
             eprintln!("OxiBrowser hatası: {}", e);
         }
     }
+    drop(browser_ui);
+    drop(instance_lock);
 }

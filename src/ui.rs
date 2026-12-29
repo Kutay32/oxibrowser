@@ -134,13 +134,19 @@ enum ZoomChange {
 /// Browser UI yöneticisi
 pub struct BrowserUI {
     browser: Arc<Mutex<Browser>>,
+    instance_mailbox: Option<PathBuf>,
 }
 
 impl BrowserUI {
     pub fn new(browser: Browser) -> Self {
         Self {
             browser: Arc::new(Mutex::new(browser)),
+            instance_mailbox: None,
         }
+    }
+
+    pub fn set_instance_mailbox(&mut self, mailbox_dir: PathBuf) {
+        self.instance_mailbox = Some(mailbox_dir);
     }
 
     pub fn run(&mut self) -> Result<(), String> {
@@ -224,6 +230,8 @@ impl BrowserUI {
 
         let mut app = BrowserApp {
             ui: self.browser.clone(),
+            instance_mailbox: self.instance_mailbox.clone(),
+            last_instance_poll: None,
             page_render_cache: PageRenderCache::default(),
             pixmap: None,
             window: None,
@@ -373,6 +381,8 @@ impl BrowserUI {
 /// winit ApplicationHandler implementasyonu
 struct BrowserApp {
     ui: Arc<Mutex<Browser>>,
+    instance_mailbox: Option<PathBuf>,
+    last_instance_poll: Option<Instant>,
     page_render_cache: PageRenderCache,
     pixmap: Option<Pixmap>,
     window: Option<Arc<Window>>,
@@ -2316,9 +2326,27 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             self.drain_extension_popup_actions(event_loop);
         }
         self.poll_ubol_background_tasks();
+        if self.window.is_some() {
+            self.drain_instance_messages();
+        }
+        let exit_without_saving = {
+            let mut browser = self.lock_browser();
+            if browser.pending_exit_without_saving {
+                browser.pending_exit_without_saving = false;
+                true
+            } else {
+                false
+            }
+        };
+        if exit_without_saving {
+            event_loop.exit();
+            return;
+        }
         let write_failed = self.lock_browser().profile.last_write_error().is_some();
         if write_failed && !self.profile_error_shown {
             self.show_profile_error();
+        } else if !write_failed && self.profile_error_shown {
+            self.lock_browser().profile_exit_confirm_pending = false;
         }
         self.profile_error_shown = write_failed;
         let auto_locked = {
@@ -2465,6 +2493,11 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             self.ubol_install_running,
             !self.cws_installs_in_flight.is_empty(),
         );
+        let instance_wait = self.instance_mailbox.as_ref().map(|_| match self.last_instance_poll {
+            Some(last) => crate::instance::MAILBOX_POLL_INTERVAL
+                .saturating_sub(now.saturating_duration_since(last)),
+            None => std::time::Duration::ZERO,
+        });
         let scheduled_loading_wait = if !window_drawable || should_redraw_now {
             None
         } else {
@@ -2474,6 +2507,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             now,
             &[
                 background_wait,
+                instance_wait,
                 auto_lock_wait,
                 sleep_wait,
                 scheduled_loading_wait,
@@ -3045,6 +3079,53 @@ impl BrowserApp {
             apply_navigation_target(view, target);
         }
         self.request_redraw();
+    }
+
+    fn activate_window(&self) {
+        if let Some(ref window) = self.window {
+            if window.is_minimized().unwrap_or(false) {
+                window.set_minimized(false);
+            }
+            crate::win_focus::focus_parent_window(window);
+            window.request_redraw();
+        }
+    }
+
+    fn drain_instance_messages(&mut self) {
+        let Some(mailbox_dir) = self.instance_mailbox.clone() else {
+            return;
+        };
+        if let Some(last) = self.last_instance_poll {
+            if last.elapsed() < crate::instance::MAILBOX_POLL_INTERVAL {
+                return;
+            }
+        }
+        self.last_instance_poll = Some(Instant::now());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let actions = crate::instance::drain_mailbox(&mailbox_dir, now);
+        if actions.is_empty() {
+            return;
+        }
+        let mut should_activate = false;
+        for action in actions {
+            match action {
+                crate::instance::InstanceAction::Activate => {
+                    should_activate = true;
+                }
+                crate::instance::InstanceAction::OpenUrl { url } => {
+                    if let Ok(valid_url) = crate::instance::validate_forwarded_url(&url) {
+                        self.create_tab(&valid_url);
+                        should_activate = true;
+                    }
+                }
+            }
+        }
+        if should_activate {
+            self.activate_window();
+        }
     }
 
     fn lock_browser(&self) -> std::sync::MutexGuard<'_, Browser> {
@@ -5663,6 +5744,47 @@ impl BrowserApp {
         self.request_redraw();
     }
 
+    /// Arka plan sekmesinde `plan_navigation` çalıştırıp önceki aktif sekmeyi hem bellekte
+    /// hem diskte geri yükler; uzantı/reklam engelleyici durumu değiştiyse çalışma dizinini eşitler.
+    fn navigate_background_tab_in_browser(
+        browser: &mut Browser,
+        tab_id: u32,
+        input: &str,
+    ) -> Option<(NavigationTarget, Option<Option<PathBuf>>, Option<bool>)> {
+        let normalized_preview = input.trim();
+        let prev_active = browser.active_tab_id();
+        if !browser.switch_to_tab_id(tab_id) {
+            return None;
+        }
+        let prev_vertical = browser.profile.data.settings.vertical_tabs;
+        let prev_ubol = browser.profile.data.settings.adblock_ubol_enabled;
+        let prev_exts = browser.profile.data.extensions.clone();
+        let target = browser.plan_navigation(input);
+        let next_vertical = browser.profile.data.settings.vertical_tabs;
+        let ext_changed = browser.profile.data.settings.adblock_ubol_enabled != prev_ubol
+            || browser.profile.data.extensions != prev_exts
+            || normalized_preview.starts_with("about:action/ext-")
+            || normalized_preview == "about:adblock-toggle";
+        let ext_dir = ext_changed.then(|| {
+            crate::extensions::sync_all_active_extensions(
+                &browser.profile_dir(),
+                browser.profile.data.settings.adblock_ubol_enabled,
+                &browser.profile.data.extensions,
+            )
+        });
+        let is_profile_error_action = normalized_preview.eq_ignore_ascii_case("about:profile-retry")
+            || normalized_preview.eq_ignore_ascii_case("about:profile-exit-request")
+            || normalized_preview.eq_ignore_ascii_case("about:profile-exit-confirm")
+            || normalized_preview.eq_ignore_ascii_case("about:profile-exit-cancel");
+        if let Some(prev) = prev_active.filter(|&p| p != tab_id) {
+            if browser.switch_to_tab_id(prev) && !is_profile_error_action {
+                browser.persist_session();
+            }
+        }
+        let vt_change = (prev_vertical != next_vertical).then_some(next_vertical);
+        Some((target, ext_dir, vt_change))
+    }
+
     fn navigate_tab(&mut self, tab_id: u32, input: &str) {
         let is_active = self.lock_browser().active_tab_id() == Some(tab_id);
         if is_active {
@@ -5670,21 +5792,17 @@ impl BrowserApp {
             return;
         }
         if self.handle_cookie_page(tab_id, input) { return; }
-        let (target, vertical_tabs_changed) = {
+        let Some((target, synced_ext_dir, vertical_tabs_changed)) = ({
             let mut browser = self.lock_browser();
-            let prev_active = browser.active_tab_id();
-            if !browser.switch_to_tab_id(tab_id) {
-                return;
-            }
-            let prev_vertical = browser.profile.data.settings.vertical_tabs;
-            let target = browser.plan_navigation(input);
-            let next_vertical = browser.profile.data.settings.vertical_tabs;
-            if let Some(prev) = prev_active {
-                browser.switch_to_tab_id(prev);
-            }
-            let vt_change = (prev_vertical != next_vertical).then_some(next_vertical);
-            (target, vt_change)
+            Self::navigate_background_tab_in_browser(&mut browser, tab_id, input)
+        }) else {
+            return;
         };
+        if let Some(dir) = synced_ext_dir {
+            self.active_extensions_dir = dir;
+            #[cfg(windows)]
+            self.sync_runtime_extensions();
+        }
         if let Some(next_vertical) = vertical_tabs_changed {
             self.sync_vertical_tabs_layout(next_vertical);
         }
@@ -10709,6 +10827,44 @@ mod tests {
             Some("about:blank"),
             "about:clear-history-all"
         ));
+    }
+
+    #[test]
+    fn background_navigate_tab_restores_active_tab_on_disk_and_syncs_extensions() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-ui-bg-nav-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile_path = dir.join("profile.json");
+
+        let mut browser = Browser::with_profile(
+            crate::browser::ProfileStore::load_from_path(profile_path.clone()),
+        );
+        let bg_id = browser.new_tab("about:settings");
+        let active_id = browser.new_tab("about:history");
+        browser.switch_to_tab_id(active_id);
+        browser.persist_session();
+        browser.profile.flush().unwrap();
+        assert_eq!(browser.profile.data.active_tab, 1);
+
+        let res = BrowserApp::navigate_background_tab_in_browser(&mut browser, bg_id, "about:adblock-toggle");
+        let (target, synced_ext_dir, vt_change) = res.expect("arka plan gezinme başarılı olmalı");
+        assert!(matches!(target, NavigationTarget::Html { url, .. } if url == "about:settings"));
+        assert!(synced_ext_dir.is_some(), "uzantı/uBOL durumu değiştiğinde dizin eşitlenmeli");
+        assert!(vt_change.is_none());
+        assert_eq!(browser.active_tab_id(), Some(active_id));
+        assert_eq!(browser.profile.data.active_tab, 1);
+
+        browser.profile.flush().unwrap();
+        let reloaded = crate::browser::ProfileStore::load_from_path(profile_path);
+        assert_eq!(reloaded.data.active_tab, 1);
+        assert_eq!(reloaded.data.session_tabs.len(), 2);
+        assert_eq!(reloaded.data.session_tabs[0].url, "about:settings");
+        assert_eq!(reloaded.data.session_tabs[1].url, "about:history");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
