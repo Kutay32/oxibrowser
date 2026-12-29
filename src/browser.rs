@@ -39,7 +39,7 @@ pub struct Tab {
     pub history_pos: usize,
     #[serde(default = "default_zoom_percent")]
     pub zoom_percent: u16,
-    #[serde(default)]
+    #[serde(skip)]
     pub loading: bool,
     #[serde(default)]
     pub incognito: bool,
@@ -1844,8 +1844,34 @@ impl Browser {
         }
     }
 
+    fn is_fragment_only_navigation(prev_url: &str, next_url: &str) -> bool {
+        let (Ok(prev), Ok(next)) = (url::Url::parse(prev_url), url::Url::parse(next_url)) else {
+            return false;
+        };
+        next.fragment().is_some()
+            && prev.fragment() != next.fragment()
+            && prev.scheme() == next.scheme()
+            && prev.host_str() == next.host_str()
+            && prev.port_or_known_default() == next.port_or_known_default()
+            && prev.path() == next.path()
+            && prev.query() == next.query()
+    }
+
+    fn is_same_document_url(prev_url: &str, next_url: &str) -> bool {
+        if Self::is_fragment_only_navigation(prev_url, next_url) {
+            return true;
+        }
+        match (url::Url::parse(prev_url), url::Url::parse(next_url)) {
+            (Ok(prev), Ok(next)) => prev == next,
+            _ => prev_url == next_url,
+        }
+    }
+
     pub fn mark_tab_loading(&mut self, tab_id: u32, url: &str) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            if !url.trim().is_empty() && !Self::is_fragment_only_navigation(&tab.url, url) {
+                tab.audible = false;
+            }
             tab.loading = true;
             tab.url = url.to_string();
             let already_current = tab
@@ -1872,6 +1898,9 @@ impl Browser {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
             tab.loading = false;
             if !url.trim().is_empty() {
+                if !Self::is_same_document_url(&tab.url, url) {
+                    tab.audible = false;
+                }
                 tab.url = url.to_string();
                 if let Some(current) = tab.history.get_mut(tab.history_pos) {
                     *current = url.to_string();
@@ -7767,5 +7796,56 @@ mod tests {
                 "{action} sonrası aktif sekme loading false olmalı"
             );
         }
+    }
+
+    #[test]
+    fn tab_loading_is_transient_and_not_restored_from_legacy_json() {
+        let legacy_tab = r#"{ "id": 12, "title": "Eski Yüklenen", "url": "https://example.com", "loading": true }"#;
+        let tab: Tab = serde_json::from_str(legacy_tab).unwrap();
+        assert!(!tab.loading);
+
+        let mut active_loading = tab;
+        active_loading.loading = true;
+        let encoded = serde_json::to_string(&active_loading).unwrap();
+        assert!(!encoded.contains("\"loading\""));
+    }
+
+    #[test]
+    fn navigation_resets_stale_audible_and_preserves_mute_and_fragment_jumps() {
+        let g = TempProfileGuard::new("audio_nav_reset");
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("https://a.example/page");
+        {
+            let tab = browser.tab_mut(tab_id).unwrap();
+            tab.audible = true;
+            tab.muted = true;
+        }
+
+        // Aynı belge içi hash geçişinde sesli bayrağı korunur.
+        browser.mark_tab_loading(tab_id, "https://a.example/page#bolum2");
+        assert!(browser.tab(tab_id).unwrap().audible);
+        assert!(browser.tab(tab_id).unwrap().muted);
+
+        // Farklı belgeye geçişte eski audible sıfırlanır, muted korunur.
+        browser.mark_tab_loading(tab_id, "https://b.example/other");
+        assert!(!browser.tab(tab_id).unwrap().audible);
+        assert!(browser.tab(tab_id).unwrap().muted);
+
+        // Aynı URL yeniden yüklemesinde eski audible sıfırlanır.
+        browser.tab_mut(tab_id).unwrap().audible = true;
+        browser.mark_tab_loading(tab_id, "https://b.example/other");
+        assert!(!browser.tab(tab_id).unwrap().audible);
+        assert!(browser.tab(tab_id).unwrap().muted);
+
+        // finish_tab_load yalnız sondaki eğik çizgi normalleşmesinde audible'ı korur.
+        browser.tab_mut(tab_id).unwrap().url = "https://b.example".to_string();
+        browser.tab_mut(tab_id).unwrap().audible = true;
+        browser.finish_tab_load(tab_id, "https://b.example/");
+        assert!(browser.tab(tab_id).unwrap().audible);
+
+        // finish_tab_load beklenmedik farklı belge URL'sinde eski audible'ı sıfırlar.
+        browser.finish_tab_load(tab_id, "https://c.example/redirected");
+        assert!(!browser.tab(tab_id).unwrap().audible);
+        assert!(browser.tab(tab_id).unwrap().muted);
     }
 }
