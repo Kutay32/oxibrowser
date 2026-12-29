@@ -3,7 +3,6 @@
 use crate::browser::{Bookmark, HistoryEntry};
 use crate::render::fill_rounded_rect;
 use crate::types::{Color, TextAlign};
-use std::collections::HashSet;
 use tiny_skia::Pixmap;
 
 pub const OMNIBOX_ROW_HEIGHT: f32 = 28.0;
@@ -56,17 +55,110 @@ pub fn omnibox_height(count: usize) -> f32 {
     }
 }
 
-fn score_candidate(title_lc: &str, url_lc: &str, query_lc: &str) -> u16 {
-    if url_lc.starts_with(query_lc) || title_lc.starts_with(query_lc) {
-        100
-    } else if url_lc.contains(query_lc) || title_lc.contains(query_lc) {
+struct CandidateRef<'a> {
+    title: &'a str,
+    url: &'a str,
+    kind: SuggestionKind,
+    score: u16,
+}
+
+fn score_ascii_ci(haystack: &[u8], needle_lc: &[u8]) -> u16 {
+    if needle_lc.is_empty() || haystack.len() < needle_lc.len() {
+        return 0;
+    }
+    if haystack[..needle_lc.len()]
+        .iter()
+        .zip(needle_lc.iter())
+        .all(|(h, n)| h.to_ascii_lowercase() == *n)
+    {
+        return 100;
+    }
+    if haystack
+        .windows(needle_lc.len())
+        .skip(1)
+        .any(|win| win.iter().zip(needle_lc.iter()).all(|(h, n)| h.to_ascii_lowercase() == *n))
+    {
         60
     } else {
         0
     }
 }
 
-/// Tek geçişli puanlama ve URL tekilleştirme ile öneri listesi üretir.
+fn score_candidate_field(haystack_lc: &str, needle_lc: &str) -> u16 {
+    if haystack_lc.starts_with(needle_lc) {
+        100
+    } else if haystack_lc.contains(needle_lc) {
+        60
+    } else {
+        0
+    }
+}
+
+fn score_field(haystack: &str, needle_lc: &str, scratch: &mut String) -> u16 {
+    if haystack.is_ascii() {
+        if !needle_lc.is_ascii() {
+            return 0;
+        }
+        return score_ascii_ci(haystack.as_bytes(), needle_lc.as_bytes());
+    }
+    if haystack.contains('Σ') {
+        return score_candidate_field(&haystack.to_lowercase(), needle_lc);
+    }
+    scratch.clear();
+    for ch in haystack.chars() {
+        for lc in ch.to_lowercase() {
+            scratch.push(lc);
+        }
+    }
+    score_candidate_field(scratch, needle_lc)
+}
+
+fn score_pair(title: &str, url: &str, needle_lc: &str, scratch: &mut String) -> u16 {
+    let url_score = score_field(url, needle_lc, scratch);
+    if url_score == 100 {
+        return 100;
+    }
+    let title_score = score_field(title, needle_lc, scratch);
+    url_score.max(title_score)
+}
+
+fn can_enter_top(top: &[CandidateRef<'_>], max_items: usize, score: u16, url: &str) -> bool {
+    if top.len() < max_items {
+        return true;
+    }
+    let Some(worst) = top.last() else {
+        return true;
+    };
+    score > worst.score || (score == worst.score && url < worst.url)
+}
+
+fn insert_top<'a>(
+    top: &mut Vec<CandidateRef<'a>>,
+    max_items: usize,
+    candidate: CandidateRef<'a>,
+) {
+    if let Some(pos) = top.iter().position(|item| item.url == candidate.url) {
+        if candidate.score <= top[pos].score {
+            return;
+        }
+        top.remove(pos);
+    } else if !can_enter_top(top, max_items, candidate.score, candidate.url) {
+        return;
+    } else if top.len() >= max_items {
+        top.pop();
+    }
+
+    let insert_at = top
+        .iter()
+        .position(|item| {
+            candidate.score > item.score
+                || (candidate.score == item.score && candidate.url < item.url)
+        })
+        .unwrap_or(top.len());
+    top.insert(insert_at, candidate);
+}
+
+/// Tek geçişli puanlama ve URL tekilleştirme ile sınırlı öneri listesi üretir.
 pub fn suggest(
     query: &str,
     bookmarks: &[Bookmark],
@@ -79,78 +171,107 @@ pub fn suggest(
         return Vec::new();
     }
 
-    let mut candidates: Vec<OmniboxSuggestion> = Vec::new();
+    let mut top: Vec<CandidateRef<'_>> = Vec::with_capacity(max_items);
+    let mut scratch = String::new();
 
     for bm in bookmarks {
-        let base = score_candidate(&bm.title.to_lowercase(), &bm.url.to_lowercase(), &q);
+        if !can_enter_top(&top, max_items, 125, bm.url.as_str()) {
+            continue;
+        }
+        let base = score_pair(&bm.title, &bm.url, &q, &mut scratch);
         if base > 0 {
-            candidates.push(OmniboxSuggestion {
-                title: bm.title.clone(),
-                url: bm.url.clone(),
-                kind: SuggestionKind::Bookmark,
-                score: base.saturating_add(25),
-            });
+            insert_top(
+                &mut top,
+                max_items,
+                CandidateRef {
+                    title: &bm.title,
+                    url: &bm.url,
+                    kind: SuggestionKind::Bookmark,
+                    score: base.saturating_add(25),
+                },
+            );
         }
     }
 
     let hist_len = history.len();
-    for (idx, entry) in history.iter().enumerate() {
-        let base = score_candidate(&entry.title.to_lowercase(), &entry.url.to_lowercase(), &q);
-        if base > 0 {
+    if top.len() < max_items || top.last().is_none_or(|w| w.score <= 115) {
+        for (idx, entry) in history.iter().enumerate() {
             // Daha yeni geçmiş kayıtlarına küçük yakınlık bonusu (0..=15)
             let recency_bonus = if hist_len <= 1 {
                 15
             } else {
                 ((idx as f32 / (hist_len - 1) as f32) * 15.0).round() as u16
             };
-            candidates.push(OmniboxSuggestion {
-                title: entry.title.clone(),
-                url: entry.url.clone(),
-                kind: SuggestionKind::History,
-                score: base.saturating_add(recency_bonus),
-            });
-        }
-    }
-
-    for &(title, url) in USER_PAGES {
-        let base = score_candidate(&title.to_lowercase(), url, &q);
-        if base > 0 {
-            candidates.push(OmniboxSuggestion {
-                title: title.to_string(),
-                url: url.to_string(),
-                kind: SuggestionKind::InternalPage,
-                score: base,
-            });
-        }
-    }
-
-    if q.starts_with("about:") {
-        for &(title, url) in ADVANCED_PAGES {
-            let base = score_candidate(&title.to_lowercase(), url, &q);
+            let max_score = 100u16.saturating_add(recency_bonus);
+            if !can_enter_top(&top, max_items, max_score, entry.url.as_str()) {
+                continue;
+            }
+            let base = score_pair(&entry.title, &entry.url, &q, &mut scratch);
             if base > 0 {
-                candidates.push(OmniboxSuggestion {
-                    title: title.to_string(),
-                    url: url.to_string(),
-                    kind: SuggestionKind::InternalPage,
-                    score: base,
-                });
+                insert_top(
+                    &mut top,
+                    max_items,
+                    CandidateRef {
+                        title: &entry.title,
+                        url: &entry.url,
+                        kind: SuggestionKind::History,
+                        score: base.saturating_add(recency_bonus),
+                    },
+                );
             }
         }
     }
 
-    candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.url.cmp(&b.url)));
+    if top.len() < max_items || top.last().is_none_or(|w| w.score <= 100) {
+        for &(title, url) in USER_PAGES {
+            if !can_enter_top(&top, max_items, 100, url) {
+                continue;
+            }
+            let base = score_pair(title, url, &q, &mut scratch);
+            if base > 0 {
+                insert_top(
+                    &mut top,
+                    max_items,
+                    CandidateRef {
+                        title,
+                        url,
+                        kind: SuggestionKind::InternalPage,
+                        score: base,
+                    },
+                );
+            }
+        }
 
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut results = Vec::with_capacity(max_items);
-    for item in candidates {
-        if seen.insert(item.url.clone()) {
-            results.push(item);
-            if results.len() >= max_items {
-                break;
+        if q.starts_with("about:") {
+            for &(title, url) in ADVANCED_PAGES {
+                if !can_enter_top(&top, max_items, 100, url) {
+                    continue;
+                }
+                let base = score_pair(title, url, &q, &mut scratch);
+                if base > 0 {
+                    insert_top(
+                        &mut top,
+                        max_items,
+                        CandidateRef {
+                            title,
+                            url,
+                            kind: SuggestionKind::InternalPage,
+                            score: base,
+                        },
+                    );
+                }
             }
         }
     }
-    results
+
+    top.into_iter()
+        .map(|item| OmniboxSuggestion {
+            title: item.title.to_string(),
+            url: item.url.to_string(),
+            kind: item.kind,
+            score: item.score,
+        })
+        .collect()
 }
 
 /// Verilen mantıksal koordinatta hangi öneri satırına denk geldiğini döndürür.
@@ -377,5 +498,148 @@ mod tests {
         let res = suggest("site", &[], &history, 50);
         assert_eq!(res.len(), OMNIBOX_MAX_ITEMS);
         assert_eq!(suggest("site", &[], &history, 2).len(), 2);
+    }
+
+    #[test]
+    fn bounded_top_preserves_duplicates_tie_order_and_turkish_matching() {
+        use std::collections::HashSet;
+
+        fn naive_suggest(
+            query: &str,
+            bookmarks: &[Bookmark],
+            history: &[HistoryEntry],
+            limit: usize,
+        ) -> Vec<OmniboxSuggestion> {
+            let q = query.trim().to_lowercase();
+            let max_items = limit.min(OMNIBOX_MAX_ITEMS);
+            if q.is_empty() || max_items == 0 {
+                return Vec::new();
+            }
+            let score = |title: &str, url: &str| -> u16 {
+                let tl = title.to_lowercase();
+                let ul = url.to_lowercase();
+                if ul.starts_with(&q) || tl.starts_with(&q) {
+                    100
+                } else if ul.contains(&q) || tl.contains(&q) {
+                    60
+                } else {
+                    0
+                }
+            };
+            let mut candidates = Vec::new();
+            for bm in bookmarks {
+                let base = score(&bm.title, &bm.url);
+                if base > 0 {
+                    candidates.push(OmniboxSuggestion {
+                        title: bm.title.clone(),
+                        url: bm.url.clone(),
+                        kind: SuggestionKind::Bookmark,
+                        score: base.saturating_add(25),
+                    });
+                }
+            }
+            let hist_len = history.len();
+            for (idx, entry) in history.iter().enumerate() {
+                let base = score(&entry.title, &entry.url);
+                if base > 0 {
+                    let recency = if hist_len <= 1 {
+                        15
+                    } else {
+                        ((idx as f32 / (hist_len - 1) as f32) * 15.0).round() as u16
+                    };
+                    candidates.push(OmniboxSuggestion {
+                        title: entry.title.clone(),
+                        url: entry.url.clone(),
+                        kind: SuggestionKind::History,
+                        score: base.saturating_add(recency),
+                    });
+                }
+            }
+            for &(title, url) in USER_PAGES {
+                let base = score(title, url);
+                if base > 0 {
+                    candidates.push(OmniboxSuggestion {
+                        title: title.to_string(),
+                        url: url.to_string(),
+                        kind: SuggestionKind::InternalPage,
+                        score: base,
+                    });
+                }
+            }
+            if q.starts_with("about:") {
+                for &(title, url) in ADVANCED_PAGES {
+                    let base = score(title, url);
+                    if base > 0 {
+                        candidates.push(OmniboxSuggestion {
+                            title: title.to_string(),
+                            url: url.to_string(),
+                            kind: SuggestionKind::InternalPage,
+                            score: base,
+                        });
+                    }
+                }
+            }
+            candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.url.cmp(&b.url)));
+            let mut seen = HashSet::new();
+            let mut out = Vec::with_capacity(max_items);
+            for item in candidates {
+                if seen.insert(item.url.clone()) {
+                    out.push(item);
+                    if out.len() >= max_items {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+
+        let bookmarks = vec![
+            bm("Rehber ilk", "https://dup.example/a"),
+            bm("Rehber ikinci", "https://dup.example/a"),
+            bm("Rehber B", "https://b.example"),
+            bm("Diğer rehber", "https://upgrade.example"),
+            bm("Çağrı Merkezi", "https://cagri.example"),
+            bm("İstanbul Haber", "https://ist.example"),
+            bm("Şifre Kasa", "https://sifre.example"),
+        ];
+        let history = vec![
+            hist("Rehber çok eski", "https://dup.example/a", 1),
+            hist("Rehber X", "https://x.example", 2),
+            hist("Rehber C", "https://c.example", 3),
+            hist("Rehber yükseltme", "https://upgrade.example", 4),
+            hist("Rehber Z", "https://z.example", 5),
+            hist("Rehber D", "https://d.example", 6),
+        ];
+
+        for query in [
+            "rehber",
+            "REHBER",
+            "çağrı",
+            "İstanbul",
+            "şifre",
+            "about:s",
+            "about:g",
+            "yok",
+        ] {
+            for limit in [0, 1, 2, 5, 10] {
+                assert_eq!(
+                    suggest(query, &bookmarks, &history, limit),
+                    naive_suggest(query, &bookmarks, &history, limit),
+                    "fark bulundu: query={query:?}, limit={limit}"
+                );
+            }
+        }
+
+        // Aynı yüksek skorlu URL'nin tekrarı daha düşük skorlu ayrı URL'leri itmemeli.
+        let dup_res = suggest("rehber", &bookmarks[..2], &history[..1], 5);
+        assert_eq!(dup_res.len(), 1);
+        assert_eq!(dup_res[0].title, "Rehber ilk");
+        assert_eq!(dup_res[0].score, 125);
+
+        let mixed = suggest("rehber", &bookmarks, &history, 5);
+        assert_eq!(mixed[0].url, "https://b.example");
+        assert_eq!(mixed[1].url, "https://dup.example/a");
+        assert_eq!(mixed[1].title, "Rehber ilk");
+        assert!(mixed.iter().any(|s| s.url == "https://upgrade.example" && s.kind == SuggestionKind::History));
     }
 }
