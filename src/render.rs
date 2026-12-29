@@ -5,6 +5,7 @@ use cosmic_text::{
     Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, SwashImage,
     Wrap,
 };
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 /// Render listesi öğesi
@@ -220,10 +221,145 @@ fn render_command(cmd: &DisplayCommand, pixmap: &mut tiny_skia::Pixmap) {
     }
 }
 
+const FIT_TEXT_CACHE_MAX_ENTRIES: usize = 512;
+const FIT_TEXT_CACHE_MAX_TEXT_LEN: usize = 4096;
+
+struct FitTextCacheEntry {
+    fitted: String,
+    last_used: u64,
+}
+
+struct FitTextCache {
+    buckets: HashMap<(u32, u32), HashMap<String, FitTextCacheEntry>>,
+    len: usize,
+    clock: u64,
+    max_entries: usize,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl FitTextCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            len: 0,
+            clock: 0,
+            max_entries,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    #[inline]
+    fn canonical_f32_bits(value: f32) -> u32 {
+        if value == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            value.to_bits()
+        }
+    }
+
+    #[inline]
+    fn bucket_key(font_size: f32, max_width: f32) -> (u32, u32) {
+        (
+            Self::canonical_f32_bits(font_size.max(1.0)),
+            Self::canonical_f32_bits(max_width),
+        )
+    }
+
+    fn get(&mut self, text: &str, font_size: f32, max_width: f32) -> Option<String> {
+        let key = Self::bucket_key(font_size, max_width);
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            if let Some(entry) = bucket.get_mut(text) {
+                self.clock = self.clock.wrapping_add(1);
+                entry.last_used = self.clock;
+                #[cfg(test)]
+                {
+                    self.hits = self.hits.saturating_add(1);
+                }
+                return Some(entry.fitted.clone());
+            }
+        }
+        #[cfg(test)]
+        {
+            self.misses = self.misses.saturating_add(1);
+        }
+        None
+    }
+
+    fn insert(&mut self, text: &str, font_size: f32, max_width: f32, fitted: String) {
+        if self.max_entries == 0 || text.len() > FIT_TEXT_CACHE_MAX_TEXT_LEN {
+            return;
+        }
+        let key = Self::bucket_key(font_size, max_width);
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            if let Some(existing) = bucket.get_mut(text) {
+                existing.fitted = fitted;
+                existing.last_used = stamp;
+                return;
+            }
+        }
+
+        if self.len >= self.max_entries {
+            self.evict_oldest();
+        }
+
+        let bucket = self.buckets.entry(key).or_default();
+        if bucket
+            .insert(
+                text.to_string(),
+                FitTextCacheEntry {
+                    fitted,
+                    last_used: stamp,
+                },
+            )
+            .is_none()
+        {
+            self.len += 1;
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        let victim = {
+            let mut oldest: Option<((u32, u32), &str, u64)> = None;
+            for (&outer, bucket) in &self.buckets {
+                for (inner, entry) in bucket {
+                    if oldest.is_none_or(|(_, _, ts)| entry.last_used < ts) {
+                        oldest = Some((outer, inner.as_str(), entry.last_used));
+                    }
+                }
+            }
+            oldest.map(|(outer, inner, _)| (outer, inner.to_string()))
+        };
+
+        if let Some((outer, inner)) = victim {
+            let remove_bucket = if let Some(bucket) = self.buckets.get_mut(&outer) {
+                if bucket.remove(&inner).is_some() {
+                    self.len = self.len.saturating_sub(1);
+                }
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.buckets.remove(&outer);
+            }
+        }
+    }
+}
+
 struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     preferred_family: Option<&'static str>,
+    fit_text_cache: FitTextCache,
 }
 
 impl TextEngine {
@@ -248,6 +384,7 @@ impl TextEngine {
             font_system,
             swash_cache,
             preferred_family,
+            fit_text_cache: FitTextCache::new(FIT_TEXT_CACHE_MAX_ENTRIES),
         }
     }
 
@@ -404,49 +541,67 @@ pub fn measure_ui_text_width(text: &str, font_size: f32) -> f32 {
 }
 
 /// Metni verilen genişliğe `cosmic-text` şekillendirmesiyle sığdırır, taşarsa sonuna `…` ekler.
+/// Sonuçlar metin, genişlik ve yazı tipi boyutu/ölçeğine göre sınırlı bir önbellekte tutulur.
 pub fn fit_text_exact(text: &str, font_size: f32, max_width: f32) -> String {
     if text.is_empty() || !max_width.is_finite() || max_width <= 0.0 || !font_size.is_finite() {
         return String::new();
     }
 
+    let cacheable = text.len() <= FIT_TEXT_CACHE_MAX_TEXT_LEN;
     let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
-    let attrs = engine.preferred_attrs();
-    if measure_buffer_width(&mut engine.font_system, &attrs, text, font_size) <= max_width {
-        return text.to_string();
-    }
-
-    let ellipsis = '…';
-    if measure_buffer_width(&mut engine.font_system, &attrs, "…", font_size) > max_width {
-        return String::new();
-    }
-
-    let mut boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-    boundaries.push(text.len());
-    let mut lo = 0_usize;
-    let mut hi = boundaries.len() - 1;
-    let mut best_end = 0_usize;
-    let mut candidate = String::with_capacity(text.len() + ellipsis.len_utf8());
-
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let byte_end = boundaries[mid];
-        candidate.clear();
-        candidate.push_str(&text[..byte_end]);
-        candidate.push(ellipsis);
-        let width = measure_buffer_width(&mut engine.font_system, &attrs, &candidate, font_size);
-        if width <= max_width {
-            best_end = byte_end;
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
+    if cacheable {
+        if let Some(cached) = engine.fit_text_cache.get(text, font_size, max_width) {
+            return cached;
         }
     }
+    let attrs = engine.preferred_attrs();
+    let TextEngine {
+        ref mut font_system,
+        ref mut fit_text_cache,
+        ..
+    } = *engine;
 
-    let mut out = String::with_capacity(best_end + ellipsis.len_utf8());
-    out.push_str(&text[..best_end]);
-    out.push(ellipsis);
+    let out = if measure_buffer_width(font_system, &attrs, text, font_size) <= max_width {
+        text.to_string()
+    } else {
+        let ellipsis = '…';
+        if measure_buffer_width(font_system, &attrs, "…", font_size) > max_width {
+            String::new()
+        } else {
+            let mut boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+            boundaries.push(text.len());
+            let mut lo = 0_usize;
+            let mut hi = boundaries.len() - 1;
+            let mut best_end = 0_usize;
+            let mut candidate = String::with_capacity(text.len() + ellipsis.len_utf8());
+
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let byte_end = boundaries[mid];
+                candidate.clear();
+                candidate.push_str(&text[..byte_end]);
+                candidate.push(ellipsis);
+                let width = measure_buffer_width(font_system, &attrs, &candidate, font_size);
+                if width <= max_width {
+                    best_end = byte_end;
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+
+            let mut fitted = String::with_capacity(best_end + ellipsis.len_utf8());
+            fitted.push_str(&text[..best_end]);
+            fitted.push(ellipsis);
+            fitted
+        }
+    };
+
+    if cacheable {
+        fit_text_cache.insert(text, font_size, max_width, out.clone());
+    }
     out
 }
 
@@ -888,6 +1043,45 @@ mod tests {
         let fitted = fit_text_exact(long, 12.5, 140.0);
         assert!(fitted.ends_with('…'));
         assert!(measure_ui_text_width(&fitted, 12.5) <= 140.0 + 0.5);
+    }
+
+    #[test]
+    fn fit_text_cache_keys_by_text_width_size_and_enforces_bound() {
+        let mut cache = FitTextCache::new(3);
+        cache.insert("abc", 12.0, 100.0, "abc".to_string());
+        cache.insert("abc", 12.0, 50.0, "ab…".to_string());
+        cache.insert("abc", 18.0, 150.0, "a…".to_string());
+        assert_eq!(cache.len, 3);
+        assert_eq!(cache.get("abc", 12.0, 100.0).as_deref(), Some("abc"));
+        assert_eq!(cache.get("abc", 12.0, 50.0).as_deref(), Some("ab…"));
+        assert_eq!(cache.get("abc", 18.0, 150.0).as_deref(), Some("a…"));
+        assert_eq!(cache.hits, 3);
+        assert!(cache.get("xyz", 12.0, 100.0).is_none());
+        assert_eq!(cache.misses, 1);
+
+        // Yeni kayıt eklendiğinde en eski kullanılan (12.0, 100.0) düşmeli; (12.0, 50.0) ve (18.0, 150.0) kalmalı.
+        cache.insert("def", 12.0, 100.0, "def".to_string());
+        assert_eq!(cache.len, 3);
+        assert!(cache.get("abc", 12.0, 100.0).is_none());
+        assert_eq!(cache.get("abc", 12.0, 50.0).as_deref(), Some("ab…"));
+        assert_eq!(cache.get("abc", 18.0, 150.0).as_deref(), Some("a…"));
+        assert_eq!(cache.get("def", 12.0, 100.0).as_deref(), Some("def"));
+
+        // Aşırı uzun metin önbellek sınırını veya içeriğini şişirmemeli.
+        let huge = "a".repeat(FIT_TEXT_CACHE_MAX_TEXT_LEN + 10);
+        cache.insert(&huge, 12.0, 100.0, "a…".to_string());
+        assert_eq!(cache.len, 3);
+        assert!(cache.get(&huge, 12.0, 100.0).is_none());
+
+        // Gerçek fit_text_exact tekrar çağrısı önbellekten aynı sonucu dönmeli ve üst sınır korunmalı.
+        let sample = "Önbellek doğrulama başlığı — Türkçe";
+        let first = fit_text_exact(sample, 12.0, 120.0);
+        let second = fit_text_exact(sample, 12.0, 120.0);
+        assert_eq!(first, second);
+        let scaled = fit_text_exact(sample, 24.0, 240.0);
+        assert!(!scaled.is_empty());
+        let engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(engine.fit_text_cache.len <= FIT_TEXT_CACHE_MAX_ENTRIES);
     }
 
     #[test]
