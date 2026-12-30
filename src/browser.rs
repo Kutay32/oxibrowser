@@ -532,6 +532,7 @@ struct ProfileSnapshot {
     tab_groups: Shared<[crate::tab_groups::TabGroup]>,
     settings: Shared<BrowserSettings>,
     bookmarks: Shared<[Bookmark]>,
+    #[serde(serialize_with = "history::serialize_profile_pretty")]
     history: HistorySnapshot,
     downloads: Shared<[DownloadItem]>,
     passwords: Shared<[PasswordCredential]>,
@@ -539,6 +540,18 @@ struct ProfileSnapshot {
     extensions: Shared<[ExtensionItem]>,
     session_tabs: Shared<[TabSnapshot]>,
     active_tab: usize,
+}
+
+fn serialize_profile_snapshot(snapshot: &ProfileSnapshot) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if crate::flush_bench::current()
+        .is_some_and(|probe| probe.lock().unwrap().uncached_history)
+    {
+        return serde_json::to_vec_pretty(snapshot)
+            .map_err(|e| format!("Profil JSON yazılamadı: {e}"));
+    }
+    history::with_pretty_chunk_cache(|| serde_json::to_vec_pretty(snapshot))
+        .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
 }
 
 struct CachedProfileSnapshot {
@@ -905,10 +918,9 @@ impl Drop for ProfileStore {
             }
         };
         if let Some(snapshot) = corrected {
-            let _ = state.writer.enqueue_serialize(move || {
-                serde_json::to_vec_pretty(&snapshot)
-                    .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
-            });
+            let _ = state
+                .writer
+                .enqueue_serialize(move || serialize_profile_snapshot(&snapshot));
         }
     }
 }
@@ -986,10 +998,9 @@ impl ProfileStore {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .snapshot_for_store(&self.data, Some(self.store_id));
-        state.writer.enqueue_serialize(move || {
-            serde_json::to_vec_pretty(&snapshot)
-                .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
-        })
+        state
+            .writer
+            .enqueue_serialize(move || serialize_profile_snapshot(&snapshot))
     }
 
     fn save_session_background(
@@ -1012,10 +1023,9 @@ impl ProfileStore {
                 cookies_rev,
                 last_history_append,
             );
-        let _ = state.writer.enqueue_snapshot(self.store_id, move || {
-            serde_json::to_vec_pretty(&snapshot)
-                .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
-        });
+        let _ = state
+            .writer
+            .enqueue_snapshot(self.store_id, move || serialize_profile_snapshot(&snapshot));
     }
 
     fn save_title_deferred(&self, tab_id: u32, title: &str) -> Result<(), String> {
@@ -1031,8 +1041,7 @@ impl ProfileStore {
             self.store_id,
             crate::hw_accel::TITLE_SAVE_DEBOUNCE,
             crate::hw_accel::TITLE_SAVE_MAX_DELAY,
-            move || serde_json::to_vec_pretty(&snapshot)
-                .map_err(|e| format!("Profil JSON yazılamadı: {e}")),
+            move || serialize_profile_snapshot(&snapshot),
         )
     }
 
@@ -1063,10 +1072,9 @@ impl ProfileStore {
             }
         };
         if let Some(snapshot) = corrected {
-            state.writer.enqueue_serialize(move || {
-                serde_json::to_vec_pretty(&snapshot)
-                    .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
-            })?;
+            state
+                .writer
+                .enqueue_serialize(move || serialize_profile_snapshot(&snapshot))?;
         }
         #[cfg(test)]
         let start = std::time::Instant::now();
@@ -11521,5 +11529,36 @@ mod tests {
             std::fs::read(&g.path).unwrap(),
             serde_json::to_vec_pretty(&browser.profile.data).unwrap()
         );
+    }
+
+    #[test]
+    fn profile_snapshot_pretty_cache_matches_profile_data_bytes() {
+        use super::history::{HISTORY_CACHE_MIN_ENTRIES, HISTORY_CHUNK_SIZE};
+
+        let mut data = ProfileData::default();
+        let len = HISTORY_CACHE_MIN_ENTRIES + HISTORY_CHUNK_SIZE + 3;
+        data.history = (0..len)
+            .map(|i| HistoryEntry {
+                title: format!("Title {i}\n\"q\" ğüşiöç \u{2028}🦊"),
+                url: format!("https://p-{i}.example/path"),
+                visited_at: 2_000 + i as u64,
+            })
+            .collect();
+
+        let mut cache = CachedProfileSnapshot::default();
+        let snap = cache.snapshot(&data);
+        let expected = serde_json::to_vec_pretty(&data).unwrap();
+
+        assert_eq!(serialize_profile_snapshot(&snap).unwrap(), expected);
+        assert!(!snap.history.chunk_is_cached(0));
+
+        assert_eq!(serialize_profile_snapshot(&snap).unwrap(), expected);
+        assert!(snap.history.chunk_is_cached(0));
+        assert!(!snap.history.chunk_cache_evaluated(snap.history.chunk_count() - 1));
+        let ptr = snap.history.chunk_cache_ptr(0).unwrap();
+
+        assert_eq!(serialize_profile_snapshot(&snap).unwrap(), expected);
+        assert_eq!(snap.history.chunk_cache_ptr(0), Some(ptr));
+        assert_eq!(serde_json::to_vec_pretty(&snap).unwrap(), expected);
     }
 }
