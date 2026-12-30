@@ -315,6 +315,16 @@ pub const TITLE_SAVE_MAX_DELAY: std::time::Duration = std::time::Duration::from_
 enum WriteInput {
     Ready(Result<Vec<u8>, String>),
     Lazy(Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
+    Snapshot(u64, Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
+}
+
+impl WriteInput {
+    fn snapshot_store(&self) -> Option<u64> {
+        match self {
+            Self::Snapshot(store_id, _) => Some(*store_id),
+            _ => None,
+        }
+    }
 }
 
 struct PendingDeferred {
@@ -450,17 +460,25 @@ impl WriterQueue {
                 drop(input);
                 return Err(Self::record_closed_error(last_error));
             }
-            let now = std::time::Instant::now();
-            let old = match &mut state.active.deferred {
-                Some(pending) => Some(pending.replace(input, now, debounce, max_delay)),
-                None => {
-                    state.active.deferred =
-                        Some(PendingDeferred::new(input, now, debounce, max_delay));
-                    None
-                }
+            // A title snapshot includes the complete session. Keep its predecessor's
+            // urgency and release any superseded closures after unlocking.
+            let same_snapshot = matches!(input.snapshot_store(), Some(s)
+                if state.active.immediate.as_ref().and_then(WriteInput::snapshot_store) == Some(s));
+            let dropped = if same_snapshot {
+                (state.active.immediate.replace(input), state.active.deferred.take().map(|p| p.input))
+            } else {
+                let now = std::time::Instant::now();
+                let old = match &mut state.active.deferred {
+                    Some(pending) => Some(pending.replace(input, now, debounce, max_delay)),
+                    None => {
+                        state.active.deferred = Some(PendingDeferred::new(input, now, debounce, max_delay));
+                        None
+                    }
+                };
+                (old, None)
             };
             self.cvar.notify_one();
-            old
+            dropped
         };
         drop(dropped);
         Ok(())
@@ -580,14 +598,26 @@ impl AsyncProfileWriter {
             .enqueue_immediate(WriteInput::Lazy(Box::new(serializer)), &self.last_error)
     }
 
-    pub(crate) fn enqueue_deferred_serialize(
+    pub(crate) fn enqueue_snapshot(
         &self,
+        store_id: u64,
+        serializer: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    ) -> Result<(), String> {
+        self.queue.enqueue_immediate(
+            WriteInput::Snapshot(store_id, Box::new(serializer)),
+            &self.last_error,
+        )
+    }
+
+    pub(crate) fn enqueue_deferred_snapshot(
+        &self,
+        store_id: u64,
         debounce: std::time::Duration,
         max_delay: std::time::Duration,
         serializer: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
     ) -> Result<(), String> {
         self.queue.enqueue_deferred(
-            WriteInput::Lazy(Box::new(serializer)),
+            WriteInput::Snapshot(store_id, Box::new(serializer)),
             debounce,
             max_delay,
             &self.last_error,
@@ -636,14 +666,10 @@ fn write_atomic_with_retry(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-fn commit_write(
-    latest: WriteInput,
-    last_error: &Arc<Mutex<Option<String>>>,
-    write: &mut impl FnMut(&[u8]) -> Result<(), String>,
-) -> Result<(), String> {
-    let bytes = match latest {
+fn serialize_input(latest: WriteInput) -> Result<Vec<u8>, String> {
+    match latest {
         WriteInput::Ready(result) => result,
-        WriteInput::Lazy(serialize) => {
+        WriteInput::Lazy(serialize) | WriteInput::Snapshot(_, serialize) => {
             #[cfg(test)]
             let start = std::time::Instant::now();
             let result = serialize();
@@ -651,7 +677,14 @@ fn commit_write(
             crate::flush_bench::record(start, |s, t| s.serialize += t);
             result
         }
-    };
+    }
+}
+
+fn finish_write(
+    bytes: Result<Vec<u8>, String>,
+    last_error: &Arc<Mutex<Option<String>>>,
+    write: &mut impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     let res = bytes.and_then(|bytes| write(&bytes));
     match &res {
         Ok(()) => {
@@ -669,8 +702,44 @@ fn commit_write(
     res
 }
 
+fn commit_write(
+    latest: WriteInput,
+    last_error: &Arc<Mutex<Option<String>>>,
+    write: &mut impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    finish_write(serialize_input(latest), last_error, write)
+}
+
+enum Supersede {
+    None,
+    SkipForFrontBarrier,
+    TakeActive(WriteInput),
+}
+
+fn next_superseding_title(state: &mut WriterQueueState, store_id: u64) -> Supersede {
+    // Even an empty barrier separates two flushes. Leave sealed work with
+    // its waiters so they receive the result of their own write.
+    if let Some(front) = state.barriers.front() {
+        return if front.immediate.is_none()
+            && front.deferred.as_ref().and_then(WriteInput::snapshot_store) == Some(store_id)
+        {
+            Supersede::SkipForFrontBarrier
+        } else {
+            Supersede::None
+        };
+    }
+    if state.active.immediate.is_none()
+        && state.active.deferred.as_ref().and_then(|p| p.input.snapshot_store()) == Some(store_id)
+    {
+        Supersede::TakeActive(state.active.deferred.take().unwrap().input)
+    } else {
+        Supersede::None
+    }
+}
+
 enum NextWork {
-    Write(WriteInput),
+    Immediate(WriteInput),
+    Deferred(WriteInput),
     Barrier(BarrierEntry),
     Exit,
 }
@@ -696,14 +765,14 @@ fn writer_loop(
                     break NextWork::Barrier(barrier);
                 }
                 if let Some(input) = state.active.immediate.take() {
-                    break NextWork::Write(input);
+                    break NextWork::Immediate(input);
                 }
                 if let Some(pending) = state.active.deferred.as_ref() {
                     let wait = pending.remaining(std::time::Instant::now());
                     // Continuous traffic must not starve a pending write past its maximum delay.
                     if wait.is_zero() || state.shutting_down {
                         let input = state.active.deferred.take().unwrap().input;
-                        break NextWork::Write(input);
+                        break NextWork::Deferred(input);
                     }
                     state = queue
                         .cvar
@@ -721,8 +790,29 @@ fn writer_loop(
         };
 
         match work {
-            NextWork::Write(input) => {
+            NextWork::Deferred(input) => {
                 let _ = commit_write(input, &last_error, &mut write);
+            }
+            NextWork::Immediate(input) => {
+                let store_id = input.snapshot_store();
+                let bytes = serialize_input(input);
+                if let (Some(store_id), Ok(_)) = (store_id, &bytes) {
+                    let action = {
+                        let mut state = queue.state.lock().unwrap_or_else(|p| p.into_inner());
+                        next_superseding_title(&mut state, store_id)
+                    };
+                    match action {
+                        Supersede::SkipForFrontBarrier => continue,
+                        Supersede::TakeActive(title) => {
+                            // Check just once so continuous updates cannot starve the write.
+                            drop(bytes);
+                            let _ = commit_write(title, &last_error, &mut write);
+                            continue;
+                        }
+                        Supersede::None => {}
+                    }
+                }
+                let _ = finish_write(bytes, &last_error, &mut write);
             }
             NextWork::Barrier(barrier) => {
                 let mut result = None;
@@ -1540,6 +1630,231 @@ mod tests {
             .enqueue_immediate(WriteInput::Ready(Ok(b"late".to_vec())), &last_err)
             .is_err());
         assert!(last_err.lock().unwrap().is_some());
+    }
+
+    fn snap(store: u64, bytes: &'static [u8]) -> WriteInput {
+        WriteInput::Snapshot(store, Box::new(move || Ok(bytes.to_vec())))
+    }
+
+    fn pause_snapshot(
+        store: u64,
+        res: Result<&'static [u8], &'static str>,
+    ) -> (WriteInput, Receiver<()>, Sender<()>) {
+        let ((in_tx, in_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel());
+        let input = WriteInput::Snapshot(
+            store,
+            Box::new(move || {
+                let _ = in_tx.send(());
+                go_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("gate");
+                res.map(|b| b.to_vec()).map_err(str::to_string)
+            }),
+        );
+        (input, in_rx, go_tx)
+    }
+
+    fn spawn_test_writer(
+        q: &Arc<WriterQueue>,
+        e: &Arc<Mutex<Option<String>>>,
+        w_tx: Sender<Vec<u8>>,
+        fail_on: Option<&'static [u8]>,
+    ) -> JoinHandle<()> {
+        let (q, e) = (Arc::clone(q), Arc::clone(e));
+        thread::spawn(move || {
+            writer_loop(q, e, move |p| {
+                let _ = w_tx.send(p.to_vec());
+                if fail_on == Some(p) {
+                    Err("write-err".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+        })
+    }
+
+    #[test]
+    fn snapshot_promotes_matching_deferred_title_preserving_urgency_and_isolation() {
+        let (t, long) = (std::time::Duration::from_secs(5), std::time::Duration::from_secs(60));
+        let (queue, last_err) = (WriterQueue::new(), Arc::new(Mutex::new(None)));
+        let (w_tx, w_rx) = mpsc::channel();
+        let handle = spawn_test_writer(&queue, &last_err, w_tx, None);
+        let (gate, gate_rx, gate_go) = pause_snapshot(99, Ok(b"gate"));
+        queue.enqueue_immediate(gate, &last_err).unwrap();
+        gate_rx.recv_timeout(t).unwrap();
+
+        let (drop_tx, drop_rx) = mpsc::channel();
+        struct DropSig(Sender<()>);
+        impl Drop for DropSig {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let sig = DropSig(drop_tx);
+        let stale = WriteInput::Snapshot(
+            1,
+            Box::new(move || {
+                let _s = sig;
+                panic!("skipped");
+            }),
+        );
+        queue.enqueue_immediate(stale, &last_err).unwrap();
+        queue.enqueue_deferred(snap(1, b"t1"), long, long, &last_err).unwrap();
+        assert_eq!(queue.pending_counts(), (1, 0, 0));
+        drop_rx.recv_timeout(t).unwrap();
+        gate_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"gate");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"t1");
+
+        // Mismatched store or non-snapshot must not promote (hold worker on g2 for deterministic counts).
+        let (g2, g2_rx, g2_go) = pause_snapshot(98, Ok(b"g2"));
+        queue.enqueue_immediate(g2, &last_err).unwrap();
+        g2_rx.recv_timeout(t).unwrap();
+        let mut barriers = Vec::new();
+        for (imm, def) in [
+            (snap(1, b"s1"), snap(2, b"s2")),
+            (WriteInput::Lazy(Box::new(|| Ok(b"l1".to_vec()))), snap(1, b"t2")),
+            (snap(1, b"s3"), WriteInput::Lazy(Box::new(|| Ok(b"l2".to_vec())))),
+        ] {
+            queue.enqueue_immediate(imm, &last_err).unwrap();
+            queue.enqueue_deferred(def, long, long, &last_err).unwrap();
+            let p = queue.pending_counts();
+            assert_eq!((p.0, p.1), (1, 1));
+            barriers.push(queue.enqueue_barrier(barriers.len() == 2).unwrap());
+        }
+        g2_go.send(()).unwrap();
+        for b in barriers {
+            b.recv_timeout(t).unwrap().unwrap();
+        }
+        handle.join().unwrap();
+        let got: Vec<_> = w_rx.try_iter().collect();
+        assert_eq!(got, vec![b"g2", b"s1", b"s2", b"l1", b"t2", b"s3", b"l2"]);
+    }
+
+    #[test]
+    fn snapshot_in_flight_coalesces_active_and_front_barrier_without_starvation() {
+        let (t, long) = (std::time::Duration::from_secs(5), std::time::Duration::from_secs(60));
+        let (queue, last_err) = (WriterQueue::new(), Arc::new(Mutex::new(None)));
+        let (w_tx, w_rx) = mpsc::channel();
+        let handle = spawn_test_writer(&queue, &last_err, w_tx, None);
+
+        // Active deferred: skips s1 write, runs t1 immediately, and t2 cannot starve t1.
+        let (s1, s1_rx, s1_go) = pause_snapshot(1, Ok(b"s1"));
+        let (t1, t1_rx, t1_go) = pause_snapshot(1, Ok(b"t1"));
+        queue.enqueue_immediate(s1, &last_err).unwrap();
+        s1_rx.recv_timeout(t).unwrap();
+        queue.enqueue_deferred(t1, long, long, &last_err).unwrap();
+        s1_go.send(()).unwrap();
+        t1_rx.recv_timeout(t).unwrap();
+        queue.enqueue_deferred(snap(1, b"t2"), long, long, &last_err).unwrap();
+        t1_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"t1");
+        queue.enqueue_barrier(false).unwrap().recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"t2");
+
+        // Front barrier deferred: skips s2 write and leaves t3 sealed in front barrier.
+        let (s2, s2_rx, s2_go) = pause_snapshot(1, Ok(b"s2"));
+        queue.enqueue_immediate(s2, &last_err).unwrap();
+        s2_rx.recv_timeout(t).unwrap();
+        queue.enqueue_deferred(snap(1, b"t3"), long, long, &last_err).unwrap();
+        let shut = queue.enqueue_barrier(true).unwrap();
+        s2_go.send(()).unwrap();
+        shut.recv_timeout(t).unwrap().unwrap();
+        handle.join().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"t3");
+        assert!(w_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn snapshot_in_flight_keeps_other_store_titles_separate() {
+        let timeout = std::time::Duration::from_secs(5);
+        let long = std::time::Duration::from_secs(60);
+        let queue = WriterQueue::new();
+        let error = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel();
+        let worker = spawn_test_writer(&queue, &error, tx, None);
+        for sealed in [false, true] {
+            let (session, started, resume) = pause_snapshot(1, Ok(b"session"));
+            queue.enqueue_immediate(session, &error).unwrap();
+            started.recv_timeout(timeout).unwrap();
+            queue.enqueue_deferred(snap(2, b"title"), long, long, &error).unwrap();
+            let barrier = sealed.then(|| queue.enqueue_barrier(true).unwrap());
+            resume.send(()).unwrap();
+            assert_eq!(rx.recv_timeout(timeout).unwrap(), b"session");
+            let ack = barrier.unwrap_or_else(|| queue.enqueue_barrier(false).unwrap());
+            ack.recv_timeout(timeout).unwrap().unwrap();
+            assert_eq!(rx.recv_timeout(timeout).unwrap(), b"title");
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_in_flight_respects_barriers_unrelated_writes_and_errors() {
+        let (t, long) = (std::time::Duration::from_secs(5), std::time::Duration::from_secs(60));
+        let (queue, last_err) = (WriterQueue::new(), Arc::new(Mutex::new(None)));
+        let (w_tx, w_rx) = mpsc::channel();
+        let handle = spawn_test_writer(&queue, &last_err, w_tx, Some(b"bad"));
+
+        // 1) Empty front barrier blocks looking past it.
+        let (s1, s1_rx, s1_go) = pause_snapshot(1, Ok(b"s1"));
+        queue.enqueue_immediate(s1, &last_err).unwrap();
+        s1_rx.recv_timeout(t).unwrap();
+        let b1 = queue.enqueue_barrier(false).unwrap();
+        queue.enqueue_immediate(snap(1, b"after"), &last_err).unwrap();
+        let b2 = queue.enqueue_barrier(false).unwrap();
+        s1_go.send(()).unwrap();
+        b1.recv_timeout(t).unwrap().unwrap();
+        b2.recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s1");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"after");
+
+        // 2) Unrelated immediate in front barrier prevents skipping s2.
+        let (s2, s2_rx, s2_go) = pause_snapshot(1, Ok(b"s2"));
+        queue.enqueue_immediate(s2, &last_err).unwrap();
+        s2_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(WriteInput::Ready(Ok(b"other".to_vec())), &last_err).unwrap();
+        queue.enqueue_deferred(snap(1, b"t2"), long, long, &last_err).unwrap();
+        let b3 = queue.enqueue_barrier(false).unwrap();
+        s2_go.send(()).unwrap();
+        b3.recv_timeout(t).unwrap().unwrap();
+        let got: Vec<_> = (0..3).map(|_| w_rx.recv_timeout(t).unwrap()).collect();
+        assert_eq!(got, vec![b"s2".to_vec(), b"other".to_vec(), b"t2".to_vec()]);
+
+        // 3) Front barrier deferred error propagates and recovers.
+        let (s3, s3_rx, s3_go) = pause_snapshot(1, Ok(b"s3"));
+        queue.enqueue_immediate(s3, &last_err).unwrap();
+        s3_rx.recv_timeout(t).unwrap();
+        queue.enqueue_deferred(snap(1, b"bad"), long, long, &last_err).unwrap();
+        let b4 = queue.enqueue_barrier(false).unwrap();
+        s3_go.send(()).unwrap();
+        assert_eq!(b4.recv_timeout(t).unwrap().unwrap_err(), "write-err");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"bad");
+        assert_eq!(last_err.lock().unwrap().as_deref(), Some("write-err"));
+
+        // 4) Failed s4 serialization is recorded (not skipped) before deferred flush recovers.
+        let (s4, s4_rx, s4_go) = pause_snapshot(1, Err("ser-err"));
+        queue.enqueue_immediate(s4, &last_err).unwrap();
+        s4_rx.recv_timeout(t).unwrap();
+        queue.enqueue_deferred(snap(1, b"recover"), long, long, &last_err).unwrap();
+        s4_go.send(()).unwrap();
+        let start = std::time::Instant::now();
+        while last_err.lock().unwrap().as_deref() != Some("ser-err") {
+            assert!(start.elapsed() < t);
+            thread::yield_now();
+        }
+        assert!(w_rx.try_recv().is_err());
+        queue.enqueue_barrier(false).unwrap().recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"recover");
+        assert_eq!(*last_err.lock().unwrap(), None);
+
+        // 5) Expired deferred title never coalesces into another deferred title.
+        let (d1, d1_rx, d1_go) = pause_snapshot(1, Ok(b"d1"));
+        queue.enqueue_deferred(d1, std::time::Duration::ZERO, std::time::Duration::ZERO, &last_err).unwrap();
+        d1_rx.recv_timeout(t).unwrap();
+        queue.enqueue_deferred(snap(1, b"d2"), long, long, &last_err).unwrap();
+        d1_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"d1");
+        queue.enqueue_barrier(true).unwrap().recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"d2");
+        handle.join().unwrap();
     }
 
     #[test]

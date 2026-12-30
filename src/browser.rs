@@ -915,7 +915,7 @@ impl ProfileStore {
                 history_rev,
                 cookies_rev,
             );
-        let _ = state.writer.enqueue_serialize(move || {
+        let _ = state.writer.enqueue_snapshot(self.store_id, move || {
             serde_json::to_vec_pretty(&snapshot)
                 .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
         });
@@ -930,7 +930,8 @@ impl ProfileStore {
             .with_title(&self.data, self.store_id, tab_id, title);
         // Snapshot ownership is independent from the writer. Otherwise the
         // worker can drop its last owner while trying to join its own thread.
-        state.writer.enqueue_deferred_serialize(
+        state.writer.enqueue_deferred_snapshot(
+            self.store_id,
             crate::hw_accel::TITLE_SAVE_DEBOUNCE,
             crate::hw_accel::TITLE_SAVE_MAX_DELAY,
             move || serde_json::to_vec_pretty(&snapshot)
@@ -10763,5 +10764,50 @@ mod tests {
         assert_eq!(browser.current_url, "https://recovered.example");
         assert_eq!(browser.url_bar_text, "https://recovered.example");
         assert_eq!(browser.tabs[1].url, "");
+    }
+
+    #[test]
+    fn session_plus_deferred_title_writes_once() {
+        use std::sync::{mpsc, Mutex};
+        struct Detach;
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                crate::flush_bench::attach(None);
+            }
+        }
+        let probe = Arc::new(Mutex::new(crate::flush_bench::Sample::default()));
+        crate::flush_bench::attach(Some(Arc::clone(&probe)));
+        let _detach = Detach;
+        let g = TempProfileGuard::new("coalesce_session_title");
+        let mut browser = g.browser();
+        browser.enable_ui_managed_fast_persist();
+        let tab_id = browser.new_tab("https://coalesce.example/");
+        browser.persist_session_ui();
+        browser.profile.flush().unwrap();
+        let (in_tx, in_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        browser
+            .profile
+            .writer_state()
+            .writer
+            .enqueue_serialize(move || {
+                let _ = in_tx.send(());
+                go_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Err("gate".to_string())
+            })
+            .unwrap();
+        in_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        *probe.lock().unwrap() = crate::flush_bench::Sample::default();
+        browser.persist_session_ui();
+        browser.update_tab_title(tab_id, "Birleşik Başlık");
+        assert_eq!(browser.profile.writer_state().writer.pending_counts(), (1, 0, 0));
+        go_tx.send(()).unwrap();
+        browser.profile.flush().unwrap();
+        assert_eq!(probe.lock().unwrap().writes, 1);
+        assert_eq!(
+            std::fs::read(&g.path).unwrap(),
+            serde_json::to_vec_pretty(&browser.profile.data).unwrap()
+        );
+        assert_eq!(browser.profile.last_write_error(), None);
     }
 }
