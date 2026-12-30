@@ -623,6 +623,9 @@ impl BrowserUI {
             next_webview_instance_id: 1,
             env_generation: 0,
             webview_recovery: WebViewRecoveryState::default(),
+            startup_page_ready_tracker: None,
+            #[cfg(windows)]
+            startup_nav_tokens: None,
             shutting_down: false,
             last_autofill_keys: HashMap::new(),
             launch_hw_args,
@@ -786,6 +789,9 @@ struct BrowserApp {
     next_webview_instance_id: u64,
     env_generation: u64,
     webview_recovery: WebViewRecoveryState,
+    startup_page_ready_tracker: Option<Arc<Mutex<StartupPageLoadTracker>>>,
+    #[cfg(windows)]
+    startup_nav_tokens: Option<(u32, u64, u64, StartupNavTokens)>,
     shutting_down: bool,
     last_autofill_keys: HashMap<u32, String>,
     launch_hw_args: String,
@@ -1271,7 +1277,19 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         }
 
         self.window = Some(window.clone());
-        self.lock_browser().startup_metrics.record_window_ready();
+        let window_ready_ms = {
+            let mut browser = self.lock_browser();
+            let was_none = browser.startup_metrics.window_ready_ms.is_none();
+            browser.startup_metrics.record_window_ready();
+            if was_none {
+                browser.startup_metrics.window_ready_ms
+            } else {
+                None
+            }
+        };
+        if let Some(ms) = window_ready_ms {
+            log::debug!(target: "oxibrowser_bench", "window-ready elapsed_ms={ms}");
+        }
         self.start_instance_mailbox_watcher();
 
         let size = window.inner_size();
@@ -3253,13 +3271,388 @@ fn js_mute_tab_script(muted: bool) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupTargetKind {
+    DataUrl,
+    HttpUrl,
+    Html,
+    Other,
+}
+
+impl StartupTargetKind {
+    fn from_navigation_target(target: &NavigationTarget) -> Self {
+        match target {
+            NavigationTarget::Html { .. } => Self::Html,
+            NavigationTarget::Url(url) => {
+                let lower = url.trim().to_ascii_lowercase();
+                if lower.starts_with("data:") {
+                    Self::DataUrl
+                } else if lower.starts_with("http://") || lower.starts_with("https://") {
+                    Self::HttpUrl
+                } else {
+                    Self::Other
+                }
+            }
+        }
+    }
+
+    fn matches_loaded_url(self, loaded_url: &str) -> bool {
+        let lower = loaded_url.trim().to_ascii_lowercase();
+        match self {
+            Self::DataUrl => lower.starts_with("data:"),
+            Self::HttpUrl => lower.starts_with("http://") || lower.starts_with("https://"),
+            Self::Html => lower == "about:blank" || lower.starts_with("data:"),
+            Self::Other => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupTrackerPhase {
+    Building,
+    Active { native_nav_completed_active: bool },
+    Closed,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartupNavTokens {
+    nav_starting_token: Option<i64>,
+    nav_completed_token: i64,
+}
+
+#[derive(Debug, Clone)]
+struct StartupPageLoadTracker {
+    tab_id: u32,
+    instance_id: u64,
+    env_generation: u64,
+    target_kind: StartupTargetKind,
+    phase: StartupTrackerPhase,
+    pending_during_build_ms: Option<u64>,
+    #[cfg(any(windows, test))]
+    started_nav_is_data: HashMap<u64, bool>,
+}
+
+impl StartupPageLoadTracker {
+    fn new(
+        tab_id: u32,
+        instance_id: u64,
+        env_generation: u64,
+        target_kind: StartupTargetKind,
+    ) -> Self {
+        Self {
+            tab_id,
+            instance_id,
+            env_generation,
+            target_kind,
+            phase: StartupTrackerPhase::Building,
+            pending_during_build_ms: None,
+            #[cfg(any(windows, test))]
+            started_nav_is_data: HashMap::new(),
+        }
+    }
+
+    fn matches_identity(&self, tab_id: u32, instance_id: u64, env_generation: u64) -> bool {
+        self.tab_id == tab_id
+            && self.instance_id == instance_id
+            && self.env_generation == env_generation
+    }
+
+    #[cfg(any(windows, test))]
+    fn on_native_navigation_starting(&mut self, nav_id: u64, uri: &str) {
+        if self.phase == StartupTrackerPhase::Closed || nav_id == 0 {
+            return;
+        }
+        if self.started_nav_is_data.len() >= 16 {
+            self.started_nav_is_data.clear();
+        }
+        let is_data = uri.trim().to_ascii_lowercase().starts_with("data:");
+        self.started_nav_is_data.insert(nav_id, is_data);
+    }
+
+    fn on_wry_page_load_finished(&mut self, loaded_url: &str, elapsed_ms: u64) -> Option<u64> {
+        if !self.target_kind.matches_loaded_url(loaded_url) {
+            return None;
+        }
+        match self.phase {
+            StartupTrackerPhase::Building => {
+                if self.pending_during_build_ms.is_none() {
+                    self.pending_during_build_ms = Some(elapsed_ms);
+                }
+                None
+            }
+            StartupTrackerPhase::Active {
+                native_nav_completed_active: false,
+            } => {
+                self.phase = StartupTrackerPhase::Closed;
+                #[cfg(any(windows, test))]
+                self.started_nav_is_data.clear();
+                Some(elapsed_ms)
+            }
+            StartupTrackerPhase::Active {
+                native_nav_completed_active: true,
+            }
+            | StartupTrackerPhase::Closed => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn on_native_navigation_completed(
+        &mut self,
+        loaded_url: &str,
+        is_success: bool,
+        is_canceled: bool,
+        elapsed_ms: u64,
+    ) -> Option<u64> {
+        self.on_native_navigation_completed_with_id(None, loaded_url, is_success, is_canceled, elapsed_ms)
+    }
+
+    #[cfg(any(windows, test))]
+    fn on_native_navigation_completed_with_id(
+        &mut self,
+        nav_id: Option<u64>,
+        loaded_url: &str,
+        is_success: bool,
+        is_canceled: bool,
+        elapsed_ms: u64,
+    ) -> Option<u64> {
+        let started_is_data = nav_id
+            .and_then(|id| self.started_nav_is_data.remove(&id))
+            .unwrap_or(false);
+        match self.phase {
+            StartupTrackerPhase::Active { .. } => {
+                if !is_success {
+                    if !is_canceled {
+                        self.phase = StartupTrackerPhase::Closed;
+                        self.started_nav_is_data.clear();
+                    }
+                    return None;
+                }
+                // WebView2, data: URL navigasyonlarında ICoreWebView2::Source() olarak boş dizge ("")
+                // döndürebilir; bu nedenle boş Source yalnızca aynı NavigationId için NavigationStarting
+                // olayında data: görüldüğünde DataUrl hedefiyle eşleştirilir.
+                let matched = if !loaded_url.trim().is_empty() {
+                    self.target_kind.matches_loaded_url(loaded_url)
+                } else {
+                    self.target_kind == StartupTargetKind::DataUrl && started_is_data
+                };
+                if !matched {
+                    return None;
+                }
+                self.phase = StartupTrackerPhase::Closed;
+                self.started_nav_is_data.clear();
+                Some(elapsed_ms)
+            }
+            StartupTrackerPhase::Building | StartupTrackerPhase::Closed => None,
+        }
+    }
+
+    fn activate(&mut self, native_nav_completed_active: bool) -> Option<u64> {
+        if self.phase != StartupTrackerPhase::Building {
+            return None;
+        }
+        if let Some(buffered_ms) = self.pending_during_build_ms.take() {
+            self.phase = StartupTrackerPhase::Closed;
+            #[cfg(any(windows, test))]
+            self.started_nav_is_data.clear();
+            return Some(buffered_ms);
+        }
+        self.phase = StartupTrackerPhase::Active {
+            native_nav_completed_active,
+        };
+        None
+    }
+
+    fn abort(&mut self) {
+        self.phase = StartupTrackerPhase::Closed;
+        self.pending_during_build_ms = None;
+        #[cfg(any(windows, test))]
+        self.started_nav_is_data.clear();
+    }
+}
+
+fn startup_elapsed_ms(origin: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(origin).as_millis() as u64
+}
+
+fn commit_startup_page_ready(
+    browser: &Arc<Mutex<Browser>>,
+    tab_id: u32,
+    instance_id: u64,
+    env_generation: u64,
+    elapsed_ms: u64,
+) {
+    let committed = browser
+        .lock()
+        .ok()
+        .map(|mut b| {
+            b.startup_metrics
+                .record_first_page_ready_at(tab_id, instance_id, env_generation, elapsed_ms)
+        })
+        .unwrap_or(false);
+    if committed {
+        log::debug!(
+            target: "oxibrowser_bench",
+            "view-page-ready id={tab_id} inst={instance_id} env_gen={env_generation} elapsed_ms={elapsed_ms}"
+        );
+    }
+}
+
+fn abort_startup_view_tracking(
+    tracker: &Arc<Mutex<StartupPageLoadTracker>>,
+    browser: &Arc<Mutex<Browser>>,
+    tab_id: u32,
+    instance_id: u64,
+    env_generation: u64,
+) {
+    if let Ok(mut guard) = tracker.lock() {
+        guard.abort();
+    }
+    if let Ok(mut b) = browser.lock() {
+        b.startup_metrics
+            .abort_startup_view(tab_id, instance_id, env_generation);
+    }
+}
+
+fn record_startup_wry_page_load_finished(
+    tracker: &Arc<Mutex<StartupPageLoadTracker>>,
+    browser: &Arc<Mutex<Browser>>,
+    startup_origin: Instant,
+    loaded_url: &str,
+    event_at: Instant,
+) {
+    let elapsed_ms = startup_elapsed_ms(startup_origin, event_at);
+    let ready = tracker.lock().ok().and_then(|mut guard| {
+        guard
+            .on_wry_page_load_finished(loaded_url, elapsed_ms)
+            .map(|ms| (guard.tab_id, guard.instance_id, guard.env_generation, ms))
+    });
+    if let Some((tab_id, instance_id, env_generation, ready_ms)) = ready {
+        commit_startup_page_ready(browser, tab_id, instance_id, env_generation, ready_ms);
+    }
+}
+
 struct CreatedWebView {
     webview: WebView,
     meta: WebViewMeta,
+    created_elapsed_ms: u64,
+    startup_load_tracker: Option<Arc<Mutex<StartupPageLoadTracker>>>,
+    native_nav_completed_active: bool,
+    #[cfg(windows)]
+    startup_nav_tokens: Option<StartupNavTokens>,
     #[cfg(windows)]
     native_audio_supported: bool,
     #[cfg(windows)]
     native_mute_supported: bool,
+}
+
+#[cfg(windows)]
+fn install_startup_navigation_handlers(
+    webview: &WebView,
+    tab_id: u32,
+    instance_id: u64,
+    env_generation: u64,
+    startup_origin: Instant,
+    tracker: Arc<Mutex<StartupPageLoadTracker>>,
+    browser: Arc<Mutex<Browser>>,
+) -> Option<StartupNavTokens> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    };
+    use webview2_com::{NavigationCompletedEventHandler, NavigationStartingEventHandler};
+    use windows::core::{BOOL, PWSTR};
+    use wry::WebViewExtWindows;
+
+    let tracker_for_starting = tracker.clone();
+    let starting_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut nav_id = 0_u64;
+        if unsafe { args.NavigationId(&mut nav_id) }.is_err() || nav_id == 0 {
+            return Ok(());
+        }
+        let mut raw = PWSTR::null();
+        if unsafe { args.Uri(&mut raw) }.is_ok() {
+            let uri = webview2_com::take_pwstr(raw);
+            if let Ok(mut guard) = tracker_for_starting.lock() {
+                guard.on_native_navigation_starting(nav_id, &uri);
+            }
+        }
+        Ok(())
+    }));
+    let mut starting_token_raw = 0_i64;
+    let nav_starting_token =
+        unsafe { webview.webview().add_NavigationStarting(&starting_handler, &mut starting_token_raw) }
+            .ok()
+            .map(|()| starting_token_raw);
+
+    let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+        let event_at = Instant::now();
+        let (Some(sender), Some(args)) = (sender, args) else {
+            return Ok(());
+        };
+        let mut is_success = BOOL::default();
+        let success = unsafe { args.IsSuccess(&mut is_success) }.is_ok() && is_success.as_bool();
+        let mut error_status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+        let is_canceled = unsafe { args.WebErrorStatus(&mut error_status) }.is_ok()
+            && error_status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED;
+        let mut raw_nav_id = 0_u64;
+        let nav_id = unsafe { args.NavigationId(&mut raw_nav_id) }
+            .ok()
+            .map(|()| raw_nav_id)
+            .filter(|&id| id != 0);
+        let url = if success {
+            let mut raw = PWSTR::null();
+            if unsafe { sender.Source(&mut raw) }.is_ok() {
+                webview2_com::take_pwstr(raw)
+            } else {
+                return Ok(());
+            }
+        } else {
+            String::new()
+        };
+        let elapsed_ms = startup_elapsed_ms(startup_origin, event_at);
+        let ready_ms = tracker.lock().ok().and_then(|mut guard| {
+            guard.on_native_navigation_completed_with_id(
+                nav_id,
+                &url,
+                success,
+                is_canceled,
+                elapsed_ms,
+            )
+        });
+        if let Some(ready_ms) = ready_ms {
+            commit_startup_page_ready(&browser, tab_id, instance_id, env_generation, ready_ms);
+        }
+        Ok(())
+    }));
+    let mut completed_token = 0_i64;
+    if unsafe { webview.webview().add_NavigationCompleted(&handler, &mut completed_token) }.is_ok() {
+        Some(StartupNavTokens {
+            nav_starting_token,
+            nav_completed_token: completed_token,
+        })
+    } else {
+        if let Some(tok) = nav_starting_token {
+            unsafe {
+                let _ = webview.webview().remove_NavigationStarting(tok);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+fn remove_startup_navigation_handlers(webview: &WebView, tokens: StartupNavTokens) {
+    use wry::WebViewExtWindows;
+
+    unsafe {
+        if let Some(tok) = tokens.nav_starting_token {
+            let _ = webview.webview().remove_NavigationStarting(tok);
+        }
+        let _ = webview.webview().remove_NavigationCompleted(tokens.nav_completed_token);
+    }
 }
 
 #[cfg(windows)]
@@ -3694,6 +4087,11 @@ impl BrowserApp {
     fn unregister_all_process_failed_handlers(&mut self) {
         #[cfg(windows)]
         {
+            if let Some((tab_id, _inst, _env_gen, tokens)) = self.startup_nav_tokens.take() {
+                if let Some(view) = self.webviews.get(&tab_id) {
+                    remove_startup_navigation_handlers(view, tokens);
+                }
+            }
             for (&tab_id, view) in &self.webviews {
                 if let Some(token) = self
                     .webview_meta
@@ -3707,11 +4105,45 @@ impl BrowserApp {
                 let _ = meta.take_process_failed_token();
             }
         }
+        if let Some(tracker) = self.startup_page_ready_tracker.take() {
+            if let Ok(mut guard) = tracker.lock() {
+                guard.abort();
+            }
+        }
     }
 
     fn remove_and_unregister_webview(&mut self, tab_id: u32) -> Option<WebView> {
         let webview = self.webviews.remove(&tab_id);
         let mut meta = self.webview_meta.remove(&tab_id);
+        #[cfg(windows)]
+        if let (Some(ref view), Some(ref meta_ref)) = (&webview, &meta) {
+            let matches_startup = self.startup_nav_tokens.is_some_and(
+                |(s_tab, s_inst, s_env_gen, _)| {
+                    s_tab == tab_id
+                        && s_inst == meta_ref.instance_id
+                        && s_env_gen == meta_ref.env_generation
+                },
+            );
+            if matches_startup {
+                if let Some((_, _, _, tokens)) = self.startup_nav_tokens.take() {
+                    remove_startup_navigation_handlers(view, tokens);
+                }
+            }
+        }
+        if let Some(ref meta_ref) = meta {
+            let abort_tracker = self.startup_page_ready_tracker.as_ref().is_some_and(|t| {
+                t.lock().ok().is_some_and(|guard| {
+                    guard.matches_identity(tab_id, meta_ref.instance_id, meta_ref.env_generation)
+                })
+            });
+            if abort_tracker {
+                if let Some(tracker) = self.startup_page_ready_tracker.take() {
+                    if let Ok(mut guard) = tracker.lock() {
+                        guard.abort();
+                    }
+                }
+            }
+        }
         #[cfg(windows)]
         if let (Some(ref view), Some(ref mut meta)) = (&webview, &mut meta) {
             if let Some(token) = meta.take_process_failed_token() {
@@ -5756,20 +6188,95 @@ impl BrowserApp {
                             if self.shutting_down {
                                 #[cfg(windows)]
                                 {
+                                    if let Some(tokens) = created.startup_nav_tokens {
+                                        remove_startup_navigation_handlers(
+                                            &created.webview,
+                                            tokens,
+                                        );
+                                    }
                                     let mut meta = created.meta;
                                     if let Some(token) = meta.take_process_failed_token() {
                                         let _ = remove_process_failed_handler(&created.webview, token);
                                     }
+                                }
+                                if let Some(ref tracker) = created.startup_load_tracker {
+                                    abort_startup_view_tracking(
+                                        tracker,
+                                        &self.ui,
+                                        id,
+                                        created.meta.instance_id,
+                                        created.meta.env_generation,
+                                    );
                                 }
                                 return;
                             }
                             let created_instance_id = created.meta.instance_id;
                             let created_env_generation = created.meta.env_generation;
                             let created_incognito = created.meta.incognito;
-                            self.lock_browser().startup_metrics.record_first_webview();
+                            let created_elapsed_ms = created.created_elapsed_ms;
+                            let startup_load_tracker = created.startup_load_tracker;
+                            let native_nav_completed_active = created.native_nav_completed_active;
+                            #[cfg(windows)]
+                            let startup_nav_tokens = created.startup_nav_tokens;
                             self.webviews.insert(id, created.webview);
                             self.webview_meta.insert(id, created.meta);
-                            log::debug!(target: "oxibrowser_bench", "view-created id={id}");
+                            log::debug!(
+                                target: "oxibrowser_bench",
+                                "view-created id={id} inst={created_instance_id} env_gen={created_env_generation} elapsed_ms={created_elapsed_ms}"
+                            );
+                            if let Some(tracker) = startup_load_tracker {
+                                let recorded_webview =
+                                    self.lock_browser().startup_metrics.record_first_webview_at(
+                                        id,
+                                        created_instance_id,
+                                        created_env_generation,
+                                        created_elapsed_ms,
+                                    );
+                                if recorded_webview {
+                                    let buffered_ready_ms = tracker
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut guard| {
+                                            guard.activate(native_nav_completed_active)
+                                        });
+                                    if let Some(ready_ms) = buffered_ready_ms {
+                                        commit_startup_page_ready(
+                                            &self.ui,
+                                            id,
+                                            created_instance_id,
+                                            created_env_generation,
+                                            ready_ms,
+                                        );
+                                        #[cfg(windows)]
+                                        if let (Some(tokens), Some(view)) =
+                                            (startup_nav_tokens, self.webviews.get(&id))
+                                        {
+                                            remove_startup_navigation_handlers(view, tokens);
+                                        }
+                                    } else {
+                                        self.startup_page_ready_tracker = Some(tracker);
+                                        #[cfg(windows)]
+                                        if let Some(tokens) = startup_nav_tokens {
+                                            self.startup_nav_tokens = Some((
+                                                id,
+                                                created_instance_id,
+                                                created_env_generation,
+                                                tokens,
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    if let Ok(mut guard) = tracker.lock() {
+                                        guard.abort();
+                                    }
+                                    #[cfg(windows)]
+                                    if let (Some(tokens), Some(view)) =
+                                        (startup_nav_tokens, self.webviews.get(&id))
+                                    {
+                                        remove_startup_navigation_handlers(view, tokens);
+                                    }
+                                }
+                            }
                             if self.webview_recovery.mark_tab_recovered(id) {
                                 log::debug!(target: "oxibrowser_bench", "view-recovered id={id}");
                             }
@@ -6193,22 +6700,56 @@ impl BrowserApp {
         if self.shutting_down {
             return Err("Uygulama kapanıyor.".to_string());
         }
-        let (target, incognito, initial_muted, adblock_enabled, cookie_policy) = {
-            let browser = self.lock_browser();
+        // instance_id build_as_child öncesinde tahsis edilir ki ilk başlangıç view kimliği
+        // build sırasında gelen PageLoadEvent::Finished geri çağrılarıyla birebir eşleşsin.
+        let instance_id = self.allocate_webview_instance_id();
+        let env_generation = self.env_generation;
+        let is_recovering = self.webview_recovery.is_recovering();
+        let (
+            target,
+            incognito,
+            initial_muted,
+            adblock_enabled,
+            cookie_policy,
+            startup_origin,
+            is_startup_view,
+        ) = {
+            let mut browser = self.lock_browser();
             let tab = browser.tab(tab_id);
             let incog = tab.map(|t| t.incognito).unwrap_or(false);
             let muted = tab.map(|t| t.muted).unwrap_or(false);
             let tgt = tab
                 .map(|t| browser.navigation_target_for_url(&t.url))
                 .unwrap_or_else(|| NavigationTarget::Url("https://example.com".to_string()));
+            let origin = browser.startup_metrics.origin();
+            let claimed = browser.startup_metrics.try_claim_startup_view(
+                tab_id,
+                instance_id,
+                env_generation,
+                is_recovering,
+            );
             (
                 tgt,
                 incog,
                 muted,
                 browser.profile.data.settings.adblock_ubol_enabled,
                 browser.profile.data.settings.cookie_policy,
+                origin,
+                claimed,
             )
         };
+        let startup_load_tracker = if is_startup_view {
+            Some(Arc::new(Mutex::new(StartupPageLoadTracker::new(
+                tab_id,
+                instance_id,
+                env_generation,
+                StartupTargetKind::from_navigation_target(&target),
+            ))))
+        } else {
+            None
+        };
+        let startup_load_tracker_for_wry = startup_load_tracker.clone();
+        let browser_for_startup_wry = self.ui.clone();
 
         let browser_for_nav = self.ui.clone();
         let upgrades_for_nav = self.pending_https_upgrades.clone();
@@ -6515,6 +7056,18 @@ impl BrowserApp {
                 }
             })
             .with_on_page_load_handler(move |event, url| {
+                let event_at = Instant::now();
+                if matches!(event, PageLoadEvent::Finished) {
+                    if let Some(ref tracker) = startup_load_tracker_for_wry {
+                        record_startup_wry_page_load_finished(
+                            tracker,
+                            &browser_for_startup_wry,
+                            startup_origin,
+                            &url,
+                            event_at,
+                        );
+                    }
+                }
                 if url == "about:blank" || url.starts_with("data:") {
                     return;
                 }
@@ -6529,7 +7082,6 @@ impl BrowserApp {
                                 prev_audible && browser.tab(tab_id).is_some_and(|t| !t.audible);
                         }
                         PageLoadEvent::Finished => {
-                            browser.startup_metrics.record_first_page_ready();
                             browser.finish_tab_load(tab_id, &url);
                         }
                     }
@@ -6605,18 +7157,51 @@ impl BrowserApp {
         let view = match builder.build_as_child(window.as_ref()) {
             Ok(view) => view,
             Err(err) => {
+                if let Some(ref tracker) = startup_load_tracker {
+                    abort_startup_view_tracking(
+                        tracker,
+                        &self.ui,
+                        tab_id,
+                        instance_id,
+                        env_generation,
+                    );
+                }
                 log::warn!(
-                    "build_as_child failed tab={tab_id} env_gen={} err={err:?}",
-                    self.env_generation
+                    "build_as_child failed tab={tab_id} env_gen={env_generation} err={err:?}"
                 );
                 return Err(err.to_string());
             }
         };
+        let created_elapsed_ms = startup_elapsed_ms(startup_origin, Instant::now());
         if self.shutting_down {
+            if let Some(ref tracker) = startup_load_tracker {
+                abort_startup_view_tracking(tracker, &self.ui, tab_id, instance_id, env_generation);
+            }
             return Err("Uygulama kapanıyor.".to_string());
         }
-        let instance_id = self.allocate_webview_instance_id();
-        let env_generation = self.env_generation;
+        #[cfg(windows)]
+        let startup_nav_tokens = if let Some(ref tracker) = startup_load_tracker {
+            let tokens = install_startup_navigation_handlers(
+                &view,
+                tab_id,
+                instance_id,
+                env_generation,
+                startup_origin,
+                tracker.clone(),
+                self.ui.clone(),
+            );
+            if tokens.is_none() {
+                log::warn!(
+                    "install_startup_navigation_handlers failed tab={tab_id} inst={instance_id} env_gen={env_generation}"
+                );
+            }
+            tokens
+        } else {
+            None
+        };
+        // Windows'ta wry'nin add_NavigationCompleted geri çağrısı args.IsSuccess() bilgisini düşürdüğü
+        // için build sonrası karar yalnızca native handler'a bırakılır.
+        let native_nav_completed_active = cfg!(windows);
         #[cfg(windows)]
         let browser_process_id = query_webview_browser_process_id(&view);
         #[cfg(not(windows))]
@@ -6625,6 +7210,12 @@ impl BrowserApp {
         if let Err(err) =
             crate::site_security::install_permission_handler(&view, Arc::downgrade(&self.ui), incognito)
         {
+            if let Some(tokens) = startup_nav_tokens {
+                remove_startup_navigation_handlers(&view, tokens);
+            }
+            if let Some(ref tracker) = startup_load_tracker {
+                abort_startup_view_tracking(tracker, &self.ui, tab_id, instance_id, env_generation);
+            }
             log::warn!(
                 "install_permission_handler failed tab={tab_id} inst={instance_id} env_gen={env_generation} err={err:?}"
             );
@@ -6647,8 +7238,14 @@ impl BrowserApp {
         }
         #[cfg(windows)]
         if self.shutting_down {
+            if let Some(tokens) = startup_nav_tokens {
+                remove_startup_navigation_handlers(&view, tokens);
+            }
             if let Some(token) = process_failed_token {
                 let _ = remove_process_failed_handler(&view, token);
+            }
+            if let Some(ref tracker) = startup_load_tracker {
+                abort_startup_view_tracking(tracker, &self.ui, tab_id, instance_id, env_generation);
             }
             return Err("Uygulama kapanıyor.".to_string());
         }
@@ -6682,6 +7279,11 @@ impl BrowserApp {
                 #[cfg(windows)]
                 process_failed_token,
             },
+            created_elapsed_ms,
+            startup_load_tracker,
+            native_nav_completed_active,
+            #[cfg(windows)]
+            startup_nav_tokens,
             #[cfg(windows)]
             native_audio_supported,
             #[cfg(windows)]
@@ -13992,5 +14594,223 @@ mod tests {
         assert!(should_reset_extension_ui_after_exit(true, false, &only_none));
         // Tab 5 in newer env_gen 2 stays intact.
         assert!(meta.contains_key(&5));
+    }
+
+    #[test]
+    fn startup_target_kind_matches_expected_schemes_and_rejects_spurious_blank() {
+        let data_target = StartupTargetKind::from_navigation_target(&NavigationTarget::Url(
+            "data:text/html;charset=utf-8,%3Ctitle%3EBench%3C%2Ftitle%3E".to_string(),
+        ));
+        assert_eq!(data_target, StartupTargetKind::DataUrl);
+        assert!(data_target.matches_loaded_url("data:text/html,ok"));
+        assert!(data_target.matches_loaded_url("DATA:text/html,ok"));
+        assert!(!data_target.matches_loaded_url("about:blank"));
+        assert!(!data_target.matches_loaded_url("https://example.com"));
+
+        let http_target = StartupTargetKind::from_navigation_target(&NavigationTarget::Url(
+            "https://example.com/start".to_string(),
+        ));
+        assert_eq!(http_target, StartupTargetKind::HttpUrl);
+        assert!(http_target.matches_loaded_url("https://example.com/start"));
+        assert!(http_target.matches_loaded_url("http://example.com/redirect"));
+        assert!(!http_target.matches_loaded_url("about:blank"));
+        assert!(!http_target.matches_loaded_url("data:text/html,nope"));
+        assert!(!http_target.matches_loaded_url("edge://newtab"));
+
+        let html_target = StartupTargetKind::from_navigation_target(&NavigationTarget::Html {
+            url: "about:welcome".to_string(),
+            html: "<h1>Welcome</h1>".to_string(),
+        });
+        assert_eq!(html_target, StartupTargetKind::Html);
+        assert!(html_target.matches_loaded_url("about:blank"));
+        assert!(html_target.matches_loaded_url("data:text/html,welcome"));
+        assert!(!html_target.matches_loaded_url("https://example.com"));
+
+        let other_target = StartupTargetKind::from_navigation_target(&NavigationTarget::Url(
+            "file:///C:/test.html".to_string(),
+        ));
+        assert_eq!(other_target, StartupTargetKind::Other);
+        assert!(!other_target.matches_loaded_url("about:blank"));
+        assert!(!other_target.matches_loaded_url("file:///C:/test.html"));
+    }
+
+    #[test]
+    fn startup_page_load_tracker_buffers_during_build_without_clamping_or_polluting_on_error() {
+        // build_as_child sırasında gelen ara about:blank reddedilir; gerçek data: tamponlanır.
+        let mut ok_tracker = StartupPageLoadTracker::new(2, 1, 0, StartupTargetKind::DataUrl);
+        assert_eq!(ok_tracker.on_wry_page_load_finished("about:blank", 110), None);
+        assert_eq!(
+            ok_tracker.on_wry_page_load_finished("data:text/html,bench", 132),
+            None
+        );
+        // Daha sonra gelen ikinci olay ilk gerçek timestamp'in üzerine yazmaz.
+        assert_eq!(
+            ok_tracker.on_wry_page_load_finished("data:text/html,second", 140),
+            None
+        );
+        // build 150ms'de dönse bile buffered ready_ms=132 clamp edilmeden döner.
+        let buffered_ready = ok_tracker.activate(true);
+        assert_eq!(buffered_ready, Some(132));
+        // Yayınlandıktan sonra sonraki navigasyonlar yoksayılır.
+        assert_eq!(
+            ok_tracker.on_native_navigation_completed("data:text/html,later", true, false, 999),
+            None
+        );
+        assert_eq!(
+            ok_tracker.on_wry_page_load_finished("data:text/html,later", 999),
+            None
+        );
+
+        // build_as_child başarısız olursa tamponlanan değer asla yayınlanmaz.
+        let mut failed_tracker = StartupPageLoadTracker::new(2, 1, 0, StartupTargetKind::DataUrl);
+        assert_eq!(
+            failed_tracker.on_wry_page_load_finished("data:text/html,bench", 120),
+            None
+        );
+        failed_tracker.abort();
+        assert_eq!(failed_tracker.activate(true), None);
+        assert_eq!(
+            failed_tracker.on_native_navigation_completed("data:text/html,bench", true, false, 200),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_page_load_tracker_native_success_failure_cancel_and_wry_suppression() {
+        // Windows native handler aktifken wry callback'i IsSuccess belirsiz olduğu için yoksayılır.
+        let mut win_tracker = StartupPageLoadTracker::new(1, 1, 0, StartupTargetKind::HttpUrl);
+        assert_eq!(win_tracker.activate(true), None);
+        assert_eq!(
+            win_tracker.on_wry_page_load_finished("https://example.com", 180),
+            None
+        );
+        // Ara about:blank reddedilir ama tracker açık kalır.
+        assert_eq!(
+            win_tracker.on_native_navigation_completed("about:blank", true, false, 185),
+            None
+        );
+        // İptal edilmiş ara navigasyon (örn. OxiShield HTTPS upgrade) tracker'ı kapatmaz.
+        assert_eq!(
+            win_tracker.on_native_navigation_completed("", false, true, 190),
+            None
+        );
+        assert_eq!(
+            win_tracker.on_native_navigation_completed("https://example.com", true, false, 245),
+            Some(245)
+        );
+        // İkinci yükleme yoksayılır.
+        assert_eq!(
+            win_tracker.on_native_navigation_completed("https://example.com/next", true, false, 400),
+            None
+        );
+
+        // İptal olmayan hata (DNS / bağlantı hatası) tracker'ı kapatır; sonraki manuel sayfa kirletemez.
+        let mut err_tracker = StartupPageLoadTracker::new(1, 1, 0, StartupTargetKind::HttpUrl);
+        assert_eq!(err_tracker.activate(true), None);
+        assert_eq!(
+            err_tracker.on_native_navigation_completed("", false, false, 210),
+            None
+        );
+        assert_eq!(
+            err_tracker.on_native_navigation_completed("https://later.example", true, false, 900),
+            None
+        );
+
+        // native handler olmayan platformlarda wry callback'i hedef eşleşmesiyle çalışır.
+        let mut wry_tracker = StartupPageLoadTracker::new(1, 1, 0, StartupTargetKind::Html);
+        assert_eq!(wry_tracker.activate(false), None);
+        assert_eq!(
+            wry_tracker.on_wry_page_load_finished("https://unrelated.invalid", 100),
+            None
+        );
+        assert_eq!(
+            wry_tracker.on_wry_page_load_finished("about:blank", 155),
+            Some(155)
+        );
+        assert_eq!(
+            wry_tracker.on_wry_page_load_finished("data:text/html,again", 220),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_tracker_identity_and_non_recovery_end_to_end() {
+        let origin = Instant::now();
+        let mut metrics = crate::telemetry::StartupMetrics::new();
+        metrics.set_origin(origin);
+
+        // İlk view env_gen=0, !recovering ile sahiplenilir; ready_ms build sırasında < created_ms gelir.
+        assert!(metrics.try_claim_startup_view(2, 1, 0, false));
+        let mut tracker = StartupPageLoadTracker::new(2, 1, 0, StartupTargetKind::DataUrl);
+        assert_eq!(
+            tracker.on_wry_page_load_finished("data:text/html,tab2", 140),
+            None
+        );
+        assert!(metrics.record_first_webview_at(2, 1, 0, 150));
+        let ready_ms = tracker.activate(true).expect("buffered ready");
+        assert!(metrics.record_first_page_ready_at(2, 1, 0, ready_ms));
+        assert_eq!(metrics.first_webview_ms, Some(150));
+        assert_eq!(metrics.first_page_ready_ms, Some(140));
+
+        // İkinci sekme ve recovery view'i ilk açılış metriklerini değiştiremez.
+        assert!(!metrics.try_claim_startup_view(3, 2, 0, false));
+        assert!(!metrics.try_claim_startup_view(2, 3, 1, true));
+        assert!(!metrics.record_first_webview_at(3, 2, 0, 300));
+        assert!(!metrics.record_first_page_ready_at(2, 3, 1, 400));
+        assert_eq!(metrics.first_webview_ms, Some(150));
+        assert_eq!(metrics.first_page_ready_ms, Some(140));
+    }
+
+    #[test]
+    fn startup_tracker_correlates_webview2_empty_source_for_data_url_by_navigation_id() {
+        let mut data_tracker = StartupPageLoadTracker::new(2, 1, 0, StartupTargetKind::DataUrl);
+        assert_eq!(data_tracker.activate(true), None);
+        // Ara about:blank (nav_id=1) boş Source ile gelse bile reddedilir.
+        data_tracker.on_native_navigation_starting(1, "about:blank");
+        assert_eq!(
+            data_tracker.on_native_navigation_completed_with_id(Some(1), "", true, false, 180),
+            None
+        );
+        // Bilinmeyen nav_id + boş Source reddedilir.
+        assert_eq!(
+            data_tracker.on_native_navigation_completed_with_id(Some(99), "", true, false, 185),
+            None
+        );
+        // Başarısız/iptal data: navigasyonu reddedilir.
+        data_tracker.on_native_navigation_starting(2, "data:text/html;charset=utf-8,retry");
+        assert_eq!(
+            data_tracker.on_native_navigation_completed_with_id(Some(2), "", false, true, 190),
+            None
+        );
+        // Gerçek başarılı data: navigasyonu (nav_id=3) boş Source ile gelse dahi kabul edilir.
+        data_tracker.on_native_navigation_starting(
+            3,
+            "data:text/html;charset=utf-8,%3Ctitle%3EBench%20Tab%202%3C%2Ftitle%3E",
+        );
+        assert_eq!(
+            data_tracker.on_native_navigation_completed_with_id(Some(3), "", true, false, 240),
+            Some(240)
+        );
+
+        // HttpUrl veya Html hedefi boş Source'u hiçbir zaman kabul etmez.
+        let mut http_tracker = StartupPageLoadTracker::new(1, 1, 0, StartupTargetKind::HttpUrl);
+        assert_eq!(http_tracker.activate(true), None);
+        http_tracker.on_native_navigation_starting(1, "data:text/html,nope");
+        assert_eq!(
+            http_tracker.on_native_navigation_completed_with_id(Some(1), "", true, false, 150),
+            None
+        );
+        http_tracker.on_native_navigation_starting(2, "https://example.com");
+        assert_eq!(
+            http_tracker.on_native_navigation_completed_with_id(Some(2), "", true, false, 200),
+            None
+        );
+        let mut html_tracker = StartupPageLoadTracker::new(1, 1, 0, StartupTargetKind::Html);
+        assert_eq!(html_tracker.activate(true), None);
+        html_tracker.on_native_navigation_starting(1, "data:text/html,nope");
+        assert_eq!(
+            html_tracker.on_native_navigation_completed_with_id(Some(1), "", true, false, 210),
+            None
+        );
     }
 }
