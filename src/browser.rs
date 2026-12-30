@@ -1332,6 +1332,17 @@ impl Browser {
         self.history_rev = self.history_rev.wrapping_add(1);
     }
 
+    fn bump_cookies_rev(&mut self) {
+        self.cookies_rev = self.cookies_rev.wrapping_add(1);
+    }
+
+    fn clear_cookie_records(&mut self) {
+        if !self.profile.data.cookies.is_empty() {
+            self.profile.data.cookies.clear();
+            self.bump_cookies_rev();
+        }
+    }
+
     pub fn set_dns_provider(&mut self, provider: crate::dns::DnsProvider) {
         self.profile.data.settings.dns_provider = provider;
         let webview_dir = self.profile_dir().join("webview2-data");
@@ -2256,7 +2267,7 @@ impl Browser {
                         self.record_private_purge(purged);
                         self.status_message = format!("{purged} gizli izleyici çerez temizlendi.");
                     } else {
-                        self.cookies_rev = self.cookies_rev.wrapping_add(1);
+                        self.bump_cookies_rev();
                         self.record_tracker_cookies_purged(purged);
                     }
                 } else {
@@ -2782,8 +2793,11 @@ impl Browser {
     }
 
     pub fn sync_cookies_from_webview(&mut self, cookies: Vec<CookieItem>) {
-        self.profile.data.cookies = crate::cookies::sanitize_cookies(cookies);
-        self.cookies_rev = self.cookies_rev.wrapping_add(1);
+        let cookies = crate::cookies::sanitize_cookies(cookies);
+        if self.profile.data.cookies != cookies {
+            self.profile.data.cookies = cookies;
+            self.bump_cookies_rev();
+        }
         self.status_message = format!(
             "{} cookie WebView deposundan yenilendi",
             self.profile.data.cookies.len()
@@ -3252,7 +3266,7 @@ impl Browser {
         self.profile.data.downloads.clear();
         self.pending_downloads.clear();
         self.ambiguous_download_failures.clear();
-        self.profile.data.cookies.clear();
+        self.clear_cookie_records();
         self.status_message = "Geçmiş, indirme ve cookie kayıtları temizlendi".to_string();
         let _ = self.profile.save();
     }
@@ -3271,6 +3285,7 @@ impl Browser {
             created_at: now_secs(),
             expires_at: expires,
         });
+        self.bump_cookies_rev();
         let _ = self.profile.save();
     }
 
@@ -3290,6 +3305,7 @@ impl Browser {
     pub fn delete_cookies_for_domain(&mut self, domain: &str) -> usize {
         let removed = crate::cookies::remove_by_domain(&mut self.profile.data.cookies, domain);
         if removed > 0 {
+            self.bump_cookies_rev();
             self.status_message = format!("{} için {} cookie silindi", domain.trim(), removed);
             let _ = self.profile.save();
         } else {
@@ -3299,16 +3315,20 @@ impl Browser {
     }
 
     pub fn clear_cookies(&mut self) {
-        self.profile.data.cookies.clear();
+        self.clear_cookie_records();
         self.status_message = "Cookie'ler temizlendi".to_string();
         let _ = self.profile.save();
     }
 
     pub fn expired_cookies_cleanup(&mut self) {
         let now = now_secs();
+        let before = self.profile.data.cookies.len();
         self.profile.data.cookies.retain(|c| {
             c.expires_at.map(|exp| exp > now).unwrap_or(true)
         });
+        if self.profile.data.cookies.len() != before {
+            self.bump_cookies_rev();
+        }
         let _ = self.profile.save();
     }
 
@@ -8377,6 +8397,36 @@ mod tests {
     }
 
     #[test]
+    fn cookie_revisions_track_replacements_removals_and_noops() {
+        let g = TempProfileGuard::new("cookie_rev");
+        let mut browser = g.browser();
+        browser.add_cookie("key", "", "site.test", "/", None);
+        assert_eq!(browser.cookies_rev, 1);
+        browser.add_cookie("key", "", "site.test", "/", Some(1));
+        assert_eq!(browser.profile.data.cookies.len(), 1);
+        assert_eq!(browser.cookies_rev, 2);
+        let mut same = browser.profile.data.cookies.clone();
+        same[0].value = "discarded".into();
+        browser.sync_cookies_from_webview(same);
+        browser.delete_cookies_for_domain("other.test");
+        assert_eq!(browser.cookies_rev, 2);
+        browser.expired_cookies_cleanup();
+        browser.expired_cookies_cleanup();
+        assert_eq!(browser.cookies_rev, 3);
+        browser.add_cookie("key", "", "site.test", "/", None);
+        browser.delete_cookies_for_domain("site.test");
+        assert_eq!(browser.cookies_rev, 5);
+        browser.add_cookie("key", "", "site.test", "/", None);
+        browser.clear_cookies();
+        browser.clear_cookies();
+        assert_eq!(browser.cookies_rev, 7);
+        browser.add_cookie("key", "", "site.test", "/", None);
+        browser.clear_browsing_data();
+        assert_eq!(browser.cookies_rev, 9);
+        assert!(ProfileStore::load_from_path(g.path.clone()).data.cookies.is_empty());
+    }
+
+    #[test]
     fn delete_cookies_for_domain_and_sync_sanitization_work() {
         let g = TempProfileGuard::new("delete_cookies");
         let mut browser = g.browser();
@@ -9401,6 +9451,7 @@ mod tests {
             expires_at: None,
         }]);
 
+        let normal_revision = browser.cookies_rev;
         let incog_id = browser.new_incognito_tab("about:cookies");
         browser.private_cookies = vec![
             CookieItem {
@@ -9428,6 +9479,7 @@ mod tests {
             vec![CookiePurgeScope::Incognito(incog_id)]
         );
         assert_eq!(browser.tracker_cookies_purged, 0);
+        assert_eq!(browser.cookies_rev, normal_revision);
         assert_eq!(browser.profile.data.cookies.len(), 1);
         assert_eq!(browser.profile.data.cookies[0].name, "_ga");
         assert_eq!(browser.private_cookies.len(), 1);
@@ -10115,6 +10167,7 @@ mod tests {
         // Savunma derinliği: eşit uzunlukta doğrudan yerinde düzenleme flush() ile korunur.
         browser.persist_session_ui();
         browser.profile.data.bookmarks[0].title = "Yerinde Flush Düzenlemesi".to_string();
+        browser.profile.data.cookies[0].path = "/changed".into();
         browser.profile.data.downloads[0].state = DownloadState::Failed;
         browser.persist_session_ui();
         browser.profile.flush().unwrap();
@@ -10134,6 +10187,7 @@ mod tests {
 
         // Savunma derinliği: eşit uzunlukta doğrudan yerinde düzenleme yalnız Drop ile korunur.
         browser.profile.data.history[0].title = "Yerinde Drop Düzenlemesi".to_string();
+        browser.profile.data.cookies[0].path = "/drop".into();
         browser.profile.data.passwords[0].username = "drop_user".to_string();
         browser.profile.data.extensions[0].enabled = false;
         browser.persist_session_ui();
