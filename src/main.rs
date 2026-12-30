@@ -33,6 +33,7 @@ fn main() {
 
 #[cfg(not(target_os = "ios"))]
 fn main() {
+    let startup_origin = std::time::Instant::now();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     log::info!("OxiBrowser {} başlatılıyor...", env!("CARGO_PKG_VERSION"));
@@ -64,6 +65,7 @@ fn main() {
     setup_macos_app();
 
     let mut browser = Browser::new();
+    browser.startup_metrics.set_origin(startup_origin);
 
     browser.restore_session_or_welcome(startup_url.as_deref());
 

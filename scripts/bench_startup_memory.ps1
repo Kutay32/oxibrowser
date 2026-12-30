@@ -384,6 +384,22 @@ function Read-LifecycleTrace([string]$tracePath) {
     return @($lines.ToArray())
 }
 
+function Parse-TraceKvUInt64([string]$line, [string]$key) {
+    $pattern = "(?:^|\s)$([regex]::Escape($key))=(\d+)(?:\s|$)"
+    if ($line -match $pattern) {
+        [long]$parsed = 0L
+        if ([long]::TryParse(
+            $Matches[1],
+            [System.Globalization.NumberStyles]::None,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [ref]$parsed
+        )) {
+            return $parsed
+        }
+    }
+    return $null
+}
+
 function Get-LifecycleSummary([string]$tracePath) {
     $events = [System.Collections.Generic.List[string]]::new()
     $createdIds = [System.Collections.Generic.List[long]]::new()
@@ -391,6 +407,9 @@ function Get-LifecycleSummary([string]$tracePath) {
     $failedIds = [System.Collections.Generic.List[long]]::new()
     $failedKinds = [System.Collections.Generic.List[string]]::new()
     $recoveredIds = [System.Collections.Generic.List[long]]::new()
+    $createdEvents = [System.Collections.Generic.List[object]]::new()
+    $pageReadyEvents = [System.Collections.Generic.List[object]]::new()
+    $lastCreatedByTab = @{}
     $rawLines = @(Read-LifecycleTrace $tracePath)
     foreach ($line in $rawLines) {
         if ($line -match 'view-(created|slept) id=(\d+)') {
@@ -399,12 +418,36 @@ function Get-LifecycleSummary([string]$tracePath) {
             $tabId = [long]$Matches[2]
             if ($kind -eq 'created') {
                 $createdIds.Add($tabId)
+                $entry = [pscustomobject]@{
+                    tab_id = $tabId
+                    inst = Parse-TraceKvUInt64 $line 'inst'
+                    env_gen = Parse-TraceKvUInt64 $line 'env_gen'
+                    elapsed_ms = Parse-TraceKvUInt64 $line 'elapsed_ms'
+                    is_recovery = $false
+                }
+                $createdEvents.Add($entry)
+                $lastCreatedByTab[$tabId] = $entry
             } elseif ($kind -eq 'slept') {
                 $sleptIds.Add($tabId)
+                if ($lastCreatedByTab.ContainsKey($tabId)) {
+                    $lastCreatedByTab.Remove($tabId)
+                }
             }
+        } elseif ($line -match 'view-page-ready id=(\d+)') {
+            $tabId = [long]$Matches[1]
+            $pageReadyEvents.Add([pscustomobject]@{
+                tab_id = $tabId
+                inst = Parse-TraceKvUInt64 $line 'inst'
+                env_gen = Parse-TraceKvUInt64 $line 'env_gen'
+                elapsed_ms = Parse-TraceKvUInt64 $line 'elapsed_ms'
+            })
         } elseif ($line -match 'view-process-failed id=(\d+)(?:\s+kind=([^\s]+))?') {
             $events.Add($line)
-            $failedIds.Add([long]$Matches[1])
+            $failedTabId = [long]$Matches[1]
+            $failedIds.Add($failedTabId)
+            if ($lastCreatedByTab.ContainsKey($failedTabId)) {
+                $lastCreatedByTab.Remove($failedTabId)
+            }
             if ($Matches.ContainsKey(2) -and ![string]::IsNullOrEmpty($Matches[2])) {
                 $failedKinds.Add([string]$Matches[2])
             } else {
@@ -412,7 +455,12 @@ function Get-LifecycleSummary([string]$tracePath) {
             }
         } elseif ($line -match 'view-recovered id=(\d+)') {
             $events.Add($line)
-            $recoveredIds.Add([long]$Matches[1])
+            $recoveredTabId = [long]$Matches[1]
+            $recoveredIds.Add($recoveredTabId)
+            if ($lastCreatedByTab.ContainsKey($recoveredTabId)) {
+                $lastCreatedByTab[$recoveredTabId].is_recovery = $true
+                $lastCreatedByTab.Remove($recoveredTabId)
+            }
         }
     }
     return [pscustomobject]@{
@@ -426,7 +474,61 @@ function Get-LifecycleSummary([string]$tracePath) {
         webview_recovered_count = $recoveredIds.Count
         webview_recovered_ids = @($recoveredIds.ToArray())
         first_webview_created_detected = ($createdIds.Count -gt 0)
+        created_events = @($createdEvents.ToArray())
+        page_ready_events = @($pageReadyEvents.ToArray())
         events = @($events.ToArray())
+    }
+}
+
+function Resolve-StartupTimings($lifecycleRaw, $expectedTabId = $null) {
+    $nullResult = [pscustomobject]@{
+        webview_created_ms = $null
+        page_ready_ms = $null
+    }
+    if ($null -eq $lifecycleRaw -or $null -eq $lifecycleRaw.created_events) {
+        return $nullResult
+    }
+    $firstCreated = $null
+    foreach ($ev in @($lifecycleRaw.created_events)) {
+        if ($null -eq $ev) { continue }
+        if ($null -ne $expectedTabId -and $ev.tab_id -ne [long]$expectedTabId) {
+            continue
+        }
+        $firstCreated = $ev
+        break
+    }
+    if ($null -eq $firstCreated) {
+        return $nullResult
+    }
+    if (
+        $firstCreated.is_recovery -or
+        $null -eq $firstCreated.env_gen -or
+        $firstCreated.env_gen -ne 0L -or
+        $null -eq $firstCreated.inst -or
+        $null -eq $firstCreated.elapsed_ms
+    ) {
+        return $nullResult
+    }
+    $pageReadyMs = $null
+    if ($null -ne $lifecycleRaw.page_ready_events) {
+        foreach ($pr in @($lifecycleRaw.page_ready_events)) {
+            if ($null -eq $pr) { continue }
+            if (
+                $pr.tab_id -eq $firstCreated.tab_id -and
+                $null -ne $pr.inst -and
+                $pr.inst -eq $firstCreated.inst -and
+                $null -ne $pr.env_gen -and
+                $pr.env_gen -eq 0L -and
+                $null -ne $pr.elapsed_ms
+            ) {
+                $pageReadyMs = [long]$pr.elapsed_ms
+                break
+            }
+        }
+    }
+    return [pscustomobject]@{
+        webview_created_ms = [long]$firstCreated.elapsed_ms
+        page_ready_ms = $pageReadyMs
     }
 }
 
@@ -772,6 +874,13 @@ $effectiveIdleCpuWindowMs = if ($IdleCpuWindowMs -ge 0) {
 }
 
 $mode = if ($RestoreSession) { 'restore_session' } else { 'incremental' }
+$startupTimingOrigin = [pscustomobject]@{
+    window_ready_ms = 'launcher_stopwatch_from_start_process'
+    uia_tabs_ready_ms = 'launcher_stopwatch_from_start_process'
+    webview_created_ms = 'in_process_main_monotonic_instant'
+    page_ready_ms = 'in_process_main_monotonic_instant'
+    notes = 'window_ready_ms and uia_tabs_ready_ms use the external PowerShell Stopwatch started right before Start-Process. webview_created_ms and page_ready_ms share one in-process monotonic Instant::now() origin captured at the start of main(). Values are never clamped or ordered against each other.'
+}
 $syntheticProfileMeta = [pscustomobject]@{
     enabled = [bool]$RestoreSession
     history_count = if ($RestoreSession) { $HistoryCount } else { 0 }
@@ -841,6 +950,7 @@ try {
 
                     $lifecycleRaw = Get-LifecycleSummary $trace
                     $lifecycle = ConvertTo-PublicLifecycle $lifecycleRaw
+                    $startupTimings = Resolve-StartupTimings $lifecycleRaw ([long]($expectedActiveIndex + 1))
 
                     $sample = [pscustomobject]@{
                         tabs = $actual
@@ -848,8 +958,8 @@ try {
                         active_tab_name = $postSettleVerify.ActiveName
                         window_ready_ms = $windowReadyMs
                         uia_tabs_ready_ms = $uiaTabsReadyMs
-                        webview_created_ms = $null
-                        page_ready_ms = $null
+                        webview_created_ms = $startupTimings.webview_created_ms
+                        page_ready_ms = $startupTimings.page_ready_ms
                         shell_mb = $mem.shell_mb
                         shell_private_mb = $mem.shell_private_mb
                         webview2_mb = $mem.webview2_mb
@@ -891,8 +1001,8 @@ try {
                         profile_dir = $isolated.ProfileDir
                         window_ready_ms = $windowReadyMs
                         uia_tabs_ready_ms = $uiaTabsReadyMs
-                        webview_created_ms = $null
-                        page_ready_ms = $null
+                        webview_created_ms = $startupTimings.webview_created_ms
+                        page_ready_ms = $startupTimings.page_ready_ms
                         lifecycle = $lifecycle
                         samples = @($sample)
                         wake = $wake
@@ -979,6 +1089,16 @@ try {
                 $wake = $null
                 $lifecycleRaw = Get-LifecycleSummary $trace
                 $lifecycle = ConvertTo-PublicLifecycle $lifecycleRaw
+                $startupTimings = Resolve-StartupTimings $lifecycleRaw $null
+                foreach ($s in $samples) {
+                    if ($s.tabs -eq 1) {
+                        $s.webview_created_ms = $startupTimings.webview_created_ms
+                        $s.page_ready_ms = $startupTimings.page_ready_ms
+                    } else {
+                        $s.webview_created_ms = $null
+                        $s.page_ready_ms = $null
+                    }
+                }
                 if ($MeasureWake) {
                     if ($tabs -lt 2) {
                         Write-Warning 'MeasureWake requires at least 2 tabs; skipping wake measurement'
@@ -992,6 +1112,8 @@ try {
                     run = $n
                     profile_dir = $isolated.ProfileDir
                     window_ready_ms = $ready
+                    webview_created_ms = $startupTimings.webview_created_ms
+                    page_ready_ms = $startupTimings.page_ready_ms
                     lifecycle = $lifecycle
                     samples = $samples
                     wake = $wake
@@ -1144,6 +1266,7 @@ try {
     $result = [pscustomobject]@{
         exe = $ExePath
         mode = $mode
+        startup_timing_origin = $startupTimingOrigin
         synthetic_profile = $syntheticProfileMeta
         runs = @($rows)
         median_window_ms = Get-Median $windowReadyValues
@@ -1158,6 +1281,7 @@ try {
 
     $summary = [pscustomobject]@{
         mode = $mode
+        startup_timing_origin = $startupTimingOrigin
         synthetic_profile = $syntheticProfileMeta
         median_window_ms = $result.median_window_ms
         window_ready_stats = $windowReadyStats
