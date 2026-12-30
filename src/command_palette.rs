@@ -3,9 +3,9 @@
 //! `theme` modülüne bağımlı değildir; renkler `is_dark` bayrağına göre doğrudan üretilir.
 
 use std::borrow::Cow;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::{DefaultHasher, Entry, RandomState};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 
 use crate::render::{draw_ui_text, fill_rounded_rect, fit_text_exact, stroke_rounded_rect};
 use crate::types::{Color, TextAlign};
@@ -314,28 +314,23 @@ const QUICK_ACTIONS: &[QuickActionDef] = &[
 ];
 
 /// Türkçe büyük/küçük harf kurallarına uygun küçük harfe çevirme (`İ` -> `i`, `I` -> `ı`).
-fn tr_lowercase_append(s: &str, out: &mut String) -> (usize, usize) {
+fn tr_lowercase_append_slow(s: &str, out: &mut String) -> (usize, usize) {
     let start = out.len();
     if s.is_ascii() {
-        if !s.as_bytes().contains(&b'I') {
-            out.push_str(s);
-            out[start..].make_ascii_lowercase();
-        } else {
-            out.reserve(s.len());
-            let mut parts = s.split('I');
-            if let Some(first) = parts.next() {
-                if !first.is_empty() {
+        out.reserve(s.len());
+        let mut parts = s.split('I');
+        if let Some(first) = parts.next() {
+            if !first.is_empty() {
+                let seg_start = out.len();
+                out.push_str(first);
+                out[seg_start..].make_ascii_lowercase();
+            }
+            for part in parts {
+                out.push('ı');
+                if !part.is_empty() {
                     let seg_start = out.len();
-                    out.push_str(first);
+                    out.push_str(part);
                     out[seg_start..].make_ascii_lowercase();
-                }
-                for part in parts {
-                    out.push('ı');
-                    if !part.is_empty() {
-                        let seg_start = out.len();
-                        out.push_str(part);
-                        out[seg_start..].make_ascii_lowercase();
-                    }
                 }
             }
         }
@@ -355,6 +350,37 @@ fn tr_lowercase_append(s: &str, out: &mut String) -> (usize, usize) {
         }
     }
     (start, out.len())
+}
+
+fn tr_lowercase_append(s: &str, out: &mut String) -> (usize, usize) {
+    if !s.is_ascii() || s.as_bytes().contains(&b'I') {
+        return tr_lowercase_append_slow(s, out);
+    }
+    let start = out.len();
+    out.push_str(s);
+    out[start..].make_ascii_lowercase();
+    (start, out.len())
+}
+
+fn tr_lowercase_and_mask_append(s: &str, out: &mut String) -> (usize, usize, u64) {
+    let bytes = s.as_bytes();
+    let mut mask = 0u64;
+    let mut has_upper = false;
+    for &b in bytes {
+        if b >= 0x80 || b == b'I' {
+            let (start, end) = tr_lowercase_append_slow(s, out);
+            let m = crate::omnibox::byte_mask(&out.as_bytes()[start..end]);
+            return (start, end, m);
+        }
+        has_upper |= b.wrapping_sub(b'A') < 26;
+        mask |= crate::omnibox::ASCII_CI_BYTE_MASK_LUT[b as usize];
+    }
+    let start = out.len();
+    out.push_str(s);
+    if has_upper {
+        out[start..].make_ascii_lowercase();
+    }
+    (start, out.len(), mask)
 }
 
 fn tr_lowercase_into(s: &str, out: &mut String) {
@@ -380,37 +406,50 @@ fn is_valid_url_scheme(s: &str) -> bool {
 /// URL tekilleştirme anahtarı: şema ve host ASCII küçük harfe indirgenir,
 /// userinfo/path/query/fragment büyük-küçük harf duyarlı korunur (`/Doc` != `/doc`).
 pub fn url_dedup_key(raw: &str) -> Cow<'_, str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Cow::Borrowed("");
-    }
-    if let Some(scheme_end) = trimmed.find("://") {
-        let scheme = &trimmed[..scheme_end];
-        if is_valid_url_scheme(scheme) {
-            let after_scheme = &trimmed[scheme_end + 3..];
-            let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
-            let authority = &after_scheme[..auth_end];
-            let tail = &after_scheme[auth_end..];
-            let (userinfo, host_port) = match authority.rfind('@') {
-                Some(at) => (&authority[..=at], &authority[at + 1..]),
-                None => ("", authority),
-            };
-            if !scheme.bytes().any(|b| b.is_ascii_uppercase())
-                && !host_port.bytes().any(|b| b.is_ascii_uppercase())
-            {
-                return Cow::Borrowed(trimmed);
-            }
-            let mut out = String::with_capacity(trimmed.len());
-            out.push_str(scheme);
-            out[..scheme.len()].make_ascii_lowercase();
-            out.push_str("://");
-            out.push_str(userinfo);
-            let host_start = out.len();
-            out.push_str(host_port);
-            out[host_start..].make_ascii_lowercase();
-            out.push_str(tail);
-            return Cow::Owned(out);
+    let raw_bytes = raw.as_bytes();
+    let trimmed = if raw_bytes.len() >= 2
+        && matches!(raw_bytes[0], 0x21..=0x7e)
+        && matches!(raw_bytes[raw_bytes.len() - 1], 0x21..=0x7e)
+    {
+        raw
+    } else {
+        let t = raw.trim();
+        if t.is_empty() {
+            return Cow::Borrowed("");
         }
+        t
+    };
+    // Lowercase HTTP(S) schemes need no validation. Keep the same authority
+    // boundaries for other schemes, including userinfo with embedded '@'.
+    let hierarchical = if trimmed.starts_with("https://") {
+        Some((5, false))
+    } else if trimmed.starts_with("http://") {
+        Some((4, false))
+    } else if let Some(end) = trimmed.find("://") {
+        let scheme = &trimmed[..end];
+        if !is_valid_url_scheme(scheme) {
+            return Cow::Borrowed(trimmed);
+        }
+        Some((end, scheme.bytes().any(|b| b.is_ascii_uppercase())))
+    } else {
+        None
+    };
+    if let Some((scheme_end, fold_scheme)) = hierarchical {
+        let start = scheme_end + 3;
+        let rest = &trimmed.as_bytes()[start..];
+        let end = start + rest.iter()
+            .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+            .unwrap_or(rest.len());
+        let host = trimmed.as_bytes()[start..end].iter()
+            .rposition(|&b| b == b'@')
+            .map_or(start, |at| start + at + 1);
+        if !fold_scheme && !trimmed[host..end].bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(trimmed);
+        }
+        let mut out = trimmed.to_owned();
+        out[..scheme_end].make_ascii_lowercase();
+        out[host..end].make_ascii_lowercase();
+        return Cow::Owned(out);
     } else if let Some(colon) = trimmed.find(':') {
         let scheme = &trimmed[..colon];
         if !scheme.contains(['/', '?', '#']) && is_valid_url_scheme(scheme) {
@@ -565,11 +604,133 @@ where
     hasher.finish()
 }
 
+// Only used with u64 keys already hashed by the per-index RandomState.
+#[derive(Default)]
+struct PrehashedU64(u64);
+
+impl Hasher for PrehashedU64 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = DefaultHasher::new();
+        h.write(bytes);
+        self.0 = h.finish();
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+// Keep source indices instead of duplicating every URL string in the cache.
+// Equal hashes still require exact key comparison, including the overflow list.
+#[derive(Debug, Clone, Default)]
+struct BookmarkUrlSet {
+    state: RandomState,
+    primary: HashMap<u64, usize, BuildHasherDefault<PrehashedU64>>,
+    overflow: Vec<(u64, usize)>,
+}
+
+impl BookmarkUrlSet {
+    fn reset_and_reserve(&mut self, cap: usize) {
+        self.primary.clear();
+        self.overflow.clear();
+        self.primary.reserve(cap);
+    }
+
+    #[inline]
+    fn insert_new<'a, B>(&mut self, idx: usize, key: &str, bookmark_at: &B) -> bool
+    where
+        B: Fn(usize) -> (&'a str, &'a str),
+    {
+        let hash = self.state.hash_one(key);
+        match self.primary.entry(hash) {
+            Entry::Vacant(slot) => {
+                slot.insert(idx);
+                true
+            }
+            Entry::Occupied(slot) => {
+                if url_dedup_key(bookmark_at(*slot.get()).1).as_ref() == key {
+                    return false;
+                }
+                for &(oh, oidx) in &self.overflow {
+                    if oh == hash && url_dedup_key(bookmark_at(oidx).1).as_ref() == key {
+                        return false;
+                    }
+                }
+                self.overflow.push((hash, idx));
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn contains<'a, B>(&self, key: &str, bookmark_at: &B) -> bool
+    where
+        B: Fn(usize) -> (&'a str, &'a str),
+    {
+        let hash = self.state.hash_one(key);
+        let Some(&existing_idx) = self.primary.get(&hash) else {
+            return false;
+        };
+        if url_dedup_key(bookmark_at(existing_idx).1).as_ref() == key {
+            return true;
+        }
+        for &(oh, oidx) in &self.overflow {
+            if oh == hash && url_dedup_key(bookmark_at(oidx).1).as_ref() == key {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[inline]
+fn push_palette_entry(
+    arena: &mut String,
+    entries: &mut Vec<IndexedEntry>,
+    source_idx: usize,
+    title: &str,
+    url: &str,
+) {
+    let (url_start, url_end, url_mask) = tr_lowercase_and_mask_append(url, arena);
+    let (title_start, title_end, title_mask) = if title.is_empty()
+        || title == url
+        || (title
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b <= 0x20 || b >= 0x80)
+            && title.trim().is_empty())
+    {
+        (url_start, url_end, url_mask)
+    } else {
+        tr_lowercase_and_mask_append(title, arena)
+    };
+    let title_first = arena.as_bytes().get(title_start).copied().unwrap_or(0);
+    entries.push(IndexedEntry {
+        source_idx,
+        title_start,
+        title_len: title_end - title_start,
+        url_start,
+        url_len: url_end - url_start,
+        title_first,
+        title_mask,
+        url_mask,
+    });
+}
+
 /// Yer imleri ve geçmiş için önceden küçültülmüş, URL tekilleştirilmiş ve bitişik bellekli dizin.
 #[derive(Debug, Clone, Default)]
 pub struct PaletteIndex {
-    arena: String,
+    bookmark_arena: String,
     bookmarks: Vec<IndexedEntry>,
+    bookmark_urls: BookmarkUrlSet,
+    history_arena: String,
     history: Vec<IndexedEntry>,
     bookmarks_len: usize,
     bookmarks_sig: u64,
@@ -579,6 +740,58 @@ pub struct PaletteIndex {
 }
 
 impl PaletteIndex {
+    fn rebuild_bookmarks<'a, B>(&mut self, bookmark_len: usize, bookmark_at: &B)
+    where
+        B: Fn(usize) -> (&'a str, &'a str),
+    {
+        self.bookmark_arena.clear();
+        self.bookmarks.clear();
+        self.bookmark_arena.reserve(bookmark_len.saturating_mul(96));
+        self.bookmarks.reserve(bookmark_len);
+        self.bookmark_urls.reset_and_reserve(bookmark_len);
+        for idx in 0..bookmark_len {
+            let (title, url) = bookmark_at(idx);
+            let key = url_dedup_key(url);
+            if key.is_empty() || !self.bookmark_urls.insert_new(idx, key.as_ref(), bookmark_at) {
+                continue;
+            }
+            push_palette_entry(
+                &mut self.bookmark_arena,
+                &mut self.bookmarks,
+                idx,
+                title,
+                url,
+            );
+        }
+        self.bookmarks_len = bookmark_len;
+        self.has_sigs = false;
+    }
+
+    fn rebuild_history<'a, B, H>(&mut self, history_len: usize, history_at: &H, bookmark_at: &B)
+    where
+        B: Fn(usize) -> (&'a str, &'a str),
+        H: Fn(usize) -> (&'a str, &'a str),
+    {
+        self.history_arena.clear();
+        self.history.clear();
+        self.history_arena.reserve(history_len.saturating_mul(96));
+        self.history.reserve(history_len);
+        let mut seen_hist: HashSet<Cow<'a, str>> = HashSet::with_capacity(history_len);
+        for idx in 0..history_len {
+            let (title, url) = history_at(idx);
+            let key = url_dedup_key(url);
+            if key.is_empty()
+                || self.bookmark_urls.contains(key.as_ref(), bookmark_at)
+                || !seen_hist.insert(key)
+            {
+                continue;
+            }
+            push_palette_entry(&mut self.history_arena, &mut self.history, idx, title, url);
+        }
+        self.history_len = history_len;
+        self.has_sigs = false;
+    }
+
     fn build_inner<'a, B, H>(
         bookmark_len: usize,
         bookmark_at: B,
@@ -590,91 +803,15 @@ impl PaletteIndex {
         B: Fn(usize) -> (&'a str, &'a str),
         H: Fn(usize) -> (&'a str, &'a str),
     {
-        let mut arena = String::with_capacity(
-            bookmark_len.saturating_add(history_len).saturating_mul(96),
-        );
-        let mut bookmarks = Vec::with_capacity(bookmark_len);
-        let mut history = Vec::with_capacity(history_len);
-        let mut seen_urls: HashSet<Cow<'a, str>> =
-            HashSet::with_capacity(bookmark_len.saturating_add(history_len));
-
-        for idx in 0..bookmark_len {
-            let (title, url) = bookmark_at(idx);
-            let key = url_dedup_key(url);
-            if key.is_empty() || !seen_urls.insert(key) {
-                continue;
-            }
-            let (url_start, url_end) = tr_lowercase_append(url, &mut arena);
-            let url_mask = crate::omnibox::byte_mask(&arena.as_bytes()[url_start..url_end]);
-            let (title_start, title_end, title_mask) =
-                if title.trim().is_empty() || title == url {
-                    (url_start, url_end, url_mask)
-                } else {
-                    let (ts, te) = tr_lowercase_append(title, &mut arena);
-                    let tm = crate::omnibox::byte_mask(&arena.as_bytes()[ts..te]);
-                    (ts, te, tm)
-                };
-            let title_first = arena.as_bytes().get(title_start).copied().unwrap_or(0);
-            bookmarks.push(IndexedEntry {
-                source_idx: idx,
-                title_start,
-                title_len: title_end - title_start,
-                url_start,
-                url_len: url_end - url_start,
-                title_first,
-                title_mask,
-                url_mask,
-            });
+        let mut index = Self::default();
+        index.rebuild_bookmarks(bookmark_len, &bookmark_at);
+        index.rebuild_history(history_len, &history_at, &bookmark_at);
+        if compute_sigs {
+            index.bookmarks_sig = full_collection_sig(bookmark_len, &bookmark_at);
+            index.history_sig = full_collection_sig(history_len, &history_at);
+            index.has_sigs = true;
         }
-
-        for idx in 0..history_len {
-            let (title, url) = history_at(idx);
-            let key = url_dedup_key(url);
-            if key.is_empty() || !seen_urls.insert(key) {
-                continue;
-            }
-            let (url_start, url_end) = tr_lowercase_append(url, &mut arena);
-            let url_mask = crate::omnibox::byte_mask(&arena.as_bytes()[url_start..url_end]);
-            let (title_start, title_end, title_mask) =
-                if title.trim().is_empty() || title == url {
-                    (url_start, url_end, url_mask)
-                } else {
-                    let (ts, te) = tr_lowercase_append(title, &mut arena);
-                    let tm = crate::omnibox::byte_mask(&arena.as_bytes()[ts..te]);
-                    (ts, te, tm)
-                };
-            let title_first = arena.as_bytes().get(title_start).copied().unwrap_or(0);
-            history.push(IndexedEntry {
-                source_idx: idx,
-                title_start,
-                title_len: title_end - title_start,
-                url_start,
-                url_len: url_end - url_start,
-                title_first,
-                title_mask,
-                url_mask,
-            });
-        }
-
-        let (bookmarks_sig, history_sig) = if compute_sigs {
-            (
-                full_collection_sig(bookmark_len, &bookmark_at),
-                full_collection_sig(history_len, &history_at),
-            )
-        } else {
-            (0, 0)
-        };
-
-        Self {
-            arena,
-            bookmarks,
-            history,
-            bookmarks_len: bookmark_len,
-            bookmarks_sig,
-            history_len,
-            history_sig,
-            has_sigs: compute_sigs,
-        }
+        index
     }
 
     pub fn build<'a, B, H>(
@@ -688,19 +825,6 @@ impl PaletteIndex {
         H: Fn(usize) -> (&'a str, &'a str),
     {
         Self::build_inner(bookmark_len, bookmark_at, history_len, history_at, true)
-    }
-
-    fn build_without_sigs<'a, B, H>(
-        bookmark_len: usize,
-        bookmark_at: B,
-        history_len: usize,
-        history_at: H,
-    ) -> Self
-    where
-        B: Fn(usize) -> (&'a str, &'a str),
-        H: Fn(usize) -> (&'a str, &'a str),
-    {
-        Self::build_inner(bookmark_len, bookmark_at, history_len, history_at, false)
     }
 
     pub fn is_valid_for<'a, B, H>(
@@ -795,7 +919,7 @@ impl PaletteIndex {
             }
         }
 
-        let arena = self.arena.as_str();
+        let bookmark_arena = self.bookmark_arena.as_str();
         for entry in &self.bookmarks {
             let can_exact = top.can_accept(510);
             if !can_exact {
@@ -816,12 +940,12 @@ impl PaletteIndex {
                 continue;
             }
             let title_lower = if title_may {
-                &arena[entry.title_start..entry.title_start + entry.title_len]
+                &bookmark_arena[entry.title_start..entry.title_start + entry.title_len]
             } else {
                 ""
             };
             let sec_lower = if sec_may {
-                &arena[entry.url_start..entry.url_start + entry.url_len]
+                &bookmark_arena[entry.url_start..entry.url_start + entry.url_len]
             } else {
                 ""
             };
@@ -842,6 +966,7 @@ impl PaletteIndex {
             }
         }
 
+        let history_arena = self.history_arena.as_str();
         for entry in &self.history {
             let can_exact = top.can_accept(480);
             if !can_exact {
@@ -862,12 +987,12 @@ impl PaletteIndex {
                 continue;
             }
             let title_lower = if title_may {
-                &arena[entry.title_start..entry.title_start + entry.title_len]
+                &history_arena[entry.title_start..entry.title_start + entry.title_len]
             } else {
                 ""
             };
             let sec_lower = if sec_may {
-                &arena[entry.url_start..entry.url_start + entry.url_len]
+                &history_arena[entry.url_start..entry.url_start + entry.url_len]
             } else {
                 ""
             };
@@ -977,6 +1102,10 @@ pub(crate) struct PaletteCache {
     history_total_len: usize,
     #[cfg(test)]
     build_count: u64,
+    #[cfg(test)]
+    bookmark_build_count: u64,
+    #[cfg(test)]
+    history_build_count: u64,
     query_buf: String,
     title_buf: String,
     sec_buf: String,
@@ -990,6 +1119,16 @@ impl PaletteCache {
     #[cfg(test)]
     pub(crate) fn build_count(&self) -> u64 {
         self.build_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bookmark_build_count(&self) -> u64 {
+        self.bookmark_build_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_build_count(&self) -> u64 {
+        self.history_build_count
     }
 
     pub(crate) fn filter_for_browser(
@@ -1030,24 +1169,35 @@ impl PaletteCache {
                 };
                 let (bm_rev, hist_rev) = browser.search_data_revision();
                 let owner_id = Some(browser.search_data_owner_id());
-                let needs_rebuild = self.index.is_none()
-                    || self.browser_id != owner_id
+                let owner_changed = self.browser_id != owner_id;
+                let bm_rebuild = owner_changed
+                    || self.index.is_none()
                     || self.bookmarks_rev != bm_rev
+                    || self.bookmarks_len != bookmarks.len();
+                let hist_rebuild = bm_rebuild
                     || self.history_rev != hist_rev
-                    || self.bookmarks_len != bookmarks.len()
                     || self.history_total_len != history.len();
-                if needs_rebuild {
-                    self.index = Some(PaletteIndex::build_without_sigs(
-                        bookmarks.len(),
-                        &bm_at,
-                        hist_len,
-                        &hist_at,
-                    ));
+                if bm_rebuild || hist_rebuild {
+                    let idx = self.index.get_or_insert_with(PaletteIndex::default);
+                    if bm_rebuild {
+                        idx.rebuild_bookmarks(bookmarks.len(), &bm_at);
+                        self.bookmarks_rev = bm_rev;
+                        self.bookmarks_len = bookmarks.len();
+                        #[cfg(test)]
+                        {
+                            self.bookmark_build_count = self.bookmark_build_count.saturating_add(1);
+                        }
+                    }
+                    if hist_rebuild {
+                        idx.rebuild_history(hist_len, &hist_at, &bm_at);
+                        self.history_rev = hist_rev;
+                        self.history_total_len = history.len();
+                        #[cfg(test)]
+                        {
+                            self.history_build_count = self.history_build_count.saturating_add(1);
+                        }
+                    }
                     self.browser_id = owner_id;
-                    self.bookmarks_rev = bm_rev;
-                    self.history_rev = hist_rev;
-                    self.bookmarks_len = bookmarks.len();
-                    self.history_total_len = history.len();
                     #[cfg(test)]
                     {
                         self.build_count = self.build_count.saturating_add(1);
@@ -1995,6 +2145,167 @@ mod tests {
         assert!(standalone.is_valid_for(raw_bm.len(), |i| raw_bm[i], 0, empty_h));
         raw_bm[1] = ("Değişti", "https://changed.example/");
         assert!(!standalone.is_valid_for(raw_bm.len(), |i| raw_bm[i], 0, empty_h));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmark_index_checks_exact_keys_in_overflow() {
+        let rows = [("First", "https://a.test/"), ("Second", "https://b.test/")];
+        let at = |i: usize| rows[i];
+        let mut urls = BookmarkUrlSet::default();
+        let key = rows[1].1;
+        // Simulate two distinct URLs in the same bucket.
+        urls.primary.insert(urls.state.hash_one(key), 0);
+        assert!(!urls.contains(key, &at));
+        assert!(urls.insert_new(1, key, &at));
+        assert!(urls.contains(key, &at));
+        assert!(!urls.insert_new(1, key, &at));
+        urls.reset_and_reserve(2);
+        assert!(!urls.contains(key, &at));
+    }
+
+    #[test]
+    fn palette_cache_reuses_bookmarks_handles_shadowing_unicode_and_profiles() {
+        use crate::browser::{Bookmark, Browser, HistoryEntry, ProfileStore};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-palette-split-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // url_dedup_key hızlı yolu doğrulaması.
+        assert_eq!(url_dedup_key("http://example.com/Doc"), "http://example.com/Doc");
+        assert_eq!(url_dedup_key("https://EXAMPLE.COM/Doc?K=V#F"), "https://example.com/Doc?K=V#F");
+        assert_eq!(url_dedup_key("  https://User:Pass@EXAMPLE.COM/Doc  "), "https://User:Pass@example.com/Doc");
+        assert_eq!(url_dedup_key("   "), "");
+        assert_eq!(url_dedup_key("https://example.com/INDEX"), "https://example.com/INDEX");
+        assert_eq!(tr_lowercase("İstanbul IŞIK INDEX ΑΒΣ"), "istanbul ışık ındex αβσ");
+
+        let mut b1 = Browser::with_profile(ProfileStore::load_from_path(dir.join("p1.json")));
+        let tab = b1.new_tab("https://active.example/");
+        b1.tab_mut(tab).unwrap().title = "Aktif".to_string();
+        b1.profile.data.bookmarks.push(Bookmark {
+            title: "İstanbul İlk".to_string(),
+            url: "https://keep.example/Doc".to_string(),
+            created_at: 1,
+        });
+        b1.profile.data.history.push(HistoryEntry {
+            title: "Gölge Adayı".to_string(),
+            url: "HTTPS://SHADOW.EXAMPLE/Doc".to_string(),
+            visited_at: 10,
+        });
+        b1.profile.data.history.push(HistoryEntry {
+            title: "Farklı Yol".to_string(),
+            url: "https://shadow.example/doc".to_string(),
+            visited_at: 11,
+        });
+        b1.profile.data.history.push(HistoryEntry {
+            title: "Yunan ΑΒΣ".to_string(),
+            url: "https://sigma.example/".to_string(),
+            visited_at: 12,
+        });
+
+        let mut pal = PaletteCache::new();
+        let initial = pal.filter_for_browser("shadow.example", &b1, PALETTE_MAX_ITEMS);
+        let initial_badges: Vec<(&str, &str)> = initial
+            .iter()
+            .map(|i| (i.title.as_str(), i.badge.as_str()))
+            .collect();
+        assert_eq!(
+            initial_badges,
+            vec![("Farklı Yol", "Geçmiş"), ("Gölge Adayı", "Geçmiş")]
+        );
+        assert_eq!(pal.bookmark_build_count(), 1);
+        assert_eq!(pal.history_build_count(), 1);
+
+        assert!(pal
+            .filter_for_browser("istanbul", &b1, PALETTE_MAX_ITEMS)
+            .iter()
+            .any(|i| i.title == "İstanbul İlk" && i.badge == "Yer İmi"));
+        assert!(pal
+            .filter_for_browser("αβσ", &b1, PALETTE_MAX_ITEMS)
+            .iter()
+            .any(|i| i.title == "Yunan ΑΒΣ" && i.badge == "Geçmiş"));
+        assert_eq!(pal.bookmark_build_count(), 1);
+        assert_eq!(pal.history_build_count(), 1);
+
+        // Geçmişten kayıt silmek yer imi indeksini yeniden kurmamalı.
+        assert!(b1.delete_history_at(2));
+        assert!(pal.filter_for_browser("αβσ", &b1, PALETTE_MAX_ITEMS).is_empty());
+        assert_eq!(pal.bookmark_build_count(), 1);
+        assert_eq!(pal.history_build_count(), 2);
+
+        // Yeni yer imi aynı url_dedup_key'e sahip geçmiş kaydını gölgeler, farklı path harfini korur.
+        b1.tab_mut(tab).unwrap().url = "https://shadow.example/Doc".to_string();
+        b1.tab_mut(tab).unwrap().title = "Yeni Yer İmi".to_string();
+        assert!(b1.toggle_bookmark_active());
+        b1.tab_mut(tab).unwrap().url = "https://active.example/".to_string();
+        b1.tab_mut(tab).unwrap().title = "Aktif".to_string();
+        let shadowed = pal.filter_for_browser("shadow.example", &b1, PALETTE_MAX_ITEMS);
+        let shadowed_badges: Vec<(&str, &str)> = shadowed
+            .iter()
+            .map(|i| (i.title.as_str(), i.badge.as_str()))
+            .collect();
+        assert_eq!(
+            shadowed_badges,
+            vec![("Yeni Yer İmi", "Yer İmi"), ("Farklı Yol", "Geçmiş")]
+        );
+        assert_eq!(pal.bookmark_build_count(), 2);
+        assert_eq!(pal.history_build_count(), 3);
+
+        // Yer imi silinince gölgelenmiş geçmiş kaydı geri görünür.
+        b1.tab_mut(tab).unwrap().url = "https://shadow.example/Doc".to_string();
+        assert!(!b1.toggle_bookmark_active());
+        b1.tab_mut(tab).unwrap().url = "https://active.example/".to_string();
+        let unshadowed = pal.filter_for_browser("shadow.example", &b1, PALETTE_MAX_ITEMS);
+        let unshadowed_badges: Vec<(&str, &str)> = unshadowed
+            .iter()
+            .map(|i| (i.title.as_str(), i.badge.as_str()))
+            .collect();
+        assert_eq!(
+            unshadowed_badges,
+            vec![("Farklı Yol", "Geçmiş"), ("Gölge Adayı", "Geçmiş")]
+        );
+        assert_eq!(pal.bookmark_build_count(), 3);
+        assert_eq!(pal.history_build_count(), 4);
+
+        // Eşit revizyon ve uzunlukta profiller arası izolasyon.
+        let mut b2 = Browser::with_profile(ProfileStore::load_from_path(dir.join("p2.json")));
+        let mut b3 = Browser::with_profile(ProfileStore::load_from_path(dir.join("p3.json")));
+        b2.profile.data.bookmarks.push(Bookmark {
+            title: "Profil İki".to_string(),
+            url: "https://p2.example/".to_string(),
+            created_at: 1,
+        });
+        b2.profile.data.history.push(HistoryEntry {
+            title: "Geçmiş İki".to_string(),
+            url: "https://h2.example/".to_string(),
+            visited_at: 1,
+        });
+        b3.profile.data.bookmarks.push(Bookmark {
+            title: "Profil Üç".to_string(),
+            url: "https://p3.example/".to_string(),
+            created_at: 1,
+        });
+        b3.profile.data.history.push(HistoryEntry {
+            title: "Geçmiş Üç".to_string(),
+            url: "https://h3.example/".to_string(),
+            visited_at: 1,
+        });
+        assert_eq!(b2.search_data_revision(), b3.search_data_revision());
+
+        let mut cross = PaletteCache::new();
+        assert!(cross.filter_for_browser("p2.example", &b2, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Yer İmi"));
+        assert!(cross.filter_for_browser("p2.example", &b3, PALETTE_MAX_ITEMS).is_empty());
+        assert!(cross.filter_for_browser("p3.example", &b3, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Yer İmi"));
+        assert!(cross.filter_for_browser("h3.example", &b3, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Geçmiş"));
+        assert_eq!(cross.bookmark_build_count(), 2);
+        assert_eq!(cross.history_build_count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

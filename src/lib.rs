@@ -29,6 +29,8 @@ pub mod omnibox;
 pub mod page_styles;
 pub mod platform;
 pub mod render;
+#[cfg(test)]
+mod search_bench;
 pub mod shield;
 pub mod site_security;
 pub mod style;

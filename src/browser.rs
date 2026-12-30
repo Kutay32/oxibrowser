@@ -1155,6 +1155,7 @@ pub struct Browser {
     search_owner_id: u64,
     bookmarks_rev: u64,
     history_rev: u64,
+    last_history_append: Option<(u64, usize)>,
     cookies_rev: u64,
     ui_managed_fast_persist: bool,
     private_permissions: HashMap<String, crate::site_security::SitePermissions>,
@@ -1255,6 +1256,7 @@ impl Browser {
             search_owner_id: NEXT_SEARCH_OWNER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             bookmarks_rev: 0,
             history_rev: 0,
+            last_history_append: None,
             cookies_rev: 0,
             ui_managed_fast_persist: false,
             tabs: Vec::new(),
@@ -1335,12 +1337,17 @@ impl Browser {
         self.search_owner_id
     }
 
+    pub(crate) fn last_history_append(&self) -> Option<(u64, usize)> {
+        self.last_history_append
+    }
+
     fn bump_bookmarks_rev(&mut self) {
         self.bookmarks_rev = self.bookmarks_rev.wrapping_add(1);
     }
 
     fn bump_history_rev(&mut self) {
         self.history_rev = self.history_rev.wrapping_add(1);
+        self.last_history_append = None;
     }
 
     fn bump_cookies_rev(&mut self) {
@@ -4316,22 +4323,31 @@ impl Browser {
     }
 
     fn add_imported_bookmarks_with_stats(&mut self, items: Vec<(String, String)>) -> (usize, usize) {
-        let mut added = 0;
-        let mut skipped = 0;
-        let ts = now_secs();
-        for (title, url) in items {
-            if !self.profile.data.bookmarks.iter().any(|b| b.url == url) {
-                self.profile.data.bookmarks.push(Bookmark {
-                    title,
-                    url,
-                    created_at: ts,
-                });
-                added += 1;
-            } else {
-                skipped += 1;
-            }
+        if items.is_empty() {
+            return (0, 0);
         }
+        let ts = now_secs();
+        // Borrow the original URLs while marking first occurrences. Only then
+        // move accepted strings into the profile, without cloning or reordering.
+        let existing = &self.profile.data.bookmarks;
+        let mut seen = std::collections::HashSet::with_capacity(existing.len() + items.len());
+        seen.extend(existing.iter().map(|b| b.url.as_str()));
+        let initial = seen.len();
+        let keep: Vec<_> = items.iter().map(|(_, url)| seen.insert(url.as_str())).collect();
+        let added = seen.len() - initial;
+        let skipped = items.len() - added;
+        drop(seen);
         if added > 0 {
+            self.profile.data.bookmarks.reserve(added);
+            for ((title, url), should_add) in items.into_iter().zip(keep) {
+                if should_add {
+                    self.profile.data.bookmarks.push(Bookmark {
+                        title,
+                        url,
+                        created_at: ts,
+                    });
+                }
+            }
             self.bump_bookmarks_rev();
             let _ = self.profile.save();
         }
@@ -4628,8 +4644,9 @@ impl Browser {
             url,
             visited_at: now_secs(),
         });
-        Self::enforce_history_retention(&mut self.profile.data.history);
+        let evicted = Self::enforce_history_retention(&mut self.profile.data.history);
         self.bump_history_rev();
+        self.last_history_append = Some((self.history_rev, evicted));
     }
 
     fn profile_save_html(&self) -> String {
@@ -8238,6 +8255,106 @@ mod tests {
     }
 
     #[test]
+    fn add_imported_bookmarks_dedups_exact_preserves_order_and_skips_noop_save() {
+        let g = TempProfileGuard::new("bm_import_dedup_hashset");
+        let mut browser = g.browser();
+        let profile_path = browser.profile.path.clone();
+
+        // Boş içe aktarma revizyon artırmamalı ve disk yazmamalı.
+        assert_eq!(browser.add_imported_bookmarks_with_stats(Vec::new()), (0, 0));
+        assert_eq!(browser.bookmarks_revision(), 0);
+        assert!(!profile_path.exists());
+
+        // Mevcut yer imi kaydedilmemişken yalnız tekrar içe aktarma noop olmalı.
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Mevcut İlk".to_string(),
+            url: "https://example.com/Doc".to_string(),
+            created_at: 1,
+        });
+        assert_eq!(
+            browser.add_imported_bookmarks_with_stats(vec![(
+                "Tekrar".to_string(),
+                "https://example.com/Doc".to_string(),
+            )]),
+            (0, 1)
+        );
+        assert_eq!(browser.bookmarks_revision(), 0);
+        assert!(!profile_path.exists());
+
+        // Parti içi tekrarlar, birebir URL (büyük/küçük harf duyarlı) ve ilk-kazanır sırası.
+        let mut items = vec![
+            ("İlk Büyük Host".to_string(), "https://Example.com/Doc".to_string()),
+            ("İkinci Büyük Host".to_string(), "https://Example.com/Doc".to_string()),
+            ("Mevcut Tekrar".to_string(), "https://example.com/Doc".to_string()),
+            ("Küçük Yol".to_string(), "https://example.com/doc".to_string()),
+            ("Sondaki Slash".to_string(), "https://example.com/doc/".to_string()),
+        ];
+        for i in 0..300 {
+            items.push((format!("Yeni {i}"), format!("https://imp-{i}.example/")));
+            items.push((format!("Tekrar {i}"), format!("https://imp-{i}.example/")));
+        }
+        assert_eq!(browser.add_imported_bookmarks_with_stats(items), (303, 302));
+        assert_eq!(browser.bookmarks_revision(), 1);
+        assert!(profile_path.exists());
+
+        let reloaded = ProfileStore::load_from_path(profile_path.clone());
+        assert_eq!(reloaded.data.bookmarks.len(), 304);
+        assert_eq!(reloaded.data.bookmarks[0].title, "Mevcut İlk");
+        assert_eq!(reloaded.data.bookmarks[1].title, "İlk Büyük Host");
+        assert_eq!(reloaded.data.bookmarks[1].url, "https://Example.com/Doc");
+        assert_eq!(reloaded.data.bookmarks[2].url, "https://example.com/doc");
+        assert_eq!(reloaded.data.bookmarks[3].url, "https://example.com/doc/");
+        assert_eq!(reloaded.data.bookmarks[4].url, "https://imp-0.example/");
+        assert_eq!(reloaded.data.bookmarks[303].url, "https://imp-299.example/");
+    }
+
+    #[test]
+    fn chrome_bookmark_json_and_html_duplicate_counts_and_persistence() {
+        let g = TempProfileGuard::new("bm_import_json_html_dups");
+        let mut browser = g.browser();
+        let json = r#"{
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "children": [
+                        {"type": "url", "name": "İlk", "url": "https://dup.example/Path"},
+                        {"type": "url", "name": "İkinci", "url": "https://dup.example/Path"},
+                        {"type": "url", "name": "Farklı Harf", "url": "https://dup.example/path"},
+                        {"type": "url", "name": "Güvensiz", "url": "javascript:alert(1)"}
+                    ]
+                }
+            }
+        }"#;
+        assert_eq!(
+            browser.import_bookmarks_from_chrome_json_with_stats(json).unwrap(),
+            (2, 2)
+        );
+        assert_eq!(browser.bookmarks_revision(), 1);
+        assert_eq!(
+            browser.import_bookmarks_from_chrome_html(
+                r#"<DL><DT><A HREF="https://dup.example/Path">Tekrar</A></DT><DT><A HREF="https://html.example/">Bir</A></DT><DT><A HREF="https://html.example/">İki</A></DT></DL>"#
+            ),
+            1
+        );
+        assert_eq!(browser.bookmarks_revision(), 2);
+        let reloaded = ProfileStore::load_from_path(browser.profile.path.clone());
+        let pairs: Vec<(&str, &str)> = reloaded
+            .data
+            .bookmarks
+            .iter()
+            .map(|b| (b.title.as_str(), b.url.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("İlk", "https://dup.example/Path"),
+                ("Farklı Harf", "https://dup.example/path"),
+                ("Bir", "https://html.example/"),
+            ]
+        );
+    }
+
+    #[test]
     fn chrome_history_import_5000_preserved_on_first_new_visit_with_common_cap() {
         let g = TempProfileGuard::new("hist_import_5000_visit");
         let prof_dir = g.dir.join("chrome-prof");
@@ -10055,6 +10172,116 @@ mod tests {
         }
         assert_eq!(omni.build_count(), omni_builds);
         assert_eq!(pal.build_count(), pal_builds);
+    }
+
+    #[test]
+    fn search_caches_reuse_bookmarks_on_single_visit_and_10k_rollover() {
+        use crate::command_palette::{filter_commands, PaletteCache, PALETTE_MAX_ITEMS};
+        use crate::omnibox::{suggest, OmniboxCache, OMNIBOX_MAX_ITEMS};
+
+        let g = TempProfileGuard::new("search_split_10k_rollover");
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("https://active.example/");
+        browser.profile.data.bookmarks = (0..50)
+            .map(|i| Bookmark {
+                title: format!("Yer İmi {i}"),
+                url: format!("https://bm-{i}.example/"),
+                created_at: 1,
+            })
+            .collect();
+        browser.profile.data.history = (0..MAX_HISTORY_ENTRIES)
+            .map(|i| HistoryEntry {
+                title: format!("Geçmiş {i}"),
+                url: format!("https://h-{i}.example/"),
+                visited_at: 1_700_000_000 + i as u64,
+            })
+            .collect();
+
+        let mut omni = OmniboxCache::new();
+        let mut pal = PaletteCache::new();
+        assert!(omni.suggest_for_browser("bm-10", &browser, OMNIBOX_MAX_ITEMS).iter().any(|s| s.url == "https://bm-10.example/"));
+        assert!(pal.filter_for_browser("bm-10", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Yer İmi"));
+        assert_eq!(omni.bookmark_build_count(), 1);
+        assert_eq!(omni.history_build_count(), 1);
+        assert_eq!(omni.history_incremental_count(), 0);
+        assert_eq!(pal.bookmark_build_count(), 1);
+        assert_eq!(pal.history_build_count(), 1);
+
+        // 10k sınırında tek ziyaret: bookmark yeniden indekslenmemeli, omnibox artımlı güncellenmeli.
+        browser.push_history_entry_for_tab(
+            tab_id,
+            "Yeni Rollover".to_string(),
+            "https://rollover-new.example/".to_string(),
+        );
+        assert_eq!(browser.profile.data.history.len(), MAX_HISTORY_ENTRIES);
+        assert!(omni.suggest_for_browser("h-0.example", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert_eq!(
+            omni.suggest_for_browser("rollover-new", &browser, OMNIBOX_MAX_ITEMS),
+            suggest(
+                "rollover-new",
+                &browser.profile.data.bookmarks,
+                &browser.profile.data.history,
+                OMNIBOX_MAX_ITEMS,
+            )
+        );
+        assert_eq!(omni.bookmark_build_count(), 1);
+        assert_eq!(omni.history_build_count(), 1);
+        assert_eq!(omni.history_incremental_count(), 1);
+
+        let pal_res = pal.filter_for_browser("rollover-new", &browser, PALETTE_MAX_ITEMS);
+        let tabs_owned: Vec<(u32, String, String)> = browser
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.title.clone(), t.url.clone()))
+            .collect();
+        let bm_owned: Vec<(String, String)> = browser
+            .profile
+            .data
+            .bookmarks
+            .iter()
+            .map(|b| (b.title.clone(), b.url.clone()))
+            .collect();
+        let hist_owned: Vec<(String, String)> = browser
+            .profile
+            .data
+            .history
+            .iter()
+            .rev()
+            .take(100)
+            .map(|h| (h.title.clone(), h.url.clone()))
+            .collect();
+        assert_eq!(
+            pal_res,
+            filter_commands("rollover-new", &tabs_owned, &bm_owned, &hist_owned, PALETTE_MAX_ITEMS)
+        );
+        assert_eq!(pal.bookmark_build_count(), 1);
+        assert_eq!(pal.history_build_count(), 2);
+
+        // Tekil geçmiş silme last_history_append bilgisini sıfırlamalı ve tam geçmiş yenilemesi yapmalı (yer imine dokunmadan).
+        assert!(browser.delete_history_at(0));
+        assert!(omni.suggest_for_browser("h-1.example", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert_eq!(omni.bookmark_build_count(), 1);
+        assert_eq!(omni.history_build_count(), 2);
+        assert_eq!(omni.history_incremental_count(), 1);
+
+        // 10k altına indikten sonra tek ziyaret (evicted == 0) tekrar artımlı güncellenmeli.
+        browser.push_history_entry_for_tab(
+            tab_id,
+            "On Bininci".to_string(),
+            "https://append-grow.example/".to_string(),
+        );
+        assert_eq!(
+            omni.suggest_for_browser("append-grow", &browser, OMNIBOX_MAX_ITEMS),
+            suggest(
+                "append-grow",
+                &browser.profile.data.bookmarks,
+                &browser.profile.data.history,
+                OMNIBOX_MAX_ITEMS,
+            )
+        );
+        assert_eq!(omni.bookmark_build_count(), 1);
+        assert_eq!(omni.history_build_count(), 2);
+        assert_eq!(omni.history_incremental_count(), 2);
     }
 
     #[test]
