@@ -1,0 +1,35 @@
+<style>
+#download-state { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: white; color: #0f172a; }
+#download-search { min-width: 0; flex: 1 1 240px; }
+li[data-download] { overflow-wrap: anywhere; content-visibility: auto; contain-intrinsic-size: auto 130px; }
+</style>
+<script>
+(() => {
+  const search = document.getElementById('download-search');
+  const status = document.getElementById('download-state');
+  const empty = document.getElementById('download-empty');
+  const fold = s => s.toLowerCase().replace(/ı/g, 'i').normalize('NFD').replace(/\u0307/g, '');
+  const rows = Array.from(document.querySelectorAll('li[data-download]'), row => ({
+    row, text: fold(row.textContent)
+  }));
+  function filter() {
+    const query = fold(search.value.trim());
+    let count = 0;
+    for (const {row, text} of rows) {
+      row.hidden = (status.value && row.dataset.download !== status.value) || !text.includes(query);
+      if (!row.hidden) count++;
+    }
+    empty.hidden = !rows.length || count > 0;
+  }
+  search.addEventListener('input', filter);
+  status.addEventListener('change', filter);
+  window.addEventListener('oxi-downloads-changed', () => {
+    const update = document.getElementById('download-update');
+    if (search.value || status.value || document.activeElement !== document.body) {
+      update.hidden = false;
+    } else {
+      update.querySelector('a').click();
+    }
+  });
+})();
+</script>

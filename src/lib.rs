@@ -29,6 +29,7 @@ pub mod net;
 pub mod omnibox;
 pub mod page_styles;
 pub mod platform;
+pub mod quick_panels;
 pub mod render;
 #[cfg(test)]
 mod search_bench;

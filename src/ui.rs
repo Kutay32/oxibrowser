@@ -18,6 +18,10 @@ use crate::input::{
 };
 use crate::navbar::{self, NavControl, QuickAction, ToolbarBtnState, ToolbarLayout, ToolbarPins};
 use crate::omnibox::{self, OmniboxSuggestion};
+use crate::quick_panels::{
+    self, QuickDownloadsSnapshot, QuickPanelAction, QuickPanelKind, QuickPanelTarget,
+    QuickSettingsSnapshot,
+};
 use crate::render::{fill_rounded_rect, fill_rounded_rect_top, fit_text_exact, stroke_rounded_rect};
 use crate::shield::NavigationDecision;
 use crate::tab_drag::{self, TabDragState};
@@ -194,6 +198,7 @@ enum AppEvent {
     A11y(accesskit::ActionRequest),
     InstanceMailbox,
     FaviconReady,
+    DownloadsChanged,
     WebViewBrowserProcessExited {
         tab_id: u32,
         instance_id: u64,
@@ -777,6 +782,23 @@ impl BrowserUI {
             palette_needs_redraw: false,
             palette_cursor_pos: PhysicalPosition::new(-1.0, -1.0),
             palette_closed_at: None,
+            quick_panel_kind: None,
+            quick_panel_open: false,
+            quick_panel_window: None,
+            quick_panel_surface: None,
+            quick_panel_pixmap: None,
+            quick_panel_row_pixmap: None,
+            quick_panel_needs_open: false,
+            quick_panel_needs_redraw: false,
+            quick_panel_cursor_pos: PhysicalPosition::new(-1.0, -1.0),
+            quick_panel_hovered: None,
+            quick_panel_pressed: None,
+            quick_panel_focused: None,
+            quick_panel_scroll_y: 0.0,
+            quick_panel_closed_at: None,
+            quick_panel_downloads: QuickDownloadsSnapshot::default(),
+            quick_panel_settings: QuickSettingsSnapshot::default(),
+            quick_panel_download_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             omnibox_suggestions: Vec::new(),
             omnibox_cache: omnibox::OmniboxCache::new(),
             omnibox_selected: None,
@@ -948,6 +970,23 @@ struct BrowserApp {
     palette_needs_redraw: bool,
     palette_cursor_pos: PhysicalPosition<f64>,
     palette_closed_at: Option<Instant>,
+    quick_panel_kind: Option<QuickPanelKind>,
+    quick_panel_open: bool,
+    quick_panel_window: Option<Arc<Window>>,
+    quick_panel_surface: Option<Surface<Arc<Window>, Arc<Window>>>,
+    quick_panel_pixmap: Option<Pixmap>,
+    quick_panel_row_pixmap: Option<Pixmap>,
+    quick_panel_needs_open: bool,
+    quick_panel_needs_redraw: bool,
+    quick_panel_cursor_pos: PhysicalPosition<f64>,
+    quick_panel_hovered: Option<QuickPanelTarget>,
+    quick_panel_pressed: Option<QuickPanelTarget>,
+    quick_panel_focused: Option<QuickPanelTarget>,
+    quick_panel_scroll_y: f32,
+    quick_panel_closed_at: Option<(QuickPanelKind, Instant)>,
+    quick_panel_downloads: QuickDownloadsSnapshot,
+    quick_panel_settings: QuickSettingsSnapshot,
+    quick_panel_download_dirty: Arc<std::sync::atomic::AtomicBool>,
     omnibox_suggestions: Vec<OmniboxSuggestion>,
     omnibox_cache: omnibox::OmniboxCache,
     omnibox_selected: Option<usize>,
@@ -1198,6 +1237,7 @@ struct ChromeSnapshot {
     toolbar_pins: ToolbarPins,
     find_bar_open: bool,
     palette_open: bool,
+    quick_panel_kind: Option<QuickPanelKind>,
     menu_open: bool,
     pressed_toolbar_btn: Option<ChromeHit>,
     focused_toolbar_btn: Option<ChromeHit>,
@@ -1273,6 +1313,9 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
             }
             AppEvent::FaviconReady => {
                 // about_to_wait drains queued results under the shutting_down guard.
+                return;
+            }
+            AppEvent::DownloadsChanged => {
                 return;
             }
             AppEvent::WebViewBrowserProcessExited {
@@ -1472,6 +1515,10 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
             self.handle_palette_window_event(event);
             return;
         }
+        if self.quick_panel_window.as_ref().map(|w| w.id()) == Some(window_id) {
+            self.handle_quick_panel_window_event(event);
+            return;
+        }
         if let (Some(ref mut adapter), Some(ref window)) = (&mut self.a11y_adapter, &self.window) {
             adapter.process_event(window, &event);
         }
@@ -1480,6 +1527,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 self.close_menu_popup(false);
                 self.close_omnibox_popup();
                 self.close_palette_popup(false);
+                self.close_quick_panel_popup(false);
                 self.request_exit(event_loop);
             }
             WindowEvent::Focused(false) => {
@@ -1497,6 +1545,9 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 }
                 if self.palette_open {
                     self.close_palette_popup(false);
+                }
+                if self.quick_panel_open {
+                    self.close_quick_panel_popup(false);
                 }
             }
             WindowEvent::Resized(size) => {
@@ -2898,6 +2949,9 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if self.quick_panel_open {
+                    self.close_quick_panel_popup(false);
+                }
                 self.scale_factor = scale_factor;
                 self.update_webview_bounds();
                 self.request_redraw();
@@ -2947,6 +3001,33 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         if self.palette_needs_redraw {
             self.palette_needs_redraw = false;
             if let Some(ref w) = self.palette_window {
+                w.request_redraw();
+            }
+        }
+        if self
+            .quick_panel_download_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.request_redraw();
+            // Let the page preserve a focused input or active filter. Never inject
+            // records into a WebView which may have navigated since the event.
+            let downloads_tab = self.lock_browser().active_tab()
+                .filter(|t| navbar::internal_page_matches(&t.url, "about:downloads"))
+                .map(|t| t.id);
+            if let Some(view) = downloads_tab.and_then(|id| self.webviews.get(&id)) {
+                let _ = view.evaluate_script("window.dispatchEvent(new Event('oxi-downloads-changed'))");
+            }
+            if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Downloads) {
+                self.refresh_quick_panel_snapshot(QuickPanelKind::Downloads, None);
+            }
+        }
+        if self.quick_panel_needs_open {
+            self.quick_panel_needs_open = false;
+            self.open_quick_panel_popup(event_loop);
+        }
+        if self.quick_panel_needs_redraw {
+            self.quick_panel_needs_redraw = false;
+            if let Some(ref w) = self.quick_panel_window {
                 w.request_redraw();
             }
         }
@@ -4384,6 +4465,7 @@ impl BrowserApp {
         self.close_menu_popup(false);
         self.close_omnibox_popup();
         self.close_palette_popup(false);
+        self.close_quick_panel_popup(false);
         let (id, target) = {
             let mut browser = self.lock_browser();
             let existing = browser.tabs.iter().find(|tab| tab.url == "about:profile-save")
@@ -4558,6 +4640,9 @@ impl BrowserApp {
                 crate::win_focus::apply_win11_frameless_style_themed(popup, palette.is_dark);
             }
             if let Some(ref popup) = self.palette_window {
+                crate::win_focus::apply_win11_frameless_style_themed(popup, palette.is_dark);
+            }
+            if let Some(ref popup) = self.quick_panel_window {
                 crate::win_focus::apply_win11_frameless_style_themed(popup, palette.is_dark);
             }
             self.last_applied_dark_mode = Some(palette.is_dark);
@@ -4863,6 +4948,18 @@ impl BrowserApp {
             if let Some(node_id) = hit.a11y_node_id() {
                 let selected = match action {
                     QuickAction::TabSearch => chrome.palette_open,
+                    QuickAction::Downloads => {
+                        chrome.quick_panel_kind == Some(QuickPanelKind::Downloads)
+                            || action
+                                .target_url()
+                                .is_some_and(|u| navbar::internal_page_matches(&chrome.url, u))
+                    }
+                    QuickAction::Settings => {
+                        chrome.quick_panel_kind == Some(QuickPanelKind::Settings)
+                            || action
+                                .target_url()
+                                .is_some_and(|u| navbar::internal_page_matches(&chrome.url, u))
+                    }
                     _ => action
                         .target_url()
                         .is_some_and(|u| navbar::internal_page_matches(&chrome.url, u)),
@@ -5019,23 +5116,52 @@ impl BrowserApp {
             resize_border: (RESIZE_BORDER * scale).round() as i32,
             is_maximized: self.is_maximized,
             is_fullscreen: self.fullscreen.is_active(),
-            menu_open: self.menu_open || self.palette_open || self.omnibox_popup_open,
+            menu_open: self.menu_open
+                || self.palette_open
+                || self.omnibox_popup_open
+                || self.quick_panel_open,
             max_btn,
             caption_rects,
         });
     }
 
-    fn cycle_theme_mode(&mut self) {
-        {
-            let mut browser = self.lock_browser();
-            browser.cycle_theme_mode();
+    fn apply_theme_change_side_effects(&mut self, refresh_settings_page: bool) {
+        if refresh_settings_page {
+            self.refresh_active_internal_page("about:settings");
         }
         let palette = self.active_palette();
         self.apply_themed_window_style_if_changed(&palette);
         self.menu_needs_redraw = self.menu_open;
         self.palette_needs_redraw = self.palette_open;
         self.omnibox_needs_redraw = self.omnibox_popup_open;
+        if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Settings) {
+            self.refresh_quick_panel_snapshot(QuickPanelKind::Settings, None);
+        } else {
+            self.quick_panel_needs_redraw = self.quick_panel_open;
+        }
         self.request_redraw();
+    }
+
+    fn cycle_theme_mode(&mut self) {
+        let refresh = {
+            let mut browser = self.lock_browser();
+            browser.cycle_theme_mode();
+            browser
+                .active_tab()
+                .is_some_and(|t| navbar::internal_page_matches(&t.url, "about:settings"))
+        };
+        self.apply_theme_change_side_effects(refresh);
+    }
+
+    fn set_theme_mode(&mut self, mode: crate::theme::ThemeMode) {
+        let refresh = {
+            let mut browser = self.lock_browser();
+            browser.set_theme_mode(mode);
+            browser
+                .active_tab()
+                .is_some_and(|t| navbar::internal_page_matches(&t.url, "about:settings"))
+        };
+        self.apply_theme_change_side_effects(refresh);
     }
 
     fn sync_vertical_tabs_layout(&mut self, next: bool) {
@@ -5082,6 +5208,9 @@ impl BrowserApp {
             }
         }
         self.sync_vertical_tabs_layout(next);
+        if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Settings) {
+            self.refresh_quick_panel_snapshot(QuickPanelKind::Settings, None);
+        }
         self.request_redraw();
     }
 
@@ -5320,6 +5449,9 @@ impl BrowserApp {
         if self.omnibox_suggestions.is_empty() || self.focus_target != FocusTarget::UrlBar {
             return;
         }
+        if self.quick_panel_open {
+            self.close_quick_panel_popup(false);
+        }
         let Some(main_window) = self.window.clone() else {
             return;
         };
@@ -5549,6 +5681,7 @@ impl BrowserApp {
             }
         }
         self.close_menu_popup(false);
+        self.close_quick_panel_popup(false);
         self.close_omnibox();
         self.palette_query.clear();
         self.palette_query.push_str(query);
@@ -5848,6 +5981,734 @@ impl BrowserApp {
         }
     }
 
+    fn refresh_active_internal_page(&self, target_url: &str) {
+        let refresh = {
+            let browser = self.lock_browser();
+            browser
+                .active_tab()
+                .filter(|t| navbar::internal_page_matches(&t.url, target_url))
+                .map(|t| (t.id, browser.navigation_target_for_url(&t.url)))
+        };
+        if let Some((tab_id, target)) = refresh {
+            if let Some(view) = self.webviews.get(&tab_id) {
+                apply_navigation_target(view, target);
+            }
+        }
+    }
+
+    fn toggle_quick_panel(&mut self, kind: QuickPanelKind) {
+        self.set_focused_toolbar_btn(None);
+        if self.quick_panel_open && self.quick_panel_kind == Some(kind) {
+            self.close_quick_panel_popup(true);
+            return;
+        }
+        if let Some((closed_kind, closed_at)) = self.quick_panel_closed_at {
+            if closed_kind == kind && closed_at.elapsed() < std::time::Duration::from_millis(220) {
+                return;
+            }
+        }
+        if self.quick_panel_open {
+            self.close_quick_panel_popup(false);
+        }
+        self.close_menu_popup(false);
+        self.close_palette_popup(false);
+        self.close_omnibox();
+        self.quick_panel_kind = Some(kind);
+        self.quick_panel_scroll_y = 0.0;
+        self.quick_panel_hovered = None;
+        self.quick_panel_pressed = None;
+        self.refresh_quick_panel_snapshot(kind, None);
+        self.quick_panel_focused = quick_panels::initial_focus_target(
+            kind,
+            &self.quick_panel_downloads,
+            &self.quick_panel_settings,
+        );
+        self.quick_panel_needs_open = true;
+    }
+
+    fn refresh_quick_panel_snapshot(&mut self, kind: QuickPanelKind, notice: Option<String>) {
+        match kind {
+            QuickPanelKind::Downloads => {
+                let snap = {
+                    let browser = self.lock_browser();
+                    let incognito = browser.active_tab().is_some_and(|t| t.incognito);
+                    quick_panels::build_quick_downloads_snapshot(
+                        &browser.profile.data.downloads,
+                        incognito,
+                        notice,
+                        |path| crate::win_focus::validate_existing_file_path(path).is_some(),
+                    )
+                };
+                self.quick_panel_downloads = snap;
+                let layout =
+                    quick_panels::downloads_layout(&self.quick_panel_downloads, self.quick_panel_scroll_y);
+                self.quick_panel_scroll_y = layout.scroll_offset;
+                if let Some(foc) = self.quick_panel_focused {
+                    if !layout.can_focus(foc) {
+                        self.quick_panel_focused = quick_panels::initial_focus_target(
+                            kind,
+                            &self.quick_panel_downloads,
+                            &self.quick_panel_settings,
+                        );
+                    }
+                }
+                if let Some(hov) = self.quick_panel_hovered {
+                    if layout.rect_of(hov).is_none() {
+                        self.quick_panel_hovered = None;
+                    }
+                }
+                if let Some(pressed) = self.quick_panel_pressed {
+                    if layout.rect_of(pressed).is_none() {
+                        self.quick_panel_pressed = None;
+                    }
+                }
+            }
+            QuickPanelKind::Settings => {
+                let snap = {
+                    let browser = self.lock_browser();
+                    let eff = browser.effective_download_dir();
+                    quick_panels::build_quick_settings_snapshot(
+                        browser.profile.data.settings.theme_mode,
+                        browser.profile.data.settings.vertical_tabs,
+                        browser.profile.data.settings.download_dir.as_deref(),
+                        &eff,
+                        notice,
+                    )
+                };
+                self.quick_panel_settings = snap;
+                let layout = quick_panels::settings_layout(&self.quick_panel_settings);
+                if let Some(foc) = self.quick_panel_focused {
+                    if !layout.can_focus(foc) {
+                        self.quick_panel_focused = quick_panels::initial_focus_target(
+                            kind,
+                            &self.quick_panel_downloads,
+                            &self.quick_panel_settings,
+                        );
+                    }
+                }
+                if let Some(hov) = self.quick_panel_hovered {
+                    if layout.rect_of(hov).is_none() {
+                        self.quick_panel_hovered = None;
+                    }
+                }
+                if let Some(pressed) = self.quick_panel_pressed {
+                    if layout.rect_of(pressed).is_none() {
+                        self.quick_panel_pressed = None;
+                    }
+                }
+            }
+        }
+        self.resize_quick_panel_window();
+        self.quick_panel_needs_redraw = true;
+    }
+
+    fn quick_panel_target_position(
+        &self,
+        kind: QuickPanelKind,
+        main_window: &Window,
+        panel_w: f32,
+        panel_h: f32,
+    ) -> (i32, i32) {
+        let scale = main_window.scale_factor();
+        let main_size = main_window.inner_size();
+        let logical_w = main_size.width as f32 / scale as f32;
+        let main_pos = main_window
+            .inner_position()
+            .or_else(|_| main_window.outer_position())
+            .unwrap_or(PhysicalPosition::new(100, 50));
+
+        let (ext_count, pins) = {
+            let browser = self.lock_browser();
+            (
+                browser
+                    .profile
+                    .data
+                    .extensions
+                    .iter()
+                    .filter(|e| e.enabled)
+                    .take(MAX_TOOLBAR_EXTENSIONS)
+                    .count(),
+                browser.profile.data.settings.toolbar_pins,
+            )
+        };
+        let nav_layout = toolbar_layout(logical_w, ext_count, pins);
+        let anchor = nav_layout
+            .rect_of(NavControl::QuickAccess(kind.quick_action()))
+            .unwrap_or(nav_layout.menu);
+        let monitor_bounds = main_window.current_monitor().map(|monitor| {
+            let mpos = monitor.position();
+            let msize = monitor.size();
+            (mpos.x, mpos.y, msize.width as i32, msize.height as i32)
+        });
+        quick_panels::compute_quick_panel_position(
+            main_pos.x,
+            main_pos.y,
+            scale,
+            anchor,
+            panel_w,
+            panel_h,
+            monitor_bounds,
+        )
+    }
+
+    fn focus_main_window_and_webview(&self) {
+        if let Some(w) = &self.window {
+            crate::win_focus::focus_parent_window(w);
+        }
+        self.focus_active_webview();
+    }
+
+    fn resize_quick_panel_window(&self) {
+        let (Some(kind), Some(ref w)) = (self.quick_panel_kind, &self.quick_panel_window) else {
+            return;
+        };
+        let layout = quick_panels::layout_for(
+            kind,
+            &self.quick_panel_downloads,
+            &self.quick_panel_settings,
+            self.quick_panel_scroll_y,
+        );
+        let _ = w.request_inner_size(LogicalSize::new(layout.width, layout.height));
+        if let Some(ref main_window) = self.window {
+            let (x, y) =
+                self.quick_panel_target_position(kind, main_window, layout.width, layout.height);
+            w.set_outer_position(PhysicalPosition::new(x, y));
+        }
+    }
+
+    fn close_quick_panel_popup(&mut self, record_timestamp: bool) {
+        self.quick_panel_needs_open = false;
+        self.quick_panel_needs_redraw = false;
+        let was_open = self.quick_panel_open || self.quick_panel_window.is_some();
+        let closed_kind = self.quick_panel_kind.take();
+        self.quick_panel_open = false;
+        self.quick_panel_surface = None;
+        self.quick_panel_pixmap = None;
+        self.quick_panel_row_pixmap = None;
+        self.quick_panel_window = None;
+        self.quick_panel_hovered = None;
+        self.quick_panel_pressed = None;
+        self.quick_panel_focused = None;
+        self.quick_panel_scroll_y = 0.0;
+        if was_open && record_timestamp {
+            if let Some(kind) = closed_kind {
+                self.quick_panel_closed_at = Some((kind, Instant::now()));
+            }
+        }
+        if was_open {
+            self.sync_nchittest_geometry();
+            self.request_redraw();
+        }
+    }
+
+    fn close_quick_panel_and_restore_focus(&mut self) {
+        let origin = self.quick_panel_kind.map(|k| k.quick_action());
+        self.close_quick_panel_popup(true);
+        if let Some(action) = origin {
+            let focus_hit = {
+                let (ext_count, pins) = {
+                    let browser = self.lock_browser();
+                    (
+                        browser
+                            .profile
+                            .data
+                            .extensions
+                            .iter()
+                            .filter(|e| e.enabled)
+                            .take(MAX_TOOLBAR_EXTENSIONS)
+                            .count(),
+                        browser.profile.data.settings.toolbar_pins,
+                    )
+                };
+                let logical_w = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+                    .unwrap_or(self.window_width);
+                let layout = toolbar_layout(logical_w, ext_count, pins);
+                if layout.rect_of(NavControl::QuickAccess(action)).is_some() {
+                    ChromeHit::QuickAccess(action)
+                } else {
+                    ChromeHit::Menu
+                }
+            };
+            self.set_focused_toolbar_btn(Some(focus_hit));
+        }
+        if let Some(w) = &self.window {
+            crate::win_focus::focus_parent_window(w);
+        }
+        self.request_redraw();
+    }
+
+    fn open_quick_panel_popup(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(kind) = self.quick_panel_kind else {
+            return;
+        };
+        let Some(main_window) = self.window.clone() else {
+            self.quick_panel_kind = None;
+            return;
+        };
+        let layout = quick_panels::layout_for(
+            kind,
+            &self.quick_panel_downloads,
+            &self.quick_panel_settings,
+            self.quick_panel_scroll_y,
+        );
+        let (x, y) =
+            self.quick_panel_target_position(kind, &main_window, layout.width, layout.height);
+
+        let mut attrs = WindowAttributes::default()
+            .with_title(format!("OxiBrowser {}", kind.title_tr()))
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_visible(true)
+            .with_inner_size(LogicalSize::new(layout.width, layout.height))
+            .with_position(PhysicalPosition::new(x, y));
+
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            attrs = attrs
+                .with_skip_taskbar(true)
+                .with_undecorated_shadow(true)
+                .with_corner_preference(CornerPreference::Round);
+            if let Some(owner_hwnd) = crate::win_focus::raw_hwnd_isize(&main_window) {
+                attrs = attrs.with_owner_window(owner_hwnd);
+            }
+        }
+
+        let Ok(popup) = event_loop.create_window(attrs) else {
+            self.quick_panel_kind = None;
+            return;
+        };
+        let palette = self.active_palette();
+        crate::win_focus::apply_win11_frameless_style_themed(&popup, palette.is_dark);
+        let popup = Arc::new(popup);
+
+        let surface = self
+            .context
+            .as_ref()
+            .and_then(|ctx| Surface::new(ctx, popup.clone()).ok())
+            .or_else(|| {
+                softbuffer::Context::new(popup.clone())
+                    .ok()
+                    .and_then(|ctx| Surface::new(&ctx, popup.clone()).ok())
+            });
+        let psize = popup.inner_size();
+        let pixmap = Pixmap::new(psize.width.max(1), psize.height.max(1));
+
+        self.quick_panel_window = Some(popup.clone());
+        self.quick_panel_surface = surface;
+        self.quick_panel_pixmap = pixmap;
+        self.quick_panel_open = true;
+        self.quick_panel_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
+        self.sync_nchittest_geometry();
+        crate::win_focus::focus_parent_window(&popup);
+        popup.request_redraw();
+        self.request_redraw();
+    }
+
+    fn handle_quick_panel_window_event(&mut self, event: WindowEvent) {
+        let Some(kind) = self.quick_panel_kind else {
+            return;
+        };
+        match event {
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.quick_panel_needs_redraw = true;
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_quick_panel_popup();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.quick_panel_cursor_pos = position;
+                let scale = self
+                    .quick_panel_window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(self.scale_factor as f32);
+                let mx = position.x as f32 / scale;
+                let my = position.y as f32 / scale;
+                let layout = quick_panels::layout_for(
+                    kind,
+                    &self.quick_panel_downloads,
+                    &self.quick_panel_settings,
+                    self.quick_panel_scroll_y,
+                );
+                let next_hover = layout.hit_test(mx, my);
+                if let Some(ref w) = self.quick_panel_window {
+                    w.set_cursor(if next_hover.is_some() {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+                }
+                if next_hover != self.quick_panel_hovered {
+                    self.quick_panel_hovered = next_hover;
+                    if next_hover.is_some() {
+                        self.quick_panel_focused = next_hover;
+                    }
+                    self.quick_panel_needs_redraw = true;
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.quick_panel_hovered.is_some() {
+                    self.quick_panel_hovered = None;
+                    self.quick_panel_needs_redraw = true;
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if kind == QuickPanelKind::Downloads {
+                    let scale = self
+                        .quick_panel_window
+                        .as_ref()
+                        .map(|w| w.scale_factor() as f32)
+                        .unwrap_or(self.scale_factor as f32);
+                    let scroll_delta = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y * 36.0,
+                        MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / scale,
+                    };
+                    let layout = quick_panels::downloads_layout(
+                        &self.quick_panel_downloads,
+                        self.quick_panel_scroll_y,
+                    );
+                    let next = (layout.scroll_offset - scroll_delta).clamp(0.0, layout.max_scroll);
+                    if (next - self.quick_panel_scroll_y).abs() > 0.01 {
+                        self.quick_panel_scroll_y = next;
+                        self.quick_panel_needs_redraw = true;
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let scale = self
+                    .quick_panel_window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(self.scale_factor as f32);
+                let mx = self.quick_panel_cursor_pos.x as f32 / scale;
+                let my = self.quick_panel_cursor_pos.y as f32 / scale;
+                let layout = quick_panels::layout_for(
+                    kind,
+                    &self.quick_panel_downloads,
+                    &self.quick_panel_settings,
+                    self.quick_panel_scroll_y,
+                );
+                self.quick_panel_pressed = layout.hit_test(mx, my);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let pressed = self.quick_panel_pressed.take();
+                let scale = self
+                    .quick_panel_window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(self.scale_factor as f32);
+                let mx = self.quick_panel_cursor_pos.x as f32 / scale;
+                let my = self.quick_panel_cursor_pos.y as f32 / scale;
+                let layout = quick_panels::layout_for(
+                    kind,
+                    &self.quick_panel_downloads,
+                    &self.quick_panel_settings,
+                    self.quick_panel_scroll_y,
+                );
+                if let Some(target) = layout.hit_test(mx, my) {
+                    if pressed == Some(target) {
+                        self.activate_quick_panel_target(target);
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let mods = ModifierFlags::from_winit(self.modifiers);
+                let primary = mods.is_shortcut_primary();
+                let is_shift = mods.shift;
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Escape) => {
+                        self.close_quick_panel_and_restore_focus();
+                    }
+                    PhysicalKey::Code(KeyCode::KeyJ) if primary => {
+                        self.close_quick_panel_popup(true);
+                        self.open_or_focus_internal_tab("about:downloads");
+                        self.focus_main_window_and_webview();
+                    }
+                    PhysicalKey::Code(KeyCode::Comma) if primary => {
+                        self.close_quick_panel_popup(true);
+                        self.open_or_focus_internal_tab("about:settings");
+                        self.focus_main_window_and_webview();
+                    }
+                    PhysicalKey::Code(KeyCode::Tab) => {
+                        let layout = quick_panels::layout_for(
+                            kind,
+                            &self.quick_panel_downloads,
+                            &self.quick_panel_settings,
+                            self.quick_panel_scroll_y,
+                        );
+                        if let Some(next) = layout.step_focus(self.quick_panel_focused, !is_shift) {
+                            self.quick_panel_focused = Some(next);
+                            if kind == QuickPanelKind::Downloads {
+                                self.quick_panel_scroll_y = quick_panels::ensure_target_visible(
+                                    &self.quick_panel_downloads,
+                                    self.quick_panel_scroll_y,
+                                    next,
+                                );
+                            }
+                            self.quick_panel_needs_redraw = true;
+                        }
+                    }
+                    PhysicalKey::Code(
+                        KeyCode::ArrowDown | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowLeft,
+                    ) => {
+                        let forward = matches!(
+                            event.physical_key,
+                            PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::ArrowRight)
+                        );
+                        let layout = quick_panels::layout_for(
+                            kind,
+                            &self.quick_panel_downloads,
+                            &self.quick_panel_settings,
+                            self.quick_panel_scroll_y,
+                        );
+                        if let Some(next) = layout.step_focus(self.quick_panel_focused, forward) {
+                            self.quick_panel_focused = Some(next);
+                            if kind == QuickPanelKind::Downloads {
+                                self.quick_panel_scroll_y = quick_panels::ensure_target_visible(
+                                    &self.quick_panel_downloads,
+                                    self.quick_panel_scroll_y,
+                                    next,
+                                );
+                            }
+                            self.quick_panel_needs_redraw = true;
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::Home | KeyCode::End) => {
+                        let layout = quick_panels::layout_for(
+                            kind,
+                            &self.quick_panel_downloads,
+                            &self.quick_panel_settings,
+                            self.quick_panel_scroll_y,
+                        );
+                        let next = if event.physical_key == PhysicalKey::Code(KeyCode::Home) {
+                            layout.step_focus(None, true)
+                        } else {
+                            layout.step_focus(None, false)
+                        };
+                        if let Some(target) = next {
+                            self.quick_panel_focused = Some(target);
+                            if kind == QuickPanelKind::Downloads {
+                                self.quick_panel_scroll_y = quick_panels::ensure_target_visible(
+                                    &self.quick_panel_downloads,
+                                    self.quick_panel_scroll_y,
+                                    target,
+                                );
+                            }
+                            self.quick_panel_needs_redraw = true;
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) => {
+                        if let Some(target) = self.quick_panel_focused.or(self.quick_panel_hovered) {
+                            self.activate_quick_panel_target(target);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
+                self.close_quick_panel_popup(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_quick_panel_target(&mut self, target: QuickPanelTarget) {
+        if let Some(action) =
+            quick_panels::resolve_target_action(target, &self.quick_panel_downloads)
+        {
+            self.execute_quick_panel_action(action);
+        }
+    }
+
+    fn execute_quick_panel_action(&mut self, action: QuickPanelAction) {
+        match action {
+            QuickPanelAction::Close => {
+                self.close_quick_panel_and_restore_focus();
+            }
+            QuickPanelAction::RevealDownload {
+                source_idx,
+                identity,
+            } => {
+                let outcome = {
+                    let mut browser = self.lock_browser();
+                    let valid = browser
+                        .profile
+                        .data
+                        .downloads
+                        .get(source_idx)
+                        .is_some_and(|item| identity.matches(item));
+                    if !valid {
+                        None
+                    } else {
+                        let ok = browser.reveal_download_in_folder(source_idx);
+                        Some((ok, browser.status_message.clone()))
+                    }
+                };
+                match outcome {
+                    None => {
+                        self.refresh_quick_panel_snapshot(
+                            QuickPanelKind::Downloads,
+                            Some("Liste güncellendi, lütfen tekrar deneyin".to_string()),
+                        );
+                    }
+                    Some((false, msg)) => {
+                        self.refresh_quick_panel_snapshot(QuickPanelKind::Downloads, Some(msg));
+                    }
+                    Some((true, msg)) => {
+                        self.refresh_quick_panel_snapshot(QuickPanelKind::Downloads, Some(msg));
+                    }
+                }
+            }
+            QuickPanelAction::RemoveDownload {
+                source_idx,
+                identity,
+            } => {
+                let removed = {
+                    let mut browser = self.lock_browser();
+                    let valid = browser.profile.data.downloads.get(source_idx).is_some_and(
+                        |item| {
+                            identity.matches(item)
+                                && item.state != crate::browser::DownloadState::InProgress
+                        },
+                    );
+                    valid && browser.delete_download_at(source_idx)
+                };
+                if removed {
+                    self.refresh_active_internal_page("about:downloads");
+                    self.refresh_quick_panel_snapshot(
+                        QuickPanelKind::Downloads,
+                        Some("Kayıt listeden kaldırıldı (dosya diskte korundu)".to_string()),
+                    );
+                    self.request_redraw();
+                } else {
+                    self.refresh_quick_panel_snapshot(
+                        QuickPanelKind::Downloads,
+                        Some("Liste güncellendi, lütfen tekrar deneyin".to_string()),
+                    );
+                }
+            }
+            QuickPanelAction::ClearCompletedDownloads => {
+                let removed = self.lock_browser().clear_completed_downloads();
+                if removed > 0 {
+                    self.refresh_active_internal_page("about:downloads");
+                }
+                self.refresh_quick_panel_snapshot(
+                    QuickPanelKind::Downloads,
+                    Some(format!("{removed} tamamlanan kayıt listeden temizlendi")),
+                );
+                self.request_redraw();
+            }
+            QuickPanelAction::OpenFullDownloads => {
+                self.close_quick_panel_popup(true);
+                self.open_or_focus_internal_tab("about:downloads");
+                self.focus_main_window_and_webview();
+            }
+            QuickPanelAction::SetTheme(mode) => {
+                self.set_theme_mode(mode);
+            }
+            QuickPanelAction::ToggleVerticalTabs => {
+                self.toggle_vertical_tabs();
+            }
+            QuickPanelAction::PickDownloadDir => {
+                self.close_quick_panel_popup(false);
+                if let Ok(mut flag) = self.pending_pick_download_dir.lock() {
+                    *flag = true;
+                }
+            }
+            QuickPanelAction::ResetDownloadDir => {
+                let notice = {
+                    let mut browser = self.lock_browser();
+                    match browser.set_download_dir(None) {
+                        Ok(_) => "Varsayılan indirme klasörüne dönüldü".to_string(),
+                        Err(err) => err,
+                    }
+                };
+                self.refresh_active_internal_page("about:settings");
+                self.refresh_quick_panel_snapshot(QuickPanelKind::Settings, Some(notice));
+                self.request_redraw();
+            }
+            QuickPanelAction::OpenFullSettings => {
+                self.close_quick_panel_popup(true);
+                self.open_or_focus_internal_tab("about:settings");
+                self.focus_main_window_and_webview();
+            }
+        }
+    }
+
+    fn render_quick_panel_popup(&mut self) {
+        let Some(kind) = self.quick_panel_kind else {
+            return;
+        };
+        let palette = self.active_palette();
+        let Some(ref popup) = self.quick_panel_window else {
+            return;
+        };
+        let size = popup.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let scale = popup.scale_factor() as f32;
+
+        if self
+            .quick_panel_pixmap
+            .as_ref()
+            .map(|p| p.width() != width || p.height() != height)
+            .unwrap_or(true)
+        {
+            self.quick_panel_pixmap = Pixmap::new(width, height);
+        }
+        let Some(ref mut pixmap) = self.quick_panel_pixmap else {
+            return;
+        };
+        pixmap.fill(palette.popup_bg.to_tiny_skia());
+        match kind {
+            QuickPanelKind::Downloads => quick_panels::draw_downloads_panel(
+                pixmap,
+                &self.quick_panel_downloads,
+                self.quick_panel_scroll_y,
+                self.quick_panel_hovered,
+                self.quick_panel_focused,
+                scale,
+                &palette,
+                &mut self.quick_panel_row_pixmap,
+            ),
+            QuickPanelKind::Settings => quick_panels::draw_settings_panel(
+                pixmap,
+                &self.quick_panel_settings,
+                self.quick_panel_hovered,
+                self.quick_panel_focused,
+                scale,
+                &palette,
+            ),
+        }
+        if let Some(ref mut surface) = self.quick_panel_surface {
+            if let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+                let _ = surface.resize(nz_w, nz_h);
+            }
+            if let Ok(mut buffer) = surface.buffer_mut() {
+                let buf_w = buffer.width().get() as usize;
+                let buf_h = buffer.height().get() as usize;
+                let rows = buf_h.min(height as usize);
+                blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, buf_w, rows);
+                let _ = buffer.present();
+            }
+        }
+    }
+
     fn drain_pending_favicon_events(&mut self) {
         let requests: Vec<(u32, String, String)> = self
             .pending_favicon_requests
@@ -6015,6 +6876,7 @@ impl BrowserApp {
             }
         }
         self.close_omnibox();
+        self.close_quick_panel_popup(false);
         self.menu_needs_open = true;
     }
 
@@ -7199,6 +8061,10 @@ impl BrowserApp {
         let browser_for_new_window = self.ui.clone();
         let browser_for_download_started = self.ui.clone();
         let browser_for_download_finished = self.ui.clone();
+        let dl_dirty_started = self.quick_panel_download_dirty.clone();
+        let dl_dirty_finished = self.quick_panel_download_dirty.clone();
+        let dl_proxy_started = self.a11y_proxy.clone();
+        let dl_proxy_finished = self.a11y_proxy.clone();
         let browser_for_ipc = self.ui.clone();
         let shortcuts_for_ipc = self.pending_shortcuts.clone();
         let shortcut_limiter_for_ipc = self.shortcut_limiter.clone();
@@ -7567,6 +8433,10 @@ impl BrowserApp {
                 } else {
                     return false;
                 }
+                if !incognito {
+                    dl_dirty_started.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = dl_proxy_started.send_event(AppEvent::DownloadsChanged);
+                }
                 true
             })
             .with_download_completed_handler(move |url, path, success| {
@@ -7575,6 +8445,10 @@ impl BrowserApp {
                 }
                 if let Ok(mut browser) = browser_for_download_finished.lock() {
                     browser.record_download_finished_for_tab(tab_id, url, path, success);
+                }
+                if !incognito {
+                    dl_dirty_finished.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = dl_proxy_finished.send_event(AppEvent::DownloadsChanged);
                 }
             });
 
@@ -7934,7 +8808,8 @@ impl BrowserApp {
     }
 
     fn navigate_tab(&mut self, tab_id: u32, input: &str) {
-        if input.trim().starts_with("about:action/toggle-toolbar-pin/")
+        if is_download_page_action(input.trim())
+            || input.trim().starts_with("about:action/toggle-toolbar-pin/")
             || input.trim() == "about:action/reset-toolbar-pins"
         {
             // The tab can have navigated since the IPC message was queued.
@@ -8198,6 +9073,9 @@ impl BrowserApp {
     }
 
     fn open_or_focus_internal_tab(&mut self, target_url: &str) {
+        if self.quick_panel_open {
+            self.close_quick_panel_popup(true);
+        }
         self.leave_url_editor();
         self.set_focused_toolbar_btn(None);
         let (id, created_new) = {
@@ -8264,6 +9142,12 @@ impl BrowserApp {
             }
             ChromeHit::QuickAccess(QuickAction::TabSearch) => {
                 self.toggle_palette_with_query("@sekme ");
+            }
+            ChromeHit::QuickAccess(QuickAction::Downloads) => {
+                self.toggle_quick_panel(QuickPanelKind::Downloads);
+            }
+            ChromeHit::QuickAccess(QuickAction::Settings) => {
+                self.toggle_quick_panel(QuickPanelKind::Settings);
             }
             ChromeHit::QuickAccess(action) => {
                 if let Some(target_url) = action.target_url() {
@@ -8935,6 +9819,7 @@ impl BrowserApp {
         }
         let current_dir = self.lock_browser().effective_download_dir();
         let Some(picked) = crate::win_focus::pick_folder_dialog(Some(&current_dir)) else {
+            self.focus_main_window_and_webview();
             return;
         };
         let refresh_target = {
@@ -8960,6 +9845,7 @@ impl BrowserApp {
                 apply_navigation_target(wv, target);
             }
         }
+        self.focus_main_window_and_webview();
         self.request_redraw();
     }
 
@@ -9489,6 +10375,9 @@ impl BrowserApp {
         if self.palette_open {
             self.close_palette_popup(false);
         }
+        if self.quick_panel_open {
+            self.close_quick_panel_popup(false);
+        }
         if let Some(ref window) = self.window {
             self.is_maximized = window.is_maximized();
             let os_fs = window.fullscreen().is_some();
@@ -9695,6 +10584,11 @@ impl BrowserApp {
             chrome.split_view_active = split_active_flag;
             chrome.find_bar_open = self.find_bar.open;
             chrome.palette_open = self.palette_open;
+            chrome.quick_panel_kind = if self.quick_panel_open {
+                self.quick_panel_kind
+            } else {
+                None
+            };
             chrome.menu_open = self.menu_open;
             chrome.pressed_toolbar_btn = self.pressed_toolbar_btn;
             chrome.focused_toolbar_btn = self.focused_toolbar_btn;
@@ -10382,6 +11276,7 @@ impl ChromeSnapshot {
             toolbar_pins: browser.profile.data.settings.toolbar_pins,
             find_bar_open: false,
             palette_open: false,
+            quick_panel_kind: None,
             menu_open: false,
             pressed_toolbar_btn: None,
             focused_toolbar_btn: None,
@@ -10398,6 +11293,12 @@ fn apply_navigation_target(webview: &WebView, target: NavigationTarget) {
             let _ = webview.load_html(&html);
         }
     }
+}
+
+fn is_download_page_action(target: &str) -> bool {
+    matches!(target, "about:refresh-downloads" | "about:clear-completed-downloads")
+        || target.starts_with("about:show-download-")
+        || target.starts_with("about:delete-download-")
 }
 
 fn download_target_for_url(url: &str, suggested: &Path, downloads_dir: &Path) -> PathBuf {
@@ -10788,6 +11689,9 @@ pub fn is_authorized_extensions_ipc(source_url: &str, tab_url: Option<&str>) -> 
 /// tetiklemesini engeller.
 pub fn allow_internal_navigation(tab_url: Option<&str>, target: &str) -> bool {
     let target = target.trim();
+    if is_download_page_action(target) {
+        return tab_url.is_some_and(|url| navbar::internal_page_matches(url, "about:downloads"));
+    }
     if target.starts_with("about:action/toggle-toolbar-pin/")
         || target == "about:action/reset-toolbar-pins"
     {
@@ -13253,6 +14157,18 @@ fn draw_toolbar(
         }
         let selected = match action {
             QuickAction::TabSearch => chrome.palette_open,
+            QuickAction::Downloads => {
+                chrome.quick_panel_kind == Some(QuickPanelKind::Downloads)
+                    || action
+                        .target_url()
+                        .is_some_and(|target| navbar::internal_page_matches(&chrome.url, target))
+            }
+            QuickAction::Settings => {
+                chrome.quick_panel_kind == Some(QuickPanelKind::Settings)
+                    || action
+                        .target_url()
+                        .is_some_and(|target| navbar::internal_page_matches(&chrome.url, target))
+            }
             _ => action
                 .target_url()
                 .is_some_and(|target| navbar::internal_page_matches(&chrome.url, target)),
@@ -14104,6 +15020,7 @@ mod tests {
                     toolbar_pins: pins,
                     find_bar_open: true,
                     palette_open: false,
+                    quick_panel_kind: None,
                     menu_open: false,
                     pressed_toolbar_btn: Some(ChromeHit::QuickAccess(QuickAction::Settings)),
                     focused_toolbar_btn: Some(ChromeHit::QuickAccess(QuickAction::Downloads)),
@@ -14198,6 +15115,7 @@ mod tests {
             toolbar_pins: pins,
             find_bar_open: false,
             palette_open: false,
+            quick_panel_kind: None,
             menu_open: false,
             pressed_toolbar_btn: None,
             focused_toolbar_btn: Some(ChromeHit::Extension(0)),
@@ -14521,6 +15439,12 @@ mod tests {
 
     #[test]
     fn allow_internal_navigation_blocks_external_tabs_and_allows_about_tabs() {
+        for action in ["about:show-download-1-key", "about:delete-download-0-key",
+                       "about:refresh-downloads", "about:clear-completed-downloads"] {
+            assert!(allow_internal_navigation(Some("about:downloads"), action));
+            assert!(!allow_internal_navigation(Some("about:settings"), action));
+            assert!(!allow_internal_navigation(Some("https://example.org/"), action));
+        }
         assert!(allow_internal_navigation(Some("about:welcome"), "about:history"));
         assert!(allow_internal_navigation(Some("about:history?q=rust"), "about:clear-history-hour"));
         assert!(allow_internal_navigation(Some("about:account"), "about:account-signout"));
@@ -15326,6 +16250,7 @@ mod tests {
             toolbar_pins: ToolbarPins::default(),
             find_bar_open: false,
             palette_open: false,
+            quick_panel_kind: None,
             menu_open: false,
             pressed_toolbar_btn: None,
             focused_toolbar_btn: None,
@@ -15594,6 +16519,7 @@ mod tests {
             toolbar_pins: ToolbarPins::default(),
             find_bar_open: false,
             palette_open: false,
+            quick_panel_kind: None,
             menu_open: false,
             pressed_toolbar_btn: None,
             focused_toolbar_btn: None,

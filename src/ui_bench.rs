@@ -342,3 +342,83 @@ fn benchmark_navbar() {
         }
     }
 }
+
+#[test]
+#[ignore = "local quick panel timings and optional PNG captures"]
+fn benchmark_quick_panels() {
+    use crate::browser::{DownloadItem, DownloadState};
+    use crate::quick_panels::*;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        FixtureDir(std::env::temp_dir().join(format!("oxi-panels-{}-{nonce}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut browser =
+        Browser::with_profile(ProfileStore::load_from_path(dir.0.join("profile.json")));
+    browser.new_tab("about:welcome");
+    let output = std::env::var_os("OXI_PANEL_CAPTURE_DIR").map(PathBuf::from);
+    for n in [0, 200, 10_000] {
+        browser.profile.data.downloads = (0..n)
+            .map(|i| {
+                let state = match n - i {
+                    1 => DownloadState::InProgress,
+                    3 => DownloadState::Failed,
+                    _ => DownloadState::Completed,
+                };
+                let name = [
+                    "Rapor.pdf",
+                    "Tasarım.png",
+                    "Belgeler.zip",
+                    "Sunum.pdf",
+                    "Notlar.txt",
+                    "Fotoğraf.jpg",
+                ][i % 6];
+                DownloadItem {
+                    url: format!("https://example.org/{i}/{name}"),
+                    path: Some(PathBuf::from("Downloads").join(name)),
+                    started_at: i as u64,
+                    finished_at: (state != DownloadState::InProgress).then_some(i as u64 + 1),
+                    state,
+                }
+            })
+            .collect();
+        let items = &browser.profile.data.downloads;
+        let snapshot = || build_quick_downloads_snapshot(items, false, None, |_| true);
+        measure("downloads_snapshot", n, snapshot);
+        let downloads = snapshot();
+        let layout = downloads_layout(&downloads, 0.0);
+        let mut frame =
+            Pixmap::new(layout.width.ceil() as u32, layout.height.ceil() as u32).unwrap();
+        let palette = ThemePalette::dark();
+        let mut cache = None;
+        measure("downloads_draw", n, || {
+            draw_downloads_panel(&mut frame, &downloads, 0.0, None, None, 1.0, &palette, &mut cache);
+        });
+        assert_ne!(pixel_checksum(&frame), 0);
+        if let Some(root) = &output {
+            frame
+                .save_png(root.join(format!("downloads-{n}.png")))
+                .unwrap();
+        }
+    }
+    let folder = std::path::Path::new("D:/İndirmeler");
+    let settings = build_quick_settings_snapshot(
+        crate::theme::ThemeMode::Dark,
+        true,
+        Some(folder),
+        folder,
+        None,
+    );
+    let layout = settings_layout(&settings);
+    let mut frame = Pixmap::new(layout.width.ceil() as u32, layout.height.ceil() as u32).unwrap();
+    let palette = ThemePalette::dark();
+    measure("settings_draw", 1, || {
+        draw_settings_panel(&mut frame, &settings, None, None, 1.0, &palette);
+    });
+    assert_ne!(pixel_checksum(&frame), 0);
+    if let Some(root) = &output {
+        frame.save_png(root.join("settings.png")).unwrap();
+    }
+}
