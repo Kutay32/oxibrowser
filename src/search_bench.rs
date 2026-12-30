@@ -270,7 +270,7 @@ fn history_rollover(paired: bool) {
         assert_eq!(history.last().unwrap().url, url);
         assert!(
             std::fs::read(&b.profile.path).unwrap()
-                == serde_json::to_vec_pretty(&b.profile.data).unwrap()
+                == serde_json::to_vec(&b.profile.data).unwrap()
         );
         if i >= 10 {
             if paired {

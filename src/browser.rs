@@ -532,7 +532,7 @@ struct ProfileSnapshot {
     tab_groups: Shared<[crate::tab_groups::TabGroup]>,
     settings: Shared<BrowserSettings>,
     bookmarks: Shared<[Bookmark]>,
-    #[serde(serialize_with = "history::serialize_profile_pretty")]
+    #[serde(serialize_with = "history::serialize_profile_compact")]
     history: HistorySnapshot,
     downloads: Shared<[DownloadItem]>,
     passwords: Shared<[PasswordCredential]>,
@@ -543,15 +543,24 @@ struct ProfileSnapshot {
 }
 
 fn serialize_profile_snapshot(snapshot: &ProfileSnapshot) -> Result<Vec<u8>, String> {
+    let compact = snapshot.history.len() >= history::HISTORY_CACHE_MIN_ENTRIES;
     #[cfg(test)]
     if crate::flush_bench::current()
         .is_some_and(|probe| probe.lock().unwrap().uncached_history)
     {
-        return serde_json::to_vec_pretty(snapshot)
-            .map_err(|e| format!("Profil JSON yazılamadı: {e}"));
+        let bytes = if compact {
+            serde_json::to_vec(snapshot)
+        } else {
+            serde_json::to_vec_pretty(snapshot)
+        };
+        return bytes.map_err(|e| format!("Profil JSON yazılamadı: {e}"));
     }
-    history::with_pretty_chunk_cache(|| serde_json::to_vec_pretty(snapshot))
-        .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
+    let bytes = if compact {
+        history::with_compact_chunk_cache(|| serde_json::to_vec(snapshot))
+    } else {
+        serde_json::to_vec_pretty(snapshot)
+    };
+    bytes.map_err(|e| format!("Profil JSON yazılamadı: {e}"))
 }
 
 struct CachedProfileSnapshot {
@@ -10537,7 +10546,7 @@ mod tests {
         let disk_after_flush = std::fs::read_to_string(&g.path).unwrap();
         assert_eq!(
             disk_after_flush,
-            serde_json::to_string_pretty(&browser.profile.data).unwrap()
+            serde_json::to_string(&browser.profile.data).unwrap()
         );
         assert_eq!(
             ProfileStore::load_from_path(g.path.clone()).data.bookmarks[0].title,
@@ -10555,11 +10564,11 @@ mod tests {
         browser.profile.data.extensions[0].enabled = false;
         browser.persist_session_ui();
         browser.update_tab_title(tab_id, "Drop Başlığı");
-        let expected_pretty = serde_json::to_string_pretty(&browser.profile.data).unwrap();
+        let expected_compact = serde_json::to_string(&browser.profile.data).unwrap();
         drop(browser);
 
         let disk_after_drop = std::fs::read_to_string(&g.path).unwrap();
-        assert_eq!(disk_after_drop, expected_pretty);
+        assert_eq!(disk_after_drop, expected_compact);
         let after_drop = ProfileStore::load_from_path(g.path.clone());
         assert_eq!(after_drop.data.history[0].title, "Yerinde Drop Düzenlemesi");
         assert_eq!(after_drop.data.passwords[0].username, "drop_user");
@@ -11527,27 +11536,28 @@ mod tests {
         assert_eq!(reloaded.data.history.last().unwrap().url, "https://roll-b.example/");
         assert_eq!(
             std::fs::read(&g.path).unwrap(),
-            serde_json::to_vec_pretty(&browser.profile.data).unwrap()
+            serde_json::to_vec(&browser.profile.data).unwrap()
         );
     }
 
     #[test]
-    fn profile_snapshot_pretty_cache_matches_profile_data_bytes() {
+    fn profile_snapshot_compact_cache_matches_profile_data_bytes() {
         use super::history::{HISTORY_CACHE_MIN_ENTRIES, HISTORY_CHUNK_SIZE};
 
         let mut data = ProfileData::default();
         let len = HISTORY_CACHE_MIN_ENTRIES + HISTORY_CHUNK_SIZE + 3;
         data.history = (0..len)
             .map(|i| HistoryEntry {
-                title: format!("Title {i}\n\"q\" ğüşiöç \u{2028}🦊"),
-                url: format!("https://p-{i}.example/path"),
+                title: format!("Title {i}\n\"q\" \\ \t\r\u{0008}\u{001f} ğüşiöç \u{2028}\u{2029}🦊"),
+                url: format!("https://p-{i}.example/path?k=ğ\u{2028}v"),
                 visited_at: 2_000 + i as u64,
             })
             .collect();
 
         let mut cache = CachedProfileSnapshot::default();
         let snap = cache.snapshot(&data);
-        let expected = serde_json::to_vec_pretty(&data).unwrap();
+        let expected = serde_json::to_vec(&data).unwrap();
+        let expected_pretty = serde_json::to_vec_pretty(&data).unwrap();
 
         assert_eq!(serialize_profile_snapshot(&snap).unwrap(), expected);
         assert!(!snap.history.chunk_is_cached(0));
@@ -11559,6 +11569,79 @@ mod tests {
 
         assert_eq!(serialize_profile_snapshot(&snap).unwrap(), expected);
         assert_eq!(snap.history.chunk_cache_ptr(0), Some(ptr));
-        assert_eq!(serde_json::to_vec_pretty(&snap).unwrap(), expected);
+        assert_eq!(serde_json::to_vec_pretty(&snap).unwrap(), expected_pretty);
+        assert_eq!(serde_json::to_vec(&snap).unwrap(), expected);
+
+        struct Detach;
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                crate::flush_bench::attach(None);
+            }
+        }
+        let uncached_probe = Arc::new(std::sync::Mutex::new(crate::flush_bench::Sample {
+            uncached_history: true,
+            ..crate::flush_bench::Sample::default()
+        }));
+        crate::flush_bench::attach(Some(uncached_probe));
+        let _detach = Detach;
+        let fresh_snap = CachedProfileSnapshot::default().snapshot(&data);
+        assert_eq!(serialize_profile_snapshot(&fresh_snap).unwrap(), expected);
+        assert_eq!(serialize_profile_snapshot(&fresh_snap).unwrap(), expected);
+        assert!(!fresh_snap.history.chunk_cache_evaluated(0));
+    }
+
+    #[test]
+    fn profile_writer_threshold_keeps_small_pretty_and_roundtrips_legacy_large() {
+        use super::history::HISTORY_CACHE_MIN_ENTRIES;
+
+        let make_history = |count: usize| -> HistoryBuffer {
+            (0..count)
+                .map(|i| HistoryEntry {
+                    title: format!("Visit {i} \"q\" \\ \n\tğüşiöç \u{2028}\u{2029}🦊"),
+                    url: format!("https://legacy-{i}.example/p?x=ğ"),
+                    visited_at: 5_000 + i as u64,
+                })
+                .collect()
+        };
+
+        let small_guard = TempProfileGuard::new("threshold_small_pretty");
+        let mut small = small_guard.browser();
+        small.profile.data.history = make_history(HISTORY_CACHE_MIN_ENTRIES - 1);
+        small.profile.save().unwrap();
+        assert_eq!(
+            std::fs::read(&small_guard.path).unwrap(),
+            serde_json::to_vec_pretty(&small.profile.data).unwrap()
+        );
+
+        let large_guard = TempProfileGuard::new("threshold_large_legacy_roundtrip");
+        let mut legacy = ProfileData::default();
+        legacy.bookmarks.push(Bookmark {
+            title: "Legacy BM".to_string(),
+            url: "https://bm.example/".to_string(),
+            created_at: 11,
+        });
+        legacy.history = make_history(HISTORY_CACHE_MIN_ENTRIES);
+        legacy.settings.home_url = "https://home.example/".to_string();
+        legacy.active_tab = 0;
+
+        let legacy_pretty = serde_json::to_vec_pretty(&legacy).unwrap();
+        std::fs::write(&large_guard.path, &legacy_pretty).unwrap();
+
+        let loaded = ProfileStore::load_from_path(large_guard.path.clone());
+        assert_eq!(loaded.data.bookmarks, legacy.bookmarks);
+        assert_eq!(loaded.data.history, legacy.history);
+        assert_eq!(loaded.data.settings, legacy.settings);
+        assert_eq!(loaded.data.active_tab, legacy.active_tab);
+
+        loaded.save().unwrap();
+        let disk_compact = std::fs::read(&large_guard.path).unwrap();
+        assert_eq!(disk_compact, serde_json::to_vec(&legacy).unwrap());
+        assert!(disk_compact.len() < legacy_pretty.len());
+
+        let reloaded = ProfileStore::load_from_path(large_guard.path.clone());
+        assert_eq!(reloaded.data.bookmarks, legacy.bookmarks);
+        assert_eq!(reloaded.data.history, legacy.history);
+        assert_eq!(reloaded.data.settings, legacy.settings);
+        assert_eq!(reloaded.data.active_tab, legacy.active_tab);
     }
 }
