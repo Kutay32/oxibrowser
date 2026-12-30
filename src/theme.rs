@@ -66,6 +66,7 @@ pub struct ThemePalette {
     pub popup_border: Color,
     pub popup_hover_bg: Color,
     pub btn_hover_bg: Color,
+    pub btn_pressed_bg: Color,
     pub danger: Color,
     pub success: Color,
     pub incognito_strip_bg: Color,
@@ -98,6 +99,7 @@ impl ThemePalette {
             popup_border: Color::new(218, 220, 224, 255),
             popup_hover_bg: Color::new(237, 242, 250, 255),
             btn_hover_bg: Color::new(207, 212, 221, 255),
+            btn_pressed_bg: Color::new(190, 197, 210, 255),
             danger: Color::new(217, 48, 37, 255),
             success: Color::new(30, 142, 62, 255),
             incognito_strip_bg: Color::new(27, 31, 39, 255),
@@ -130,6 +132,7 @@ impl ThemePalette {
             popup_border: Color::new(68, 71, 75, 255),
             popup_hover_bg: Color::new(60, 64, 67, 255),
             btn_hover_bg: Color::new(74, 77, 82, 255),
+            btn_pressed_bg: Color::new(92, 96, 102, 255),
             danger: Color::new(242, 139, 130, 255),
             success: Color::new(129, 201, 149, 255),
             incognito_strip_bg: Color::new(27, 31, 39, 255),
@@ -158,6 +161,7 @@ impl ThemePalette {
             p.popup_border = Color::new(60, 68, 84, 255);
             p.popup_hover_bg = Color::new(50, 58, 72, 255);
             p.btn_hover_bg = Color::new(60, 69, 86, 255);
+            p.btn_pressed_bg = Color::new(75, 86, 107, 255);
             return p;
         }
         match mode {
@@ -255,6 +259,17 @@ pub fn contrast_ratio(a: Color, b: Color) -> f32 {
     (lighter + 0.05) / (darker + 0.05)
 }
 
+/// Verilen arka plan üzerinde daha yüksek kontrast veren metin rengini (koyu/açık) seçer.
+pub fn contrast_text_on(bg: Color) -> Color {
+    let dark_ink = Color::new(20, 22, 26, 255);
+    let light_ink = Color::WHITE;
+    if contrast_ratio(dark_ink, bg) >= contrast_ratio(light_ink, bg) {
+        dark_ink
+    } else {
+        light_ink
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +339,16 @@ mod tests {
             assert!(
                 r_popup >= 4.5,
                 "{name}: text_primary vs popup_card_bg kontrastı {r_popup:.2} < 4.5"
+            );
+            let r_badge = contrast_ratio(contrast_text_on(p.accent), p.accent);
+            assert!(
+                r_badge >= 4.5,
+                "{name}: accent rozet kontrastı {r_badge:.2} < 4.5"
+            );
+            let r_pressed = contrast_ratio(p.text_primary, p.btn_pressed_bg);
+            assert!(
+                r_pressed >= 4.5,
+                "{name}: text_primary vs btn_pressed_bg kontrastı {r_pressed:.2} < 4.5"
             );
         }
 

@@ -17,6 +17,17 @@ pub const BTN_MENU_ID: u64 = 8;
 pub const URL_BAR_ID: u64 = 9;
 pub const BTN_TAB_SCROLL_LEFT_ID: u64 = 10;
 pub const BTN_TAB_SCROLL_RIGHT_ID: u64 = 11;
+pub const BTN_FIND_ID: u64 = 12;
+pub const BTN_QUICK_TAB_SEARCH_ID: u64 = 13;
+pub const BTN_QUICK_DOWNLOADS_ID: u64 = 14;
+pub const BTN_QUICK_SETTINGS_ID: u64 = 15;
+pub const BTN_QUICK_HISTORY_ID: u64 = 16;
+pub const BTN_VAULT_ID: u64 = 17;
+pub const BTN_PROFILE_ID: u64 = 18;
+pub const BTN_SEARCH_ACTION_ID: u64 = 19;
+pub const BTN_BOOKMARK_ID: u64 = 20;
+pub const EXT_ID_BASE: u64 = 100;
+pub const EXT_ID_COUNT: u64 = 8;
 pub const TAB_ID_BASE: u64 = 1000;
 pub const GROUP_ID_BASE: u64 = 1 << 34;
 
@@ -33,9 +44,22 @@ pub struct A11yTabScrollControls {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct A11yToolbarButton {
+    pub id: u64,
+    pub label: String,
+    pub shortcut: String,
+    pub bounds: (f64, f64, f64, f64),
+    pub enabled: bool,
+    pub focused: bool,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChromeA11yState {
     pub snapshot: ChromeA11ySnapshot,
     pub tab_scroll: A11yTabScrollControls,
+    pub toolbar_controls: Vec<A11yToolbarButton>,
+    pub focused_node_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,20 +128,54 @@ fn scroll_button_node(label: &str, button: A11yTabScrollButton) -> Node {
 }
 
 fn is_reserved_node_id(id: NodeId) -> bool {
-    matches!(
-        id.0,
-        WINDOW_ROOT_ID
-            | TABLIST_ID
-            | BTN_BACK_ID
-            | BTN_FORWARD_ID
-            | BTN_RELOAD_ID
-            | BTN_HOME_ID
-            | BTN_NEW_TAB_ID
-            | BTN_MENU_ID
-            | URL_BAR_ID
-            | BTN_TAB_SCROLL_LEFT_ID
-            | BTN_TAB_SCROLL_RIGHT_ID
-    )
+    (EXT_ID_BASE..EXT_ID_BASE + EXT_ID_COUNT).contains(&id.0)
+        || matches!(
+            id.0,
+            WINDOW_ROOT_ID
+                | TABLIST_ID
+                | BTN_BACK_ID
+                | BTN_FORWARD_ID
+                | BTN_RELOAD_ID
+                | BTN_HOME_ID
+                | BTN_NEW_TAB_ID
+                | BTN_MENU_ID
+                | URL_BAR_ID
+                | BTN_TAB_SCROLL_LEFT_ID
+                | BTN_TAB_SCROLL_RIGHT_ID
+                | BTN_FIND_ID
+                | BTN_QUICK_TAB_SEARCH_ID
+                | BTN_QUICK_DOWNLOADS_ID
+                | BTN_QUICK_SETTINGS_ID
+                | BTN_QUICK_HISTORY_ID
+                | BTN_VAULT_ID
+                | BTN_PROFILE_ID
+                | BTN_SEARCH_ACTION_ID
+                | BTN_BOOKMARK_ID
+        )
+}
+
+fn toolbar_button_node(button: &A11yToolbarButton) -> Node {
+    let mut node = Node::new(Role::Button);
+    node.add_action(accesskit::Action::Focus);
+    if button.enabled {
+        node.add_action(accesskit::Action::Click);
+    } else {
+        node.set_disabled();
+    }
+    if button.selected {
+        node.set_toggled(accesskit::Toggled::True);
+    }
+    if !button.shortcut.is_empty() {
+        node.set_keyboard_shortcut(button.shortcut.clone());
+    }
+    node.set_label(button.label.clone());
+    node.set_bounds(sanitize_a11y_rect(
+        button.bounds.0,
+        button.bounds.1,
+        button.bounds.2,
+        button.bounds.3,
+    ));
+    node
 }
 
 /// Erişilebilirlik ağacında sekme için boş başlık yedeğini döndürür.
@@ -153,6 +211,25 @@ pub fn build_chrome_a11y_tree(snapshot: &ChromeA11ySnapshot) -> TreeUpdate {
 pub fn build_chrome_a11y_tree_with_scroll(
     snapshot: &ChromeA11ySnapshot,
     tab_scroll: &A11yTabScrollControls,
+) -> TreeUpdate {
+    build_chrome_a11y_tree_with_controls(snapshot, tab_scroll, &[], None)
+}
+
+/// Tam `ChromeA11yState` (hızlı erişim, durum ve klavye odağı dahil) için AccessKit `TreeUpdate` üretir.
+pub fn build_chrome_a11y_tree_full(state: &ChromeA11yState) -> TreeUpdate {
+    build_chrome_a11y_tree_with_controls(
+        &state.snapshot,
+        &state.tab_scroll,
+        &state.toolbar_controls,
+        state.focused_node_id,
+    )
+}
+
+fn build_chrome_a11y_tree_with_controls(
+    snapshot: &ChromeA11ySnapshot,
+    tab_scroll: &A11yTabScrollControls,
+    toolbar_controls: &[A11yToolbarButton],
+    focused_node_id: Option<u64>,
 ) -> TreeUpdate {
     let root_id = NodeId(WINDOW_ROOT_ID);
     let tablist_id = NodeId(TABLIST_ID);
@@ -213,7 +290,40 @@ pub fn build_chrome_a11y_tree_with_scroll(
         snapshot.window_title.clone()
     };
     root.set_label(win_title);
-    let mut root_children = Vec::with_capacity(10);
+    let has_positive_finite_size =
+        |b: (f64, f64, f64, f64)| b.2.is_finite() && b.3.is_finite() && b.2 > 0.0 && b.3 > 0.0;
+    let find_override = |id: u64| toolbar_controls.iter().find(|c| c.id == id);
+    let builtin_ids = [
+        BTN_BACK_ID,
+        BTN_FORWARD_ID,
+        BTN_RELOAD_ID,
+        BTN_HOME_ID,
+        BTN_MENU_ID,
+    ];
+    let fixed_non_toolbar_ids = [
+        WINDOW_ROOT_ID,
+        TABLIST_ID,
+        BTN_NEW_TAB_ID,
+        URL_BAR_ID,
+        BTN_TAB_SCROLL_LEFT_ID,
+        BTN_TAB_SCROLL_RIGHT_ID,
+    ];
+    let mut seen_extra_ids: HashSet<NodeId> = HashSet::new();
+    let extra_controls: Vec<&A11yToolbarButton> = toolbar_controls
+        .iter()
+        .filter(|c| {
+            !builtin_ids.contains(&c.id)
+                && !fixed_non_toolbar_ids.contains(&c.id)
+                && c.id < TAB_ID_BASE
+                && has_positive_finite_size(c.bounds)
+                && seen_extra_ids.insert(NodeId(c.id))
+        })
+        .collect();
+    let include_home = find_override(BTN_HOME_ID)
+        .map(|c| has_positive_finite_size(c.bounds))
+        .unwrap_or(true);
+
+    let mut root_children = Vec::with_capacity(10 + extra_controls.len());
     if tab_scroll.left.is_some() {
         root_children.push(scroll_left_id);
     }
@@ -221,15 +331,14 @@ pub fn build_chrome_a11y_tree_with_scroll(
     if tab_scroll.right.is_some() {
         root_children.push(scroll_right_id);
     }
-    root_children.extend_from_slice(&[
-        back_id,
-        forward_id,
-        reload_id,
-        home_id,
-        new_tab_id,
-        menu_id,
-        url_bar_id,
-    ]);
+    root_children.extend_from_slice(&[back_id, forward_id, reload_id]);
+    if include_home {
+        root_children.push(home_id);
+    }
+    for ctrl in &extra_controls {
+        root_children.push(NodeId(ctrl.id));
+    }
+    root_children.extend_from_slice(&[new_tab_id, menu_id, url_bar_id]);
     root.set_children(root_children);
 
     let mut tablist = Node::new(Role::TabList);
@@ -254,16 +363,9 @@ pub fn build_chrome_a11y_tree_with_scroll(
         snapshot.url_bounds.3,
     ));
 
-    let focus = if snapshot.menu_focused {
-        menu_id
-    } else if snapshot.url_focused {
-        url_bar_id
-    } else {
-        selected_tab_id.unwrap_or(root_id)
-    };
-
     let extra_scroll = usize::from(tab_scroll.left.is_some()) + usize::from(tab_scroll.right.is_some());
-    let mut nodes = Vec::with_capacity(9 + extra_scroll + tab_nodes.len());
+    let mut nodes =
+        Vec::with_capacity(9 + extra_scroll + extra_controls.len() + tab_nodes.len());
     nodes.push((root_id, root));
     if let Some(left) = tab_scroll.left {
         nodes.push((scroll_left_id, scroll_button_node("Sekmeleri sola kaydır", left)));
@@ -272,14 +374,71 @@ pub fn build_chrome_a11y_tree_with_scroll(
     if let Some(right) = tab_scroll.right {
         nodes.push((scroll_right_id, scroll_button_node("Sekmeleri sağa kaydır", right)));
     }
-    nodes.push((back_id, button_node("Geri", snapshot.back_bounds)));
-    nodes.push((forward_id, button_node("İleri", snapshot.forward_bounds)));
-    nodes.push((reload_id, button_node("Yenile", snapshot.reload_bounds)));
-    nodes.push((home_id, button_node("Ana Sayfa", snapshot.home_bounds)));
+    nodes.push((
+        back_id,
+        find_override(BTN_BACK_ID)
+            .map(toolbar_button_node)
+            .unwrap_or_else(|| button_node("Geri", snapshot.back_bounds)),
+    ));
+    nodes.push((
+        forward_id,
+        find_override(BTN_FORWARD_ID)
+            .map(toolbar_button_node)
+            .unwrap_or_else(|| button_node("İleri", snapshot.forward_bounds)),
+    ));
+    nodes.push((
+        reload_id,
+        find_override(BTN_RELOAD_ID)
+            .map(toolbar_button_node)
+            .unwrap_or_else(|| button_node("Yenile", snapshot.reload_bounds)),
+    ));
+    if include_home {
+        nodes.push((
+            home_id,
+            find_override(BTN_HOME_ID)
+                .map(toolbar_button_node)
+                .unwrap_or_else(|| button_node("Ana Sayfa", snapshot.home_bounds)),
+        ));
+    }
+    for ctrl in extra_controls {
+        nodes.push((NodeId(ctrl.id), toolbar_button_node(ctrl)));
+    }
     nodes.push((new_tab_id, button_node("Yeni Sekme", snapshot.new_tab_bounds)));
-    nodes.push((menu_id, button_node("Menü", snapshot.menu_bounds)));
+    nodes.push((
+        menu_id,
+        find_override(BTN_MENU_ID)
+            .map(toolbar_button_node)
+            .unwrap_or_else(|| button_node("Menü", snapshot.menu_bounds)),
+    ));
     nodes.push((url_bar_id, url_bar));
     nodes.extend(tab_nodes);
+
+    let is_emitted_focusable = |candidate: NodeId| {
+        nodes
+            .iter()
+            .any(|(id, node)| *id == candidate && !node.is_disabled())
+    };
+    let focus_override = focused_node_id
+        .map(NodeId)
+        .filter(|&id| is_emitted_focusable(id))
+        .or_else(|| {
+            toolbar_controls
+                .iter()
+                .filter(|c| c.focused)
+                .map(|c| NodeId(c.id))
+                .find(|&id| is_emitted_focusable(id))
+        });
+    let focus = if let Some(fid) = focus_override {
+        fid
+    } else if snapshot.menu_focused && is_emitted_focusable(menu_id) {
+        menu_id
+    } else if snapshot.url_focused && is_emitted_focusable(url_bar_id) {
+        url_bar_id
+    } else {
+        selected_tab_id
+            .filter(|&id| nodes.iter().any(|(nid, _)| *nid == id))
+            .unwrap_or(root_id)
+    };
 
     TreeUpdate {
         nodes,
@@ -490,5 +649,209 @@ mod tests {
         let root_children = tree.nodes[0].1.children();
         assert!(root_children.contains(&NodeId(BTN_TAB_SCROLL_LEFT_ID)));
         assert!(root_children.contains(&NodeId(BTN_TAB_SCROLL_RIGHT_ID)));
+    }
+
+    #[test]
+    fn full_a11y_tree_exposes_quick_access_disabled_toggled_and_focus() {
+        use accesskit::{Action, Toggled};
+        let state = ChromeA11yState {
+            snapshot: sample_snapshot(vec![], false),
+            tab_scroll: A11yTabScrollControls::default(),
+            toolbar_controls: vec![
+                A11yToolbarButton {
+                    id: BTN_BACK_ID,
+                    label: "Geri".to_string(),
+                    shortcut: "Alt+Left".to_string(),
+                    bounds: (8.0, 47.0, 32.0, 32.0),
+                    enabled: false,
+                    focused: false,
+                    selected: false,
+                },
+                A11yToolbarButton {
+                    id: BTN_QUICK_DOWNLOADS_ID,
+                    label: "İndirilenler (2 etkin)".to_string(),
+                    shortcut: "Ctrl+J".to_string(),
+                    bounds: (700.0, 47.0, 32.0, 32.0),
+                    enabled: true,
+                    focused: true,
+                    selected: true,
+                },
+                A11yToolbarButton {
+                    id: BTN_QUICK_SETTINGS_ID,
+                    label: "Ayarlar".to_string(),
+                    shortcut: "Ctrl+,".to_string(),
+                    bounds: (736.0, 47.0, 32.0, 32.0),
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                },
+            ],
+            focused_node_id: Some(BTN_QUICK_DOWNLOADS_ID),
+        };
+        let tree = build_chrome_a11y_tree_full(&state);
+        let unique: HashSet<NodeId> = tree.nodes.iter().map(|(id, _)| *id).collect();
+        assert_eq!(unique.len(), tree.nodes.len());
+        assert_eq!(tree.focus, NodeId(BTN_QUICK_DOWNLOADS_ID));
+
+        let back = &tree.nodes.iter().find(|(id, _)| id.0 == BTN_BACK_ID).unwrap().1;
+        assert!(back.is_disabled());
+        assert!(!back.supports_action(Action::Click));
+        assert_eq!(back.keyboard_shortcut(), Some("Alt+Left"));
+
+        let dl = &tree
+            .nodes
+            .iter()
+            .find(|(id, _)| id.0 == BTN_QUICK_DOWNLOADS_ID)
+            .unwrap()
+            .1;
+        assert!(dl.supports_action(Action::Click));
+        assert!(dl.supports_action(Action::Focus));
+        assert_eq!(dl.toggled(), Some(Toggled::True));
+        assert_eq!(dl.keyboard_shortcut(), Some("Ctrl+J"));
+        assert_eq!(dl.label(), Some("İndirilenler (2 etkin)"));
+    }
+
+    #[test]
+    fn dangling_focus_falls_back_when_unpinned_hidden_or_disabled() {
+        let tabs = vec![A11yTabSnapshot {
+            is_group: false,
+            id: 7,
+            title: "Aktif".to_string(),
+            selected: true,
+            bounds: (8.0, 6.0, 120.0, 32.0),
+        }];
+        let base_state = |controls: Vec<A11yToolbarButton>, focused_node_id: Option<u64>| {
+            ChromeA11yState {
+                snapshot: sample_snapshot(tabs.clone(), false),
+                tab_scroll: A11yTabScrollControls::default(),
+                toolbar_controls: controls,
+                focused_node_id,
+            }
+        };
+
+        // Unpinned / missing quick access ID falls back to selected tab instead of dangling.
+        let unpinned = build_chrome_a11y_tree_full(&base_state(vec![], Some(BTN_QUICK_HISTORY_ID)));
+        assert_eq!(unpinned.focus, NodeId(TAB_ID_BASE + 7));
+        assert!(unpinned.nodes.iter().any(|(id, _)| *id == unpinned.focus));
+
+        // Hidden Home (zero size) is omitted and cannot keep focus.
+        let hidden_home = build_chrome_a11y_tree_full(&base_state(
+            vec![A11yToolbarButton {
+                id: BTN_HOME_ID,
+                label: "Ana Sayfa".to_string(),
+                shortcut: "Alt+Home".to_string(),
+                bounds: (0.0, 0.0, 0.0, 0.0),
+                enabled: false,
+                focused: true,
+                selected: false,
+            }],
+            Some(BTN_HOME_ID),
+        ));
+        assert!(!hidden_home.nodes.iter().any(|(id, _)| id.0 == BTN_HOME_ID));
+        assert_eq!(hidden_home.focus, NodeId(TAB_ID_BASE + 7));
+
+        // Disabled Back is emitted as disabled and focus falls back to a focusable emitted node.
+        let disabled_back = build_chrome_a11y_tree_full(&base_state(
+            vec![A11yToolbarButton {
+                id: BTN_BACK_ID,
+                label: "Geri".to_string(),
+                shortcut: "Alt+Left".to_string(),
+                bounds: (8.0, 47.0, 32.0, 32.0),
+                enabled: false,
+                focused: true,
+                selected: false,
+            }],
+            Some(BTN_BACK_ID),
+        ));
+        assert_eq!(disabled_back.focus, NodeId(TAB_ID_BASE + 7));
+    }
+
+    #[test]
+    fn search_bookmark_and_extension_nodes_emit_metadata_and_deduplicate() {
+        use accesskit::{Action, Toggled};
+        let state = ChromeA11yState {
+            snapshot: sample_snapshot(vec![], false),
+            tab_scroll: A11yTabScrollControls::default(),
+            toolbar_controls: vec![
+                A11yToolbarButton {
+                    id: BTN_SEARCH_ACTION_ID,
+                    label: "Ara veya git · Enter".to_string(),
+                    shortcut: "Enter".to_string(),
+                    bounds: (600.0, 47.0, 32.0, 32.0),
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                },
+                A11yToolbarButton {
+                    id: BTN_BOOKMARK_ID,
+                    label: "Yer iminden kaldır · Ctrl+D".to_string(),
+                    shortcut: "Ctrl+D".to_string(),
+                    bounds: (632.0, 47.0, 32.0, 32.0),
+                    enabled: true,
+                    focused: false,
+                    selected: true,
+                },
+                A11yToolbarButton {
+                    id: EXT_ID_BASE,
+                    label: "Uzantı: uBlock Origin".to_string(),
+                    shortcut: String::new(),
+                    bounds: (800.0, 47.0, 32.0, 32.0),
+                    enabled: true,
+                    focused: true,
+                    selected: false,
+                },
+                // Duplicate extension slot and reserved URL_BAR_ID must be filtered out.
+                A11yToolbarButton {
+                    id: EXT_ID_BASE,
+                    label: "Duplicate".to_string(),
+                    shortcut: String::new(),
+                    bounds: (800.0, 47.0, 32.0, 32.0),
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                },
+                A11yToolbarButton {
+                    id: URL_BAR_ID,
+                    label: "Collision".to_string(),
+                    shortcut: String::new(),
+                    bounds: (200.0, 47.0, 32.0, 32.0),
+                    enabled: true,
+                    focused: false,
+                    selected: false,
+                },
+            ],
+            focused_node_id: Some(EXT_ID_BASE),
+        };
+        let tree = build_chrome_a11y_tree_full(&state);
+        let unique: HashSet<NodeId> = tree.nodes.iter().map(|(id, _)| *id).collect();
+        assert_eq!(unique.len(), tree.nodes.len());
+        assert_eq!(tree.focus, NodeId(EXT_ID_BASE));
+
+        let search = &tree
+            .nodes
+            .iter()
+            .find(|(id, _)| id.0 == BTN_SEARCH_ACTION_ID)
+            .unwrap()
+            .1;
+        assert_eq!(search.role(), Role::Button);
+        assert_eq!(search.keyboard_shortcut(), Some("Enter"));
+        assert!(search.supports_action(Action::Click));
+
+        let bm = &tree
+            .nodes
+            .iter()
+            .find(|(id, _)| id.0 == BTN_BOOKMARK_ID)
+            .unwrap()
+            .1;
+        assert_eq!(bm.toggled(), Some(Toggled::True));
+        assert_eq!(bm.keyboard_shortcut(), Some("Ctrl+D"));
+
+        let ext = &tree.nodes.iter().find(|(id, _)| id.0 == EXT_ID_BASE).unwrap().1;
+        assert_eq!(ext.label(), Some("Uzantı: uBlock Origin"));
+        assert!(ext.supports_action(Action::Click));
+        assert!(ext.supports_action(Action::Focus));
+
+        let url = &tree.nodes.iter().find(|(id, _)| id.0 == URL_BAR_ID).unwrap().1;
+        assert_eq!(url.role(), Role::TextInput);
     }
 }

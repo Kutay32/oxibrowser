@@ -88,6 +88,7 @@ pub struct MenuPopupState {
     pub split_view_active: bool,
     pub active_tab_pinned: bool,
     pub active_download_count: usize,
+    pub overflow_quick_actions: Vec<crate::navbar::QuickAction>,
     pub hovered: Option<MenuAction>,
 }
 
@@ -369,6 +370,16 @@ fn draw_row_icon_and_text(
             (ROW_H - 6.0) * scale,
             8.0 * scale,
             palette.popup_hover_bg,
+        );
+        stroke_rounded_rect(
+            pixmap,
+            (PAD_X + 4.0) * scale,
+            (y + 3.0) * scale,
+            (CARD_W - 8.0) * scale,
+            (ROW_H - 6.0) * scale,
+            8.0 * scale,
+            1.5 * scale,
+            palette.url_bar_focus_border,
         );
     }
 
@@ -662,8 +673,24 @@ pub fn draw_popup_menu(
             None
         };
         let dynamic_shortcut;
+        let is_overflow = match action {
+            MenuAction::Downloads => state
+                .overflow_quick_actions
+                .contains(&crate::navbar::QuickAction::Downloads),
+            MenuAction::History => state
+                .overflow_quick_actions
+                .contains(&crate::navbar::QuickAction::History),
+            _ => false,
+        };
         let shown_shortcut = if action == MenuAction::Downloads && state.active_download_count > 0 {
-            dynamic_shortcut = format!("{} aktif", state.active_download_count);
+            dynamic_shortcut = if is_overflow {
+                format!("• {} aktif", state.active_download_count)
+            } else {
+                format!("{} aktif", state.active_download_count)
+            };
+            dynamic_shortcut.as_str()
+        } else if is_overflow && !shortcut.is_empty() {
+            dynamic_shortcut = format!("• {shortcut}");
             dynamic_shortcut.as_str()
         } else {
             shortcut
@@ -780,7 +807,23 @@ pub fn draw_popup_menu(
         (PAD_X, VIEW_ROW_Y, MenuAction::ToggleTheme, theme_icon, theme_label.as_str(), false),
         (PAD_X + snap_w + snap_gap, VIEW_ROW_Y, MenuAction::ToggleVerticalTabs, "view_sidebar", "Dikey sekmeler", state.vertical_tabs),
         (PAD_X, PALETTE_ROW_Y, MenuAction::ToggleSplitView, "splitscreen", "Bölünmüş görünüm", state.split_view_active),
-        (PAD_X + snap_w + snap_gap, PALETTE_ROW_Y, MenuAction::CommandPalette, "bolt", "Komut paleti", false),
+        (
+            PAD_X + snap_w + snap_gap,
+            PALETTE_ROW_Y,
+            MenuAction::CommandPalette,
+            "tab_search",
+            if state
+                .overflow_quick_actions
+                .contains(&crate::navbar::QuickAction::TabSearch)
+            {
+                "• Sekme arama"
+            } else {
+                "Sekme arama"
+            },
+            state
+                .overflow_quick_actions
+                .contains(&crate::navbar::QuickAction::TabSearch),
+        ),
     ];
     for &(sx, sy, action, icon_name, label, active) in quick_rows {
         let hovered = state.hovered == Some(action);
@@ -804,8 +847,10 @@ pub fn draw_popup_menu(
             snap_w * scale,
             SNAP_ROW_H * scale,
             9.0 * scale,
-            1.0 * scale,
-            if hovered || active {
+            if hovered { 1.5 * scale } else { 1.0 * scale },
+            if hovered {
+                palette.url_bar_focus_border
+            } else if active {
                 palette.accent
             } else {
                 palette.popup_border
@@ -867,7 +912,12 @@ pub fn draw_popup_menu(
     let footer_w = CARD_W / 3.0;
     for (i, &(action, icon_name, label)) in FOOTER_ITEMS.iter().enumerate() {
         let fx = PAD_X + i as f32 * footer_w;
-        if state.hovered == Some(action) {
+        let is_hover = state.hovered == Some(action);
+        let is_overflow_settings = action == MenuAction::Settings
+            && state
+                .overflow_quick_actions
+                .contains(&crate::navbar::QuickAction::Settings);
+        if is_hover || is_overflow_settings {
             fill_rounded_rect(
                 pixmap,
                 (fx + 2.0) * scale,
@@ -875,7 +925,25 @@ pub fn draw_popup_menu(
                 (footer_w - 4.0) * scale,
                 (FOOTER_H - 4.0) * scale,
                 8.0 * scale,
-                palette.popup_hover_bg,
+                if is_hover {
+                    palette.popup_hover_bg
+                } else {
+                    palette.accent_soft
+                },
+            );
+            stroke_rounded_rect(
+                pixmap,
+                (fx + 2.0) * scale,
+                (FOOTER_Y + 2.0) * scale,
+                (footer_w - 4.0) * scale,
+                (FOOTER_H - 4.0) * scale,
+                8.0 * scale,
+                if is_hover { 1.5 * scale } else { 1.0 * scale },
+                if is_hover {
+                    palette.url_bar_focus_border
+                } else {
+                    palette.accent
+                },
             );
         }
         let icon_x = fx + 10.0;
@@ -1110,6 +1178,7 @@ mod tests {
             split_view_active: false,
             active_tab_pinned: false,
             active_download_count: 1,
+            overflow_quick_actions: vec![crate::navbar::QuickAction::TabSearch],
             hovered: Some(MenuAction::History),
         };
         let light = crate::theme::ThemePalette::light();
