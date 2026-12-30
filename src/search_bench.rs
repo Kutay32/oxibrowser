@@ -1,0 +1,208 @@
+use crate::browser::{Bookmark, Browser, HistoryEntry, ProfileStore};
+use crate::command_palette::{PaletteCache, PALETTE_MAX_ITEMS};
+use crate::omnibox::{OmniboxCache, OMNIBOX_MAX_ITEMS};
+use serde_json::json;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const QUERIES: [&str; 6] = [
+    "portal",
+    "portal 0978",
+    "İSTANBUL",
+    "Σίσυφος",
+    "tab 009",
+    "qq-no-match",
+];
+const HISTORY_COUNT: usize = 10_000;
+const EXISTING_BOOKMARKS: usize = 5_000;
+const IMPORT_START: usize = 2_500;
+const IMPORT_END: usize = 7_400;
+
+struct FixtureDir(PathBuf);
+
+impl FixtureDir {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("oxi-search-bench-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn browser(&self, file: &str) -> Browser {
+        Browser::with_profile(ProfileStore::load_from_path(self.0.join(file)))
+    }
+}
+
+impl Drop for FixtureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn search_sample(
+    phase: &str,
+    sample: usize,
+    browser: &Browser,
+    omni: &mut OmniboxCache,
+    palette: &mut PaletteCache,
+) {
+    let query = QUERIES[sample % QUERIES.len()];
+    let start = Instant::now();
+    let suggestions = omni.suggest_for_browser(query, browser, OMNIBOX_MAX_ITEMS);
+    let omni_ns = start.elapsed().as_nanos();
+    let start = Instant::now();
+    let commands = palette.filter_for_browser(query, browser, PALETTE_MAX_ITEMS);
+    let palette_ns = start.elapsed().as_nanos();
+    println!("timing,{phase},{sample},omnibox,{omni_ns}");
+    println!("timing,{phase},{sample},palette,{palette_ns}");
+    println!("result,{phase},{sample},{query:?},{suggestions:?},{commands:?}");
+}
+
+fn search_samples(dir: &FixtureDir) {
+    let mut browser = dir.browser("search.json");
+    browser.enable_ui_managed_fast_persist();
+    let tab_urls = [
+        "https://portal-tab.example/alpha",
+        "https://portal-tab.example/beta",
+    ];
+    let mut mutation_tabs = Vec::new();
+    for i in 0..100 {
+        let url = tab_urls.get(i).map_or_else(
+            || format!("https://tabs.example/{i:03}"),
+            |url| (*url).to_owned(),
+        );
+        let id = browser.new_tab(&url);
+        browser.tab_mut(id).unwrap().title = format!("Portal Tab {i:03}");
+        if i < tab_urls.len() {
+            mutation_tabs.push(id);
+        }
+    }
+    browser.profile.data.history = (0..HISTORY_COUNT)
+        .map(|i| HistoryEntry {
+            title: format!(
+                "{} {i:04}",
+                ["Portal", "İstanbul", "Σίσυφος", "Reference"][i % 4]
+            ),
+            url: format!("https://history.example/{i:04}"),
+            visited_at: 1_700_000_000 + i as u64,
+        })
+        .collect();
+    browser.profile.data.bookmarks = (0..2_000)
+        .map(|i| Bookmark {
+            title: format!(
+                "{} {i:04}",
+                ["Portal", "İstanbul", "Σίσυφος", "Reference"][i % 4]
+            ),
+            url: format!("https://bookmarks.example/{i:04}"),
+            created_at: 1_700_000_000 + i as u64,
+        })
+        .collect();
+    browser.profile.flush().unwrap();
+    assert_eq!(browser.tabs.len(), 100);
+
+    for sample in 0..24 {
+        search_sample(
+            "cold",
+            sample,
+            &browser,
+            &mut OmniboxCache::new(),
+            &mut PaletteCache::new(),
+        );
+    }
+    let mut omni = OmniboxCache::new();
+    let mut palette = PaletteCache::new();
+    for query in QUERIES {
+        let _ = omni.suggest_for_browser(query, &browser, OMNIBOX_MAX_ITEMS);
+        let _ = palette.filter_for_browser(query, &browser, PALETTE_MAX_ITEMS);
+    }
+    for sample in 0..60 {
+        search_sample("warm", sample, &browser, &mut omni, &mut palette);
+    }
+    for sample in 0..24 {
+        let revision = browser.history_revision();
+        let i = sample % tab_urls.len();
+        // Reload a tab's existing URL to add a single visit without changing the tab corpus.
+        browser.finish_tab_load(mutation_tabs[i], tab_urls[i]);
+        browser.profile.flush().unwrap();
+        assert_eq!(browser.history_revision(), revision + 1);
+        assert_eq!(browser.profile.data.history.len(), HISTORY_COUNT);
+        assert_eq!(
+            browser.profile.data.history.last().unwrap().url,
+            tab_urls[i]
+        );
+        search_sample("history_change", sample, &browser, &mut omni, &mut palette);
+    }
+}
+
+fn import_samples(dir: &FixtureDir) {
+    let url = |i| format!("https://import.example/{i:04}");
+    let mut children = Vec::new();
+    for i in IMPORT_START..IMPORT_END {
+        children.push(json!({"type": "url", "name": format!("Incoming {i}"), "url": url(i)}));
+        if (i - IMPORT_START) % 49 == 0 {
+            children.push(json!({"type": "url", "name": "Later duplicate", "url": url(i)}));
+        }
+    }
+    assert_eq!(children.len(), 5_000);
+    let input =
+        json!({"roots": {"bookmark_bar": {"type": "folder", "children": children}}}).to_string();
+    let existing: Vec<_> = (0..EXISTING_BOOKMARKS)
+        .map(|i| Bookmark {
+            title: format!("Existing {i}"),
+            url: url(i),
+            created_at: 123,
+        })
+        .collect();
+    let added = IMPORT_END - EXISTING_BOOKMARKS;
+    let expected: Vec<_> = (0..IMPORT_END)
+        .map(|i| {
+            let title = if i < EXISTING_BOOKMARKS {
+                format!("Existing {i}")
+            } else {
+                format!("Incoming {i}")
+            };
+            (title, url(i))
+        })
+        .collect();
+
+    for sample in 0..12 {
+        let mut browser = dir.browser(&format!("import-{sample}.json"));
+        browser.profile.data.bookmarks = existing.clone();
+        browser.profile.save().unwrap();
+        let start = Instant::now();
+        let counts = browser
+            .import_bookmarks_from_chrome_json_with_stats(&input)
+            .unwrap();
+        let elapsed_ns = start.elapsed().as_nanos();
+        assert_eq!(counts, (added, 5_000 - added));
+        assert_eq!(browser.profile.data.bookmarks.len(), expected.len());
+        assert!(browser
+            .profile
+            .data
+            .bookmarks
+            .iter()
+            .zip(&expected)
+            .all(|(actual, (title, url))| { &actual.title == title && &actual.url == url }));
+        assert_eq!(
+            std::fs::read(&browser.profile.path).unwrap(),
+            serde_json::to_vec_pretty(&browser.profile.data).unwrap()
+        );
+        println!("timing,import,{sample},chrome_json,{elapsed_ns}");
+        if sample == 0 {
+            // The complete ordered contents were checked above. Wall-clock creation times vary.
+            println!("result,import,{counts:?},{expected:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "local search and Chrome JSON import timing"]
+fn benchmark_search_and_import() {
+    let dir = FixtureDir::new();
+    search_samples(&dir);
+    import_samples(&dir);
+}

@@ -3,6 +3,7 @@
 use crate::browser::{Bookmark, HistoryEntry};
 use crate::render::fill_rounded_rect;
 use crate::types::{Color, TextAlign};
+use std::collections::VecDeque;
 use tiny_skia::Pixmap;
 
 pub const OMNIBOX_ROW_HEIGHT: f32 = 28.0;
@@ -189,6 +190,18 @@ const fn build_byte_mask_lut() -> [u64; 256] {
 
 const BYTE_MASK_LUT: [u64; 256] = build_byte_mask_lut();
 
+const fn build_ascii_ci_byte_mask_lut() -> [u64; 256] {
+    let mut lut = build_byte_mask_lut();
+    let mut b = b'A' as usize;
+    while b <= b'Z' as usize {
+        lut[b] = lut[b + 32];
+        b += 1;
+    }
+    lut
+}
+
+pub(crate) const ASCII_CI_BYTE_MASK_LUT: [u64; 256] = build_ascii_ci_byte_mask_lut();
+
 #[inline]
 pub(crate) fn byte_mask(bytes: &[u8]) -> u64 {
     let mut mask = 0u64;
@@ -207,12 +220,9 @@ fn contains_fast(haystack: &str, needle: &str, needle_bytes: &[u8]) -> bool {
     }
 }
 
-fn lowercase_append_std(s: &str, out: &mut String) -> (usize, usize) {
+fn lowercase_and_mask_append_std_unicode(s: &str, out: &mut String) -> (usize, usize, u64) {
     let start = out.len();
-    if s.is_ascii() {
-        out.push_str(s);
-        out[start..].make_ascii_lowercase();
-    } else if s.contains('Σ') {
+    if s.contains('Σ') {
         out.push_str(&s.to_lowercase());
     } else {
         out.reserve(s.len());
@@ -226,7 +236,30 @@ fn lowercase_append_std(s: &str, out: &mut String) -> (usize, usize) {
             }
         }
     }
-    (start, out.len())
+    let end = out.len();
+    let mask = byte_mask(&out.as_bytes()[start..end]);
+    (start, end, mask)
+}
+
+fn lowercase_and_mask_append_std(s: &str, out: &mut String) -> (usize, usize, u64) {
+    let bytes = s.as_bytes();
+    let mut mask = 0u64;
+    let mut non_ascii = 0u8;
+    let mut has_upper = false;
+    for &b in bytes {
+        non_ascii |= b;
+        has_upper |= b.wrapping_sub(b'A') < 26;
+        mask |= ASCII_CI_BYTE_MASK_LUT[b as usize];
+    }
+    if non_ascii >= 0x80 {
+        return lowercase_and_mask_append_std_unicode(s, out);
+    }
+    let start = out.len();
+    out.push_str(s);
+    if has_upper {
+        out[start..].make_ascii_lowercase();
+    }
+    (start, out.len(), mask)
 }
 
 fn lowercase_query_std(query: &str, out: &mut String) {
@@ -245,13 +278,12 @@ fn lowercase_query_std(query: &str, out: &mut String) {
 
 #[derive(Debug, Clone, Copy)]
 struct OmniboxEntry {
-    source_idx: usize,
+    title_mask: u64,
+    url_mask: u64,
     title_start: usize,
     title_len: usize,
     url_start: usize,
     url_len: usize,
-    title_mask: u64,
-    url_mask: u64,
 }
 
 #[inline]
@@ -266,7 +298,8 @@ fn score_indexed_pair(
 ) -> u16 {
     let mut url_score = 0u16;
     if url_may {
-        let url_lc = &arena[entry.url_start..entry.url_start + entry.url_len];
+        let url_start = entry.url_start;
+        let url_lc = &arena[url_start..url_start + entry.url_len];
         if url_lc.starts_with(q) {
             return 100;
         }
@@ -275,7 +308,8 @@ fn score_indexed_pair(
         }
     }
     if title_may {
-        let title_lc = &arena[entry.title_start..entry.title_start + entry.title_len];
+        let title_start = entry.title_start;
+        let title_lc = &arena[title_start..title_start + entry.title_len];
         if title_lc.starts_with(q) {
             return 100;
         }
@@ -295,126 +329,260 @@ fn history_recency_bonus(idx: usize, hist_len: usize) -> u16 {
     }
 }
 
-/// Yer imleri ve geçmiş için bitişik ön-küçültülmüş arena ve bitmask tabanlı düşük maliyetli dizin.
-#[derive(Debug, Clone, Default)]
-struct OmniboxIndex {
-    arena: String,
-    bookmarks: Vec<OmniboxEntry>,
-    history: Vec<OmniboxEntry>,
-    history_bucket_ranges: [(usize, usize); 16],
+#[inline]
+fn push_entry(arena: &mut String, title: &str, url: &str) -> OmniboxEntry {
+    let (url_start, url_end, url_mask) = lowercase_and_mask_append_std(url, arena);
+    let (title_start, title_end, title_mask) = if title == url {
+        (url_start, url_end, url_mask)
+    } else {
+        lowercase_and_mask_append_std(title, arena)
+    };
+    OmniboxEntry {
+        title_mask,
+        url_mask,
+        title_start,
+        title_len: title_end - title_start,
+        url_start,
+        url_len: url_end - url_start,
+    }
 }
 
-impl OmniboxIndex {
-    fn build(bookmarks: &[Bookmark], history: &[HistoryEntry]) -> Self {
-        let arena_cap = bookmarks
-            .len()
-            .saturating_add(history.len())
-            .saturating_mul(96);
-        let mut arena = String::with_capacity(arena_cap);
-        let mut bm_entries = Vec::with_capacity(bookmarks.len());
-        for (idx, bm) in bookmarks.iter().enumerate() {
-            let (url_start, url_end) = lowercase_append_std(&bm.url, &mut arena);
-            let url_mask = byte_mask(&arena.as_bytes()[url_start..url_end]);
-            let (title_start, title_end, title_mask) = if bm.title == bm.url {
-                (url_start, url_end, url_mask)
-            } else {
-                let (ts, te) = lowercase_append_std(&bm.title, &mut arena);
-                let tm = byte_mask(&arena.as_bytes()[ts..te]);
-                (ts, te, tm)
-            };
-            bm_entries.push(OmniboxEntry {
-                source_idx: idx,
-                title_start,
-                title_len: title_end - title_start,
-                url_start,
-                url_len: url_end - url_start,
-                title_mask,
-                url_mask,
-            });
-        }
+#[inline]
+fn entry_owned_bytes(entry: &OmniboxEntry) -> usize {
+    if entry.title_start == entry.url_start && entry.url_len > 0 {
+        entry.url_len
+    } else {
+        entry.url_len.saturating_add(entry.title_len)
+    }
+}
 
-        let hist_len = history.len();
-        let mut hist_entries = Vec::with_capacity(hist_len);
-        let mut history_bucket_ranges = [(0usize, 0usize); 16];
-        for (idx, entry) in history.iter().enumerate() {
-            let (url_start, url_end) = lowercase_append_std(&entry.url, &mut arena);
-            let url_mask = byte_mask(&arena.as_bytes()[url_start..url_end]);
-            let (title_start, title_end, title_mask) = if entry.title == entry.url {
-                (url_start, url_end, url_mask)
+fn compute_history_bucket_ranges(hist_len: usize) -> [(usize, usize); 16] {
+    let mut ranges = [(0usize, 0usize); 16];
+    if hist_len == 0 {
+        return ranges;
+    }
+    let mut cursor = 0usize;
+    for (bonus, range) in ranges.iter_mut().enumerate() {
+        let b = bonus as u16;
+        if cursor >= hist_len || history_recency_bonus(cursor, hist_len) > b {
+            continue;
+        }
+        let mut lo = cursor;
+        let mut hi = hist_len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if history_recency_bonus(mid, hist_len) <= b {
+                lo = mid + 1;
             } else {
-                let (ts, te) = lowercase_append_std(&entry.title, &mut arena);
-                let tm = byte_mask(&arena.as_bytes()[ts..te]);
-                (ts, te, tm)
-            };
-            hist_entries.push(OmniboxEntry {
-                source_idx: idx,
-                title_start,
-                title_len: title_end - title_start,
-                url_start,
-                url_len: url_end - url_start,
-                title_mask,
-                url_mask,
-            });
-            let bonus = history_recency_bonus(idx, hist_len).min(15) as usize;
-            let range = &mut history_bucket_ranges[bonus];
-            if range.0 == range.1 {
-                range.0 = idx;
+                hi = mid;
             }
-            range.1 = idx + 1;
         }
+        if lo > cursor {
+            *range = (cursor, lo);
+            cursor = lo;
+        }
+    }
+    ranges
+}
 
-        Self {
-            arena,
-            bookmarks: bm_entries,
-            history: hist_entries,
-            history_bucket_ranges,
+/// Yer imleri için bitişik ön-küçültülmüş arena ve bitmask tabanlı dizin.
+#[derive(Debug, Clone, Default)]
+struct OmniboxBookmarkIndex {
+    arena: String,
+    entries: Vec<OmniboxEntry>,
+    pair_masks: Vec<u64>,
+    all_mask: u64,
+}
+
+impl OmniboxBookmarkIndex {
+    fn rebuild_into(&mut self, bookmarks: &[Bookmark]) {
+        self.arena.clear();
+        self.entries.clear();
+        self.pair_masks.clear();
+        self.arena.reserve(bookmarks.len().saturating_mul(96));
+        self.entries.reserve(bookmarks.len());
+        self.pair_masks.reserve(bookmarks.len());
+        let mut all_mask = 0u64;
+        for bm in bookmarks {
+            let entry = push_entry(&mut self.arena, &bm.title, &bm.url);
+            let pm = entry.title_mask | entry.url_mask;
+            all_mask |= pm;
+            self.entries.push(entry);
+            self.pair_masks.push(pm);
+        }
+        self.all_mask = all_mask;
+    }
+}
+
+/// Geçmiş için artımlı ekleme/rollover destekli bitişik arena ve bitmask tabanlı dizin.
+#[derive(Debug, Clone, Default)]
+struct OmniboxHistoryIndex {
+    arena: String,
+    entries: VecDeque<OmniboxEntry>,
+    pair_masks: VecDeque<u64>,
+    bucket_ranges: [(usize, usize); 16],
+    bucket_masks: [u64; 16],
+    all_mask: u64,
+    arena_dead_bytes: usize,
+}
+
+impl OmniboxHistoryIndex {
+    fn rebuild_into(&mut self, history: &[HistoryEntry]) {
+        self.arena.clear();
+        self.entries.clear();
+        self.pair_masks.clear();
+        self.arena_dead_bytes = 0;
+        let hist_len = history.len();
+        self.arena.reserve(hist_len.saturating_mul(96));
+        self.entries.reserve(hist_len);
+        self.pair_masks.reserve(hist_len);
+        self.bucket_ranges = compute_history_bucket_ranges(hist_len);
+        let mut all_mask = 0u64;
+        let mut bucket_masks = [0u64; 16];
+        let mut bonus = 0usize;
+        for (idx, entry) in history.iter().enumerate() {
+            while bonus < 16 && idx >= self.bucket_ranges[bonus].1 {
+                bonus += 1;
+            }
+            let indexed = push_entry(&mut self.arena, &entry.title, &entry.url);
+            let pm = indexed.title_mask | indexed.url_mask;
+            all_mask |= pm;
+            if bonus < 16 {
+                bucket_masks[bonus] |= pm;
+            }
+            self.entries.push_back(indexed);
+            self.pair_masks.push_back(pm);
+        }
+        self.all_mask = all_mask;
+        self.bucket_masks = bucket_masks;
+    }
+
+    fn apply_single_append(&mut self, history: &[HistoryEntry], evicted: usize) -> bool {
+        if evicted > 1
+            || self.entries.len() != self.pair_masks.len()
+            || self
+                .entries
+                .len()
+                .saturating_sub(evicted)
+                .saturating_add(1)
+                != history.len()
+        {
+            return false;
+        }
+        let Some(last) = history.last() else {
+            return false;
+        };
+        if evicted == 1 {
+            let Some(old) = self.entries.front() else {
+                return false;
+            };
+            let next_dead = self.arena_dead_bytes.saturating_add(entry_owned_bytes(old));
+            if next_dead > self.arena.len() / 2 && next_dead > 64 * 1024 {
+                return false;
+            }
+            self.arena_dead_bytes = next_dead;
+        }
+        let new_entry = push_entry(&mut self.arena, &last.title, &last.url);
+        let new_pm = new_entry.title_mask | new_entry.url_mask;
+        self.all_mask |= new_pm;
+        if evicted == 1 {
+            // After a one-row shift each bucket receives only the previous
+            // bucket's next row. Stale bits can cause extra scans, never misses.
+            let hist_len = history.len();
+            for (bonus, &(start, end)) in self.bucket_ranges.iter().enumerate() {
+                if start == end {
+                    continue;
+                }
+                if end < hist_len {
+                    self.bucket_masks[bonus] |= self.pair_masks[end];
+                } else {
+                    self.bucket_masks[bonus] |= new_pm;
+                }
+            }
+            self.entries.pop_front();
+            self.pair_masks.pop_front();
+        } else {
+            self.bucket_ranges = compute_history_bucket_ranges(history.len());
+            // Growth moves all the boundaries. Use a conservative mask until rebuild.
+            self.bucket_masks = [self.all_mask; 16];
+        }
+        self.entries.push_back(new_entry);
+        self.pair_masks.push_back(new_pm);
+        true
+    }
+}
+
+fn suggest_lowered<'a>(
+    bookmark_index: &OmniboxBookmarkIndex,
+    history_index: &OmniboxHistoryIndex,
+    q: &str,
+    bookmarks: &'a [Bookmark],
+    history: &'a [HistoryEntry],
+    max_items: usize,
+) -> Vec<OmniboxSuggestion> {
+    if q.is_empty() || max_items == 0 {
+        return Vec::new();
+    }
+    let q_bytes = q.as_bytes();
+    let q_len = q.len();
+    let q_mask = byte_mask(q_bytes);
+    let mut top: Vec<CandidateRef<'a>> = Vec::with_capacity(max_items);
+
+    if (bookmark_index.all_mask & q_mask) == q_mask {
+        let bm_arena = bookmark_index.arena.as_str();
+        let bm_masks = bookmark_index.pair_masks.as_slice();
+        let bm_entries = bookmark_index.entries.as_slice();
+        let bm_len = bm_masks.len().min(bm_entries.len()).min(bookmarks.len());
+        let mut idx = 0usize;
+        for &pm in &bm_masks[..bm_len] {
+            if (pm & q_mask) == q_mask {
+                let entry = &bm_entries[idx];
+                let url_may =
+                    entry.url_len >= q_len && (entry.url_mask & q_mask) == q_mask;
+                let title_may =
+                    entry.title_len >= q_len && (entry.title_mask & q_mask) == q_mask;
+                if url_may || title_may {
+                    let bm = &bookmarks[idx];
+                    if can_enter_top(&top, max_items, 125, bm.url.as_str()) {
+                        let prefix_only = !can_enter_top(&top, max_items, 85, bm.url.as_str());
+                        let base = score_indexed_pair(
+                            bm_arena,
+                            entry,
+                            q,
+                            q_bytes,
+                            url_may,
+                            title_may,
+                            prefix_only,
+                        );
+                        if base > 0 {
+                            insert_top(
+                                &mut top,
+                                max_items,
+                                CandidateRef {
+                                    title: &bm.title,
+                                    url: &bm.url,
+                                    kind: SuggestionKind::Bookmark,
+                                    score: base.saturating_add(25),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            idx += 1;
         }
     }
 
-    fn suggest_lowered<'a>(
-        &self,
-        q: &str,
-        bookmarks: &'a [Bookmark],
-        history: &'a [HistoryEntry],
-        max_items: usize,
-    ) -> Vec<OmniboxSuggestion> {
-        if q.is_empty() || max_items == 0 {
-            return Vec::new();
-        }
-        let q_bytes = q.as_bytes();
-        let q_len = q.len();
-        let q_mask = byte_mask(q_bytes);
-        let arena = self.arena.as_str();
-        let mut top: Vec<CandidateRef<'a>> = Vec::with_capacity(max_items);
+    if (history_index.all_mask & q_mask) == q_mask {
+        let (mask_s1, mask_s2) = history_index.pair_masks.as_slices();
+        let mask_s1_len = mask_s1.len();
+        let hist_arena = history_index.arena.as_str();
 
-        for entry in &self.bookmarks {
-            let url_may = entry.url_len >= q_len && (entry.url_mask & q_mask) == q_mask;
-            let title_may = entry.title_len >= q_len && (entry.title_mask & q_mask) == q_mask;
-            if !url_may && !title_may {
+        'buckets: for bonus in (0u16..=15).rev() {
+            if (history_index.bucket_masks[bonus as usize] & q_mask) != q_mask {
                 continue;
             }
-            let bm = &bookmarks[entry.source_idx];
-            if !can_enter_top(&top, max_items, 125, bm.url.as_str()) {
-                continue;
-            }
-            let prefix_only = !can_enter_top(&top, max_items, 85, bm.url.as_str());
-            let base = score_indexed_pair(arena, entry, q, q_bytes, url_may, title_may, prefix_only);
-            if base > 0 {
-                insert_top(
-                    &mut top,
-                    max_items,
-                    CandidateRef {
-                        title: &bm.title,
-                        url: &bm.url,
-                        kind: SuggestionKind::Bookmark,
-                        score: base.saturating_add(25),
-                    },
-                );
-            }
-        }
-
-        for bonus in (0u16..=15).rev() {
-            let (start, end) = self.history_bucket_ranges[bonus as usize];
+            let (start, end) = history_index.bucket_ranges[bonus as usize];
             if start == end {
                 continue;
             }
@@ -423,50 +591,81 @@ impl OmniboxIndex {
                 break;
             }
             let sub_score = 60u16.saturating_add(bonus);
-            for entry in &self.history[start..end] {
-                let url_may = entry.url_len >= q_len && (entry.url_mask & q_mask) == q_mask;
-                let title_may = entry.title_len >= q_len && (entry.title_mask & q_mask) == q_mask;
-                if !url_may && !title_may {
-                    continue;
-                }
-                let prefix_only = if top.len() < max_items {
-                    false
-                } else if let Some(worst) = top.last() {
-                    if worst.score > max_score {
-                        break;
-                    }
-                    if worst.score == max_score
-                        && history[entry.source_idx].url.as_str() >= worst.url
-                    {
+            // The ring may wrap inside a bucket. Keep a single logical index
+            // across both slices and touch full entries only for mask hits.
+            let mut next_idx = start;
+            for masks in [
+                &mask_s1[start.min(mask_s1_len)..end.min(mask_s1_len)],
+                &mask_s2[start.saturating_sub(mask_s1_len)..end.saturating_sub(mask_s1_len)],
+            ] {
+                for &mask in masks {
+                    let hist_idx = next_idx;
+                    next_idx += 1;
+                    if mask & q_mask != q_mask {
                         continue;
                     }
-                    worst.score > sub_score
-                        || (worst.score == sub_score
-                            && history[entry.source_idx].url.as_str() >= worst.url)
-                } else {
-                    false
-                };
-                let base =
-                    score_indexed_pair(arena, entry, q, q_bytes, url_may, title_may, prefix_only);
-                if base > 0 {
-                    let h = &history[entry.source_idx];
-                    insert_top(
-                        &mut top,
-                        max_items,
-                        CandidateRef {
-                            title: &h.title,
-                            url: &h.url,
-                            kind: SuggestionKind::History,
-                            score: base.saturating_add(bonus),
-                        },
-                    );
+                    let entry = &history_index.entries[hist_idx];
+                    let url_may = entry.url_len >= q_len && (entry.url_mask & q_mask) == q_mask;
+                    let title_may = entry.title_len >= q_len && (entry.title_mask & q_mask) == q_mask;
+                    if !url_may && !title_may {
+                        continue;
+                    }
+                    let prefix_only = if top.len() < max_items {
+                        false
+                    } else if let Some(worst) = top.last() {
+                        if worst.score > max_score {
+                            break 'buckets;
+                        }
+                        let candidate_url = history[hist_idx].url.as_str();
+                        if worst.score == max_score && candidate_url >= worst.url {
+                            continue;
+                        }
+                        worst.score > sub_score || (worst.score == sub_score && candidate_url >= worst.url)
+                    } else {
+                        false
+                    };
+                    let base = score_indexed_pair(hist_arena, entry, q, q_bytes, url_may, title_may, prefix_only);
+                    if base > 0 {
+                        let h = &history[hist_idx];
+                        insert_top(
+                            &mut top,
+                            max_items,
+                            CandidateRef {
+                                title: &h.title,
+                                url: &h.url,
+                                kind: SuggestionKind::History,
+                                score: base.saturating_add(bonus),
+                            },
+                        );
+                    }
                 }
             }
         }
+    }
 
-        if top.len() < max_items || top.last().is_none_or(|w| w.score <= 100) {
-            let mut scratch = String::new();
-            for &(title, url) in USER_PAGES {
+    if top.len() < max_items || top.last().is_none_or(|w| w.score <= 100) {
+        let mut scratch = String::new();
+        for &(title, url) in USER_PAGES {
+            if !can_enter_top(&top, max_items, 100, url) {
+                continue;
+            }
+            let base = score_pair(title, url, q, &mut scratch);
+            if base > 0 {
+                insert_top(
+                    &mut top,
+                    max_items,
+                    CandidateRef {
+                        title,
+                        url,
+                        kind: SuggestionKind::InternalPage,
+                        score: base,
+                    },
+                );
+            }
+        }
+
+        if q.starts_with("about:") {
+            for &(title, url) in ADVANCED_PAGES {
                 if !can_enter_top(&top, max_items, 100, url) {
                     continue;
                 }
@@ -484,38 +683,17 @@ impl OmniboxIndex {
                     );
                 }
             }
-
-            if q.starts_with("about:") {
-                for &(title, url) in ADVANCED_PAGES {
-                    if !can_enter_top(&top, max_items, 100, url) {
-                        continue;
-                    }
-                    let base = score_pair(title, url, q, &mut scratch);
-                    if base > 0 {
-                        insert_top(
-                            &mut top,
-                            max_items,
-                            CandidateRef {
-                                title,
-                                url,
-                                kind: SuggestionKind::InternalPage,
-                                score: base,
-                            },
-                        );
-                    }
-                }
-            }
         }
-
-        top.into_iter()
-            .map(|item| OmniboxSuggestion {
-                title: item.title.to_string(),
-                url: item.url.to_string(),
-                kind: item.kind,
-                score: item.score,
-            })
-            .collect()
     }
+
+    top.into_iter()
+        .map(|item| OmniboxSuggestion {
+            title: item.title.to_string(),
+            url: item.url.to_string(),
+            kind: item.kind,
+            score: item.score,
+        })
+        .collect()
 }
 
 /// Revizyon takipli, yeniden kullanılabilir Omnibox öneri önbelleği (gerçek UI yolu).
@@ -525,7 +703,10 @@ impl OmniboxIndex {
 /// dış çağrılar `suggest` referans API'sini kullanmalıdır.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OmniboxCache {
-    index: Option<OmniboxIndex>,
+    bookmark_index: OmniboxBookmarkIndex,
+    history_index: OmniboxHistoryIndex,
+    has_bookmarks: bool,
+    has_history: bool,
     browser_id: Option<u64>,
     bookmarks_rev: u64,
     history_rev: u64,
@@ -534,6 +715,12 @@ pub(crate) struct OmniboxCache {
     query_buf: String,
     #[cfg(test)]
     build_count: u64,
+    #[cfg(test)]
+    bookmark_build_count: u64,
+    #[cfg(test)]
+    history_build_count: u64,
+    #[cfg(test)]
+    history_incremental_count: u64,
 }
 
 impl OmniboxCache {
@@ -546,6 +733,22 @@ impl OmniboxCache {
         self.build_count
     }
 
+    #[cfg(test)]
+    pub(crate) fn bookmark_build_count(&self) -> u64 {
+        self.bookmark_build_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_build_count(&self) -> u64 {
+        self.history_build_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_incremental_count(&self) -> u64 {
+        self.history_incremental_count
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn suggest_inner(
         &mut self,
         query: &str,
@@ -554,6 +757,7 @@ impl OmniboxCache {
         bookmarks_rev: u64,
         history: &[HistoryEntry],
         history_rev: u64,
+        last_history_append: Option<(u64, usize)>,
         limit: usize,
     ) -> Vec<OmniboxSuggestion> {
         let max_items = limit.min(OMNIBOX_MAX_ITEMS);
@@ -564,28 +768,69 @@ impl OmniboxCache {
         if self.query_buf.is_empty() {
             return Vec::new();
         }
-        let needs_rebuild = self.index.is_none()
-            || self.browser_id != owner_id
+        let owner_changed = self.browser_id != owner_id;
+        let bm_rebuild = owner_changed
+            || !self.has_bookmarks
             || self.bookmarks_rev != bookmarks_rev
+            || self.bookmarks_len != bookmarks.len();
+        let hist_changed = owner_changed
+            || !self.has_history
             || self.history_rev != history_rev
-            || self.bookmarks_len != bookmarks.len()
             || self.history_len != history.len();
-        if needs_rebuild {
-            self.index = Some(OmniboxIndex::build(bookmarks, history));
-            self.browser_id = owner_id;
+
+        if bm_rebuild {
+            self.bookmark_index.rebuild_into(bookmarks);
+            self.has_bookmarks = true;
             self.bookmarks_rev = bookmarks_rev;
-            self.history_rev = history_rev;
             self.bookmarks_len = bookmarks.len();
-            self.history_len = history.len();
             #[cfg(test)]
             {
-                self.build_count = self.build_count.saturating_add(1);
+                self.bookmark_build_count = self.bookmark_build_count.saturating_add(1);
             }
         }
-        let Some(ref index) = self.index else {
-            return Vec::new();
-        };
-        index.suggest_lowered(&self.query_buf, bookmarks, history, max_items)
+        if hist_changed {
+            let can_incremental = !owner_changed
+                && self.has_history
+                && self.history_rev.wrapping_add(1) == history_rev
+                && matches!(last_history_append, Some((rev, _)) if rev == history_rev);
+            let applied_inc = if can_incremental {
+                let evicted = last_history_append.map_or(0, |(_, e)| e);
+                self.history_index.apply_single_append(history, evicted)
+            } else {
+                false
+            };
+            if applied_inc {
+                #[cfg(test)]
+                {
+                    self.history_incremental_count =
+                        self.history_incremental_count.saturating_add(1);
+                }
+            } else {
+                self.history_index.rebuild_into(history);
+                #[cfg(test)]
+                {
+                    self.history_build_count = self.history_build_count.saturating_add(1);
+                }
+            }
+            self.has_history = true;
+            self.history_rev = history_rev;
+            self.history_len = history.len();
+        }
+        if owner_changed {
+            self.browser_id = owner_id;
+        }
+        #[cfg(test)]
+        if bm_rebuild || hist_changed {
+            self.build_count = self.build_count.saturating_add(1);
+        }
+        suggest_lowered(
+            &self.bookmark_index,
+            &self.history_index,
+            &self.query_buf,
+            bookmarks,
+            history,
+            max_items,
+        )
     }
 
     pub(crate) fn suggest_for_browser(
@@ -602,6 +847,7 @@ impl OmniboxCache {
             bookmarks_rev,
             &browser.profile.data.history,
             history_rev,
+            browser.last_history_append(),
             limit,
         )
     }
@@ -616,7 +862,16 @@ impl OmniboxCache {
         history_rev: u64,
         limit: usize,
     ) -> Vec<OmniboxSuggestion> {
-        self.suggest_inner(query, None, bookmarks, bookmarks_rev, history, history_rev, limit)
+        self.suggest_inner(
+            query,
+            None,
+            bookmarks,
+            bookmarks_rev,
+            history,
+            history_rev,
+            None,
+            limit,
+        )
     }
 }
 
@@ -1234,5 +1489,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lowercase_and_mask_fast_path_and_bucket_ranges_match_reference() {
+        for sample in [
+            "",
+            "https://example.com/path?a=1",
+            "HTTPS://EXAMPLE.COM/Index?Q=Value",
+            "İstanbul Işık",
+            "Yunan ΑΒΣ αβς Σ",
+            "ŞĞÜÖÇıİ",
+            "a\x7f\n\tZ",
+        ] {
+            let mut out = String::from("pfx:");
+            let (start, end, mask) = lowercase_and_mask_append_std(sample, &mut out);
+            let expected = sample.to_lowercase();
+            assert_eq!(&out[start..end], expected.as_str(), "sample={sample:?}");
+            assert_eq!(mask, byte_mask(expected.as_bytes()), "mask sample={sample:?}");
+        }
+
+        for hist_len in [0usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 100, 10_000] {
+            let mut expected = [(0usize, 0usize); 16];
+            for idx in 0..hist_len {
+                let bonus = history_recency_bonus(idx, hist_len).min(15) as usize;
+                let range = &mut expected[bonus];
+                if range.0 == range.1 {
+                    range.0 = idx;
+                }
+                range.1 = idx + 1;
+            }
+            assert_eq!(
+                compute_history_bucket_ranges(hist_len),
+                expected,
+                "hist_len={hist_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_history_compacts_and_rebuilds_after_missed_revisions() {
+        // A small synthetic window exercises both slices of the ring many times.
+        let mut history: Vec<_> = (0..64)
+            .map(|i| hist("Σίσυφος", &format!("https://test/{i}"), i))
+            .collect();
+        history[0].url.clear();
+        history[0].title = "İ".repeat(40_000);
+        let mut cache = OmniboxCache::new();
+        for rev in 0..90 {
+            if rev > 0 {
+                history.remove(0);
+                let url = format!("https://test/{}", 63 + rev);
+                history.push(hist(&url, &url, rev));
+            }
+            if rev == 42 {
+                continue; // Two visits between queries invalidate the single-append hint.
+            }
+            for query in ["test/", "σί", "test/5"] {
+                assert_eq!(
+                    cache.suggest_inner(query, Some(1), &[], 0, &history, rev, Some((rev, 1)), 5),
+                    suggest(query, &[], &history, 5),
+                    "query={query} revision={rev}"
+                );
+            }
+            if rev == 1 {
+                assert_eq!(cache.history_index.arena_dead_bytes, 0);
+                assert!(cache.history_index.arena.len() < 4096);
+            }
+        }
+        // Initial build, compaction of the large first entry, then a revision gap.
+        assert_eq!(cache.history_build_count(), 3);
+        assert_eq!(cache.bookmark_build_count(), 1);
+    }
+
+    #[test]
+    fn omnibox_cache_splits_bookmark_history_and_isolates_profiles() {
+        use crate::browser::{Browser, ProfileStore};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-omni-split-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bookmarks = vec![bm("Rust Kitap", "https://doc.rust-lang.org/")];
+        let mut history = vec![hist("İlk", "https://first.example/", 1)];
+        let mut cache = OmniboxCache::new();
+        assert_eq!(cache.suggest_with_revision("rust", &bookmarks, 0, &history, 0, 5).len(), 1);
+        assert_eq!(cache.bookmark_build_count(), 1);
+        assert_eq!(cache.history_build_count(), 1);
+
+        // Yalnızca geçmiş değiştiğinde yer imi indeksini yeniden kurmamalı.
+        history.push(hist("İkinci", "https://second.example/", 2));
+        let res = cache.suggest_with_revision("second", &bookmarks, 0, &history, 1, 5);
+        assert_eq!(res.len(), 1);
+        assert_eq!(cache.bookmark_build_count(), 1);
+        assert_eq!(cache.history_build_count(), 2);
+
+        // Yalnızca yer imleri değiştiğinde geçmiş indeksini yeniden kurmamalı.
+        let mut bookmarks2 = bookmarks.clone();
+        bookmarks2[0] = bm("Yeni Kitap", "https://new-book.example/");
+        let res_bm = cache.suggest_with_revision("new-book", &bookmarks2, 1, &history, 1, 5);
+        assert_eq!(res_bm.len(), 1);
+        assert_eq!(cache.bookmark_build_count(), 2);
+        assert_eq!(cache.history_build_count(), 2);
+
+        // Aynı revizyon ve uzunlukta farklı Browser profilleri birbirine sızmamalı.
+        let mut b1 = Browser::with_profile(ProfileStore::load_from_path(dir.join("p1.json")));
+        let mut b2 = Browser::with_profile(ProfileStore::load_from_path(dir.join("p2.json")));
+        b1.profile.data.bookmarks.push(bm("Profil Bir", "https://one.example/"));
+        b1.profile.data.history.push(hist("Geçmiş Bir", "https://h1.example/", 1));
+        b2.profile.data.bookmarks.push(bm("Profil İki", "https://two.example/"));
+        b2.profile.data.history.push(hist("Geçmiş İki", "https://h2.example/", 1));
+        assert_eq!(b1.search_data_revision(), b2.search_data_revision());
+
+        assert!(cache.suggest_for_browser("one.example", &b1, 5).iter().any(|s| s.url == "https://one.example/"));
+        let bm_before = cache.bookmark_build_count();
+        let h_before = cache.history_build_count();
+        assert!(cache.suggest_for_browser("one.example", &b2, 5).is_empty());
+        assert!(cache.suggest_for_browser("two.example", &b2, 5).iter().any(|s| s.url == "https://two.example/"));
+        assert!(cache.suggest_for_browser("h2.example", &b2, 5).iter().any(|s| s.url == "https://h2.example/"));
+        assert_eq!(cache.bookmark_build_count(), bm_before + 1);
+        assert_eq!(cache.history_build_count(), h_before + 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
