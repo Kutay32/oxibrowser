@@ -204,6 +204,8 @@ pub struct BrowserSettings {
     pub theme_mode: crate::theme::ThemeMode,
     #[serde(default)]
     pub vertical_tabs: bool,
+    #[serde(default)]
+    pub toolbar_pins: crate::navbar::ToolbarPins,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shield_enabled: Option<bool>,
     #[serde(default)]
@@ -233,6 +235,7 @@ impl Default for BrowserSettings {
             site_permissions: HashMap::new(),
             theme_mode: crate::theme::ThemeMode::System,
             vertical_tabs: false,
+            toolbar_pins: crate::navbar::ToolbarPins::default(),
             shield_enabled: None,
             shield_https_only: false,
         }
@@ -1973,6 +1976,54 @@ impl Browser {
         next
     }
 
+    pub fn toggle_toolbar_pin(&mut self, action: crate::navbar::QuickAction) -> bool {
+        let next = self.profile.data.settings.toolbar_pins.toggle(action);
+        self.profile.save_background();
+        self.status_message = if next {
+            format!("{} araç çubuğuna sabitlendi.", action.label_tr())
+        } else {
+            format!("{} araç çubuğundan gizlendi.", action.label_tr())
+        };
+        next
+    }
+
+    pub fn set_toolbar_pin(&mut self, action: crate::navbar::QuickAction, pinned: bool) {
+        self.profile.data.settings.toolbar_pins.set_pinned(action, pinned);
+        self.profile.save_background();
+        self.status_message = if pinned {
+            format!("{} araç çubuğuna sabitlendi.", action.label_tr())
+        } else {
+            format!("{} araç çubuğundan gizlendi.", action.label_tr())
+        };
+    }
+
+    pub fn reset_toolbar_pins(&mut self) {
+        self.profile.data.settings.toolbar_pins = crate::navbar::ToolbarPins::default();
+        self.profile.save_background();
+        self.status_message = "Araç çubuğu kısayolları varsayılana döndürüldü.".to_string();
+    }
+
+    /// Aynı pencerede ve aynı gizlilik modunda eşleşen iç sayfa sekmesi varsa ona geçer,
+    /// yoksa mevcut sekme içeriğini değiştirmeden aynı gizlilik modunda yeni sekme açar.
+    /// `(tab_id, created_new)` döndürür.
+    pub fn open_or_focus_internal_tab(&mut self, target_url: &str) -> (u32, bool) {
+        let refs: Vec<(u32, &str, bool)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.url.as_str(), t.incognito))
+            .collect();
+        match crate::navbar::plan_internal_tab_open(&refs, self.active_tab, target_url) {
+            crate::navbar::InternalTabOpenPlan::FocusExisting(id) => {
+                self.switch_to_tab_id(id);
+                (id, false)
+            }
+            crate::navbar::InternalTabOpenPlan::OpenNew { incognito } => {
+                let id = self.new_tab_with_options(target_url, incognito);
+                (id, true)
+            }
+        }
+    }
+
     pub fn queue_cws_extension_install(&mut self, ext_id: String) -> bool {
         let id = ext_id.trim().to_ascii_lowercase();
         if !crate::extensions::is_valid_extension_id(&id) {
@@ -2072,6 +2123,13 @@ impl Browser {
             }
             return Some(self.finish_internal_action("about:extensions"));
         }
+        if let Some(raw_key) = action_url.strip_prefix("about:action/toggle-toolbar-pin/") {
+            if let Some(action) = crate::navbar::QuickAction::from_key(raw_key) {
+                self.toggle_toolbar_pin(action);
+                return Some(self.finish_internal_action("about:settings"));
+            }
+            return None;
+        }
         match action_url {
             "about:action/set-theme/system" => {
                 self.set_theme_mode(crate::theme::ThemeMode::System);
@@ -2087,6 +2145,10 @@ impl Browser {
             }
             "about:action/toggle-vertical-tabs" => {
                 self.toggle_vertical_tabs();
+                Some(self.finish_internal_action("about:settings"))
+            }
+            "about:action/reset-toolbar-pins" => {
+                self.reset_toolbar_pins();
                 Some(self.finish_internal_action("about:settings"))
             }
             _ => None,
@@ -5811,6 +5873,25 @@ document.addEventListener('click', function (e) {
         let eff_dl_str = eff_dl_dir.display().to_string();
         let dl_is_custom = settings.download_dir.is_some();
 
+        let mut toolbar_pin_pills = String::new();
+        for action in crate::navbar::QuickAction::ALL {
+            let pinned = settings.toolbar_pins.is_pinned(action);
+            let cls = if pinned {
+                "pill-link pill-active"
+            } else {
+                "pill-link"
+            };
+            let mark = if pinned { "✓" } else { "○" };
+            let state_text = if pinned { "Sabit" } else { "Gizli" };
+            toolbar_pin_pills.push_str(&format!(
+                r#"<a class="{cls}" aria-pressed="{pressed}" href="about:action/toggle-toolbar-pin/{key}">{mark} {label} ({shortcut}) — {state_text}</a>"#,
+                pressed = if pinned { "true" } else { "false" },
+                key = action.key(),
+                label = Self::escape_html(action.label_tr()),
+                shortcut = Self::escape_html(action.shortcut()),
+            ));
+        }
+
         let status_banner = format!(
             r#"<div class="toolbar-row"><small style="margin:0;">{}</small></div>"#,
             Self::escape_html(&self.status_message)
@@ -5827,6 +5908,12 @@ document.addEventListener('click', function (e) {
                     <a class="pill-link {cls_theme_dark}" href="about:action/set-theme/dark">Koyu</a>
                 </div>
                 <div class="item-actions"><a href="about:action/toggle-vertical-tabs">{vertical_tabs_label}</a></div>
+            </li>
+            <li>
+                <strong>Araç çubuğu kısayolları</strong>
+                <small>Sabitlenen simgeler adres çubuğunun sağında görünür. Dar pencerede sığmayan ikincil simgeler Diğer menüsüne (⋮) taşınır.</small>
+                <div class="pill-row">{toolbar_pin_pills}</div>
+                <div class="item-actions"><a href="about:action/reset-toolbar-pins">Varsayılanlara döndür</a></div>
             </li>
             <li class="section-hdr">Başlangıç ve Ana Sayfa</li>
             <li>
@@ -5950,6 +6037,7 @@ document.addEventListener('click', function (e) {
             name = Self::escape_html(&profile.display_name),
             vault_count = self.vault_locker.entry_count(),
             bookmark_count = self.profile.data.bookmarks.len(),
+            toolbar_pin_pills = toolbar_pin_pills,
         );
 
         let advanced_html = format!(
@@ -9826,6 +9914,93 @@ mod tests {
         let reloaded = ProfileStore::load_from_path(guard.path.clone());
         assert!(reloaded.data.settings.vertical_tabs);
         assert_eq!(reloaded.data.settings.theme_mode, crate::theme::ThemeMode::System);
+        drop(guard);
+    }
+
+    #[test]
+    fn toolbar_pins_default_for_legacy_profile_and_persist_via_settings_actions() {
+        let guard = TempProfileGuard::new("toolbar_pins_persist");
+        // Eski profil dosyasında toolbar_pins alanı bulunmadığında varsayılanlar uygulanmalı.
+        std::fs::write(
+            &guard.path,
+            r#"{"settings":{"home_url":"about:welcome","vertical_tabs":false}}"#,
+        )
+        .unwrap();
+        let legacy = ProfileStore::load_from_path(guard.path.clone());
+        assert_eq!(legacy.data.settings.toolbar_pins, crate::navbar::ToolbarPins::default());
+
+        let mut browser = Browser::with_profile(legacy);
+        assert!(browser.handle_about_action("about:action/toggle-toolbar-pin/invalid").is_none());
+
+        let html = match browser.plan_navigation("about:action/toggle-toolbar-pin/history") {
+            NavigationTarget::Html { url, html } => {
+                assert_eq!(url, "about:settings");
+                html
+            }
+            NavigationTarget::Url(_) => panic!("about:settings HTML bekleniyordu"),
+        };
+        assert!(browser.profile.data.settings.toolbar_pins.history);
+        assert!(html.contains("Araç çubuğu kısayolları"));
+        assert!(html.contains("about:action/toggle-toolbar-pin/tab_search"));
+        assert!(html.contains("about:action/toggle-toolbar-pin/downloads"));
+        assert!(html.contains("about:action/toggle-toolbar-pin/settings"));
+        assert!(html.contains("about:action/toggle-toolbar-pin/history"));
+        assert!(html.contains("✓ Geçmiş (Ctrl+Y) — Sabit"));
+
+        let _ = browser.plan_navigation("about:action/toggle-toolbar-pin/downloads");
+        assert!(!browser.profile.data.settings.toolbar_pins.downloads);
+        browser.profile.flush().unwrap();
+
+        let reloaded = ProfileStore::load_from_path(guard.path.clone());
+        assert!(reloaded.data.settings.toolbar_pins.history);
+        assert!(!reloaded.data.settings.toolbar_pins.downloads);
+        assert!(reloaded.data.settings.toolbar_pins.tab_search);
+        assert!(reloaded.data.settings.toolbar_pins.settings);
+
+        let mut reset_browser = Browser::with_profile(reloaded);
+        let _ = reset_browser.plan_navigation("about:action/reset-toolbar-pins");
+        assert_eq!(
+            reset_browser.profile.data.settings.toolbar_pins,
+            crate::navbar::ToolbarPins::default()
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn open_or_focus_internal_tab_preserves_active_page_and_privacy_boundary() {
+        let guard = TempProfileGuard::new("safe_internal_opener");
+        let mut browser = guard.browser();
+        let active_id = browser.new_tab("https://example.com/article");
+        let dl_normal = browser.new_tab("about:downloads");
+        assert!(browser.switch_to_tab_id(active_id));
+
+        // Normal sekmede açık İndirilenler'e odaklanır, aktif sayfa korunur.
+        let (focused_id, created) = browser.open_or_focus_internal_tab("about:downloads");
+        assert_eq!(focused_id, dl_normal);
+        assert!(!created);
+        assert_eq!(browser.tab(active_id).unwrap().url, "https://example.com/article");
+
+        // Normal sekmede Ayarlar açık değilse aktif sayfa ezilmeden yeni normal sekme açılır.
+        assert!(browser.switch_to_tab_id(active_id));
+        let (settings_normal, created_settings) = browser.open_or_focus_internal_tab("about:settings");
+        assert!(created_settings);
+        assert_ne!(settings_normal, active_id);
+        assert!(!browser.tab(settings_normal).unwrap().incognito);
+        assert_eq!(browser.tab(active_id).unwrap().url, "https://example.com/article");
+
+        // Gizli sekmeden İndirilenler açıldığında normal sekmeye sıçramaz, yeni gizli sekme açar.
+        let incog_site = browser.new_incognito_tab("https://private.example/");
+        let (dl_incog, created_dl_incog) = browser.open_or_focus_internal_tab("about:downloads");
+        assert!(created_dl_incog);
+        assert_ne!(dl_incog, dl_normal);
+        assert!(browser.tab(dl_incog).unwrap().incognito);
+        assert_eq!(browser.tab(incog_site).unwrap().url, "https://private.example/");
+
+        // Tekrar gizli İndirilenler istendiğinde aynı gizli sekmeye odaklanır.
+        assert!(browser.switch_to_tab_id(incog_site));
+        let (dl_incog_again, created_again) = browser.open_or_focus_internal_tab("about:downloads");
+        assert_eq!(dl_incog_again, dl_incog);
+        assert!(!created_again);
         drop(guard);
     }
 

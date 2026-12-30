@@ -96,8 +96,8 @@ impl ExtensionUi {
         if chrome.incognito || self.badges.is_empty() {
             return;
         }
-        let visible = visible_toolbar_ext_count(width, chrome.toolbar_extensions.len());
-        for (idx, item) in chrome.toolbar_extensions.iter().take(visible).enumerate() {
+        let layout = toolbar_layout(width, chrome.toolbar_extensions.len(), chrome.toolbar_pins);
+        for (rect, item) in layout.extensions.iter().zip(&chrome.toolbar_extensions) {
             let Some(key) = active_folder_name_for_item(&item.path) else { continue };
             let Some(badge) = self.badges.get(&key).filter(|b| !b.text.is_empty()) else { continue };
             let [r, g, b, a] = badge.color.unwrap_or([38, 94, 186, 255]);
@@ -106,7 +106,7 @@ impl ExtensionUi {
             } else {
                 Color::WHITE
             };
-            let (x, y, w, h) = extension_btn_rect(width, visible, idx);
+            let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
             let label = crate::render::fit_text_exact(&badge.text, 9.0, 21.0);
             let bw = (crate::render::measure_ui_text_width(&label, 9.0) + 4.0).clamp(13.0, 25.0);
             let left = (x + w - bw) * scale;

@@ -269,3 +269,76 @@ fn benchmark_tab_ui() {
     assert_eq!(hits, hot.len());
     println!("result,favicon_get_batch,{},128,{hits}", cache.len());
 }
+
+#[test]
+#[ignore = "local toolbar timings and optional PNG captures"]
+fn benchmark_navbar() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = FixtureDir(
+        std::env::temp_dir().join(format!("oxi-toolbar-{}-{nonce}", std::process::id())),
+    );
+    std::fs::create_dir(&dir.0).unwrap();
+    let browser = Browser::with_profile(ProfileStore::load_from_path(dir.0.join("profile.json")));
+    let output = std::env::var_os("OXI_NAVBAR_CAPTURE_DIR").map(PathBuf::from);
+    for (w, percent, count, dark) in [
+        (800, 100, 8, false),
+        (1024, 125, 8, true),
+        (1366, 150, 0, false),
+        (1200, 100, 0, true),
+    ] {
+        let scale = percent as f32 / 100.0;
+        let logical = w as f32;
+        let width = logical * scale;
+        let palette = if dark {
+            ThemePalette::dark()
+        } else {
+            ThemePalette::light()
+        };
+        let layout =
+            horizontal_tab_layout(browser.tabs.len(), browser.active_tab, logical, 0, false);
+        let mut chrome = ChromeSnapshot::from_browser_visible(&browser, &layout, None, true, 0.0);
+        chrome.url = "https://example.org/".into();
+        chrome.url_bar_text = chrome.url.clone();
+        chrome.url_bar_focused = false;
+        chrome.active_download_count = 3;
+        chrome.can_back = true;
+        chrome.can_forward = false;
+        chrome.toolbar_extensions = (0..count)
+            .map(|i| ToolbarExtensionInfo {
+                name: format!("{} tools", (b'A' + i) as char),
+                path: dir.0.join(i.to_string()),
+            })
+            .collect();
+        let mut frame = Pixmap::new(width as u32, (CHROME_HEIGHT * scale).ceil() as u32).unwrap();
+        measure("navbar", w, || {
+            draw_toolbar(
+                &mut frame,
+                width,
+                &chrome,
+                &[],
+                Some(ChromeHit::Back),
+                scale,
+                logical,
+                &palette,
+            );
+        });
+        assert_ne!(pixel_checksum(&frame), 0);
+        if let Some(root) = &output {
+            let rect = tiny_skia::IntRect::from_xywh(
+                0,
+                (TAB_STRIP_HEIGHT * scale) as i32,
+                width as u32,
+                (TOOLBAR_HEIGHT * scale).ceil() as u32,
+            )
+            .unwrap();
+            frame
+                .clone_rect(rect)
+                .unwrap()
+                .save_png(root.join(format!("navbar-{w}.png")))
+                .unwrap();
+        }
+    }
+}

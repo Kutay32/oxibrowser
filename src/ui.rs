@@ -16,6 +16,7 @@ use crate::icons;
 use crate::input::{
     extract_printable_text, sanitize_pasted_text, FocusTarget, ModifierFlags, ShortcutRateLimiter,
 };
+use crate::navbar::{self, NavControl, QuickAction, ToolbarBtnState, ToolbarLayout, ToolbarPins};
 use crate::omnibox::{self, OmniboxSuggestion};
 use crate::render::{fill_rounded_rect, fill_rounded_rect_top, fit_text_exact, stroke_rounded_rect};
 use crate::shield::NavigationDecision;
@@ -47,7 +48,7 @@ use wry::{NewWindowResponse, PageLoadEvent, Rect as WryRect, WebView, WebViewBui
 mod extension_ui;
 
 const TAB_STRIP_HEIGHT: f32 = 40.0;
-const TOOLBAR_HEIGHT: f32 = 46.0;
+const TOOLBAR_HEIGHT: f32 = navbar::TOOLBAR_HEIGHT;
 const CHROME_HEIGHT: f32 = TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT + 1.0;
 const CAPTION_BTN_WIDTH: f32 = 46.0;
 const CAPTION_AREA_WIDTH: f32 = CAPTION_BTN_WIDTH * 3.0;
@@ -55,47 +56,37 @@ const RESIZE_BORDER: f32 = 6.0;
 const SCROLLBAR_WIDTH: f32 = 8.0;
 const SCROLL_EASE_SECONDS: f32 = 0.10;
 const MAX_VAULT_COPY_BYTES: usize = 8192;
-const MAX_TOOLBAR_EXTENSIONS: usize = 8;
-const EXT_ICON_SLOT_W: f32 = 30.0;
-const EXT_ICON_BTN_SIZE: f32 = 28.0;
-const EXT_ICON_DRAW_SIZE: f32 = 18.0;
+const MAX_TOOLBAR_EXTENSIONS: usize = navbar::MAX_TOOLBAR_EXTENSIONS;
+const EXT_ICON_DRAW_SIZE: f32 = navbar::EXT_ICON_DRAW_SIZE;
 
+fn toolbar_layout(logical_width: f32, ext_count: usize, pins: ToolbarPins) -> ToolbarLayout {
+    ToolbarLayout::compute(logical_width, TAB_STRIP_HEIGHT, ext_count, pins)
+}
+
+#[cfg(test)]
 fn visible_toolbar_ext_count(logical_width: f32, total: usize) -> usize {
-    let avail = (logical_width - 126.0 - (194.0 + 140.0)).max(0.0);
-    let max_fit = if avail < EXT_ICON_SLOT_W + 6.0 {
-        0
-    } else {
-        ((avail - 6.0) / EXT_ICON_SLOT_W).floor() as usize
-    };
-    total.min(MAX_TOOLBAR_EXTENSIONS).min(max_fit)
+    toolbar_layout(logical_width, total, ToolbarPins::default()).visible_ext_count
 }
 
-fn toolbar_extensions_reserved_width(logical_width: f32, total: usize) -> f32 {
-    let visible = visible_toolbar_ext_count(logical_width, total);
-    if visible == 0 {
-        0.0
-    } else {
-        visible as f32 * EXT_ICON_SLOT_W + 6.0
-    }
-}
-
+#[cfg(test)]
 fn url_bar_right_edge(logical_width: f32, ext_count: usize) -> f32 {
-    let reserved = toolbar_extensions_reserved_width(logical_width, ext_count);
-    (logical_width - 126.0 - reserved).max(194.0 + 100.0)
+    toolbar_layout(logical_width, ext_count, ToolbarPins::default())
+        .url_bar
+        .right()
 }
 
-fn extension_btn_rect(logical_width: f32, visible_count: usize, idx: usize) -> (f32, f32, f32, f32) {
-    let right_anchor = logical_width - 120.0;
-    let x = right_anchor - (visible_count - idx) as f32 * EXT_ICON_SLOT_W;
-    (x, TAB_STRIP_HEIGHT + 9.0, EXT_ICON_BTN_SIZE, EXT_ICON_BTN_SIZE)
+#[cfg(test)]
+fn extension_btn_rect(width: f32, count: usize, idx: usize) -> (f32, f32, f32, f32) {
+    let r = toolbar_layout(width, count, ToolbarPins::default()).extensions[idx];
+    (r.x, r.y, r.w, r.h)
 }
 
+#[cfg(test)]
 fn extension_hit(width: f32, count: usize, mx: f32, my: f32) -> Option<usize> {
-    let visible = visible_toolbar_ext_count(width, count);
-    (0..visible).find(|&i| {
-        let (x, y, w, h) = extension_btn_rect(width, visible, i);
-        (x..x + w).contains(&mx) && (y..y + h).contains(&my)
-    })
+    match toolbar_layout(width, count, ToolbarPins::default()).hit_test(mx, my) {
+        Some(NavControl::Extension(i)) => Some(i),
+        _ => None,
+    }
 }
 
 // Chrome hit region IDs
@@ -109,6 +100,7 @@ enum ChromeHit {
     UrlBar,
     SearchAction,
     Bookmark,
+    QuickAccess(QuickAction),
     NewTab,
     CloseTab(usize),
     TabScrollLeft,
@@ -127,6 +119,68 @@ enum ChromeHit {
     AutofillApprove,
     AutofillDeny,
     AutofillUnlockVault,
+}
+
+impl ChromeHit {
+    fn from_nav(control: NavControl) -> Self {
+        match control {
+            NavControl::Back => Self::Back,
+            NavControl::Forward => Self::Forward,
+            NavControl::Refresh => Self::Refresh,
+            NavControl::Home => Self::Home,
+            NavControl::FindToggle => Self::FindToggle,
+            NavControl::UrlBar => Self::UrlBar,
+            NavControl::SearchAction => Self::SearchAction,
+            NavControl::Bookmark => Self::Bookmark,
+            NavControl::QuickAccess(action) => Self::QuickAccess(action),
+            NavControl::Extension(idx) => Self::Extension(idx),
+            NavControl::Vault => Self::Vault,
+            NavControl::Profile => Self::Profile,
+            NavControl::Menu => Self::Menu,
+        }
+    }
+
+    fn to_nav(self) -> Option<NavControl> {
+        match self {
+            Self::Back => Some(NavControl::Back),
+            Self::Forward => Some(NavControl::Forward),
+            Self::Refresh => Some(NavControl::Refresh),
+            Self::Home => Some(NavControl::Home),
+            Self::FindToggle => Some(NavControl::FindToggle),
+            Self::UrlBar => Some(NavControl::UrlBar),
+            Self::SearchAction => Some(NavControl::SearchAction),
+            Self::Bookmark => Some(NavControl::Bookmark),
+            Self::QuickAccess(action) => Some(NavControl::QuickAccess(action)),
+            Self::Extension(idx) => Some(NavControl::Extension(idx)),
+            Self::Vault => Some(NavControl::Vault),
+            Self::Profile => Some(NavControl::Profile),
+            Self::Menu => Some(NavControl::Menu),
+            _ => None,
+        }
+    }
+
+    fn a11y_node_id(self) -> Option<u64> {
+        match self {
+            Self::Back => Some(crate::a11y::BTN_BACK_ID),
+            Self::Forward => Some(crate::a11y::BTN_FORWARD_ID),
+            Self::Refresh => Some(crate::a11y::BTN_RELOAD_ID),
+            Self::Home => Some(crate::a11y::BTN_HOME_ID),
+            Self::FindToggle => Some(crate::a11y::BTN_FIND_ID),
+            Self::SearchAction => Some(crate::a11y::BTN_SEARCH_ACTION_ID),
+            Self::Bookmark => Some(crate::a11y::BTN_BOOKMARK_ID),
+            Self::QuickAccess(QuickAction::TabSearch) => Some(crate::a11y::BTN_QUICK_TAB_SEARCH_ID),
+            Self::QuickAccess(QuickAction::Downloads) => Some(crate::a11y::BTN_QUICK_DOWNLOADS_ID),
+            Self::QuickAccess(QuickAction::Settings) => Some(crate::a11y::BTN_QUICK_SETTINGS_ID),
+            Self::QuickAccess(QuickAction::History) => Some(crate::a11y::BTN_QUICK_HISTORY_ID),
+            Self::Extension(idx) if (idx as u64) < crate::a11y::EXT_ID_COUNT => {
+                Some(crate::a11y::EXT_ID_BASE + idx as u64)
+            }
+            Self::Vault => Some(crate::a11y::BTN_VAULT_ID),
+            Self::Profile => Some(crate::a11y::BTN_PROFILE_ID),
+            Self::Menu => Some(crate::a11y::BTN_MENU_ID),
+            _ => None,
+        }
+    }
 }
 
 enum ZoomChange {
@@ -693,6 +747,8 @@ impl BrowserUI {
             hovered_close_tab: None,
             hovered_new_tab: false,
             hovered_toolbar_btn: None,
+            pressed_toolbar_btn: None,
+            focused_toolbar_btn: None,
             menu_open: false,
             hovered_menu_action: None,
             menu_window: None,
@@ -799,6 +855,8 @@ impl BrowserUI {
                     tablist_bounds: (0.0, 0.0, 1062.0, TAB_STRIP_HEIGHT as f64),
                 },
                 tab_scroll: crate::a11y::A11yTabScrollControls::default(),
+                toolbar_controls: Vec::new(),
+                focused_node_id: None,
             })),
         };
 
@@ -860,6 +918,8 @@ struct BrowserApp {
     hovered_close_tab: Option<usize>,
     hovered_new_tab: bool,
     hovered_toolbar_btn: Option<ChromeHit>,
+    pressed_toolbar_btn: Option<ChromeHit>,
+    focused_toolbar_btn: Option<ChromeHit>,
     menu_open: bool,
     hovered_menu_action: Option<MenuAction>,
     menu_window: Option<Arc<Window>>,
@@ -958,10 +1018,7 @@ struct OxiA11yActivationHandler {
 impl accesskit::ActivationHandler for OxiA11yActivationHandler {
     fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
         let state = self.last_snapshot.lock().ok()?.clone();
-        Some(crate::a11y::build_chrome_a11y_tree_with_scroll(
-            &state.snapshot,
-            &state.tab_scroll,
-        ))
+        Some(crate::a11y::build_chrome_a11y_tree_full(&state))
     }
 }
 
@@ -1138,6 +1195,12 @@ struct ChromeSnapshot {
     split_view_active: bool,
     active_download_count: usize,
     has_downloads: bool,
+    toolbar_pins: ToolbarPins,
+    find_bar_open: bool,
+    palette_open: bool,
+    menu_open: bool,
+    pressed_toolbar_btn: Option<ChromeHit>,
+    focused_toolbar_btn: Option<ChromeHit>,
 }
 
 #[derive(Clone)]
@@ -1201,7 +1264,7 @@ impl ChromeLayerLayout {
 }
 
 impl ApplicationHandler<AppEvent> for BrowserApp {
-    fn user_event(&mut self, _: &ActiveEventLoop, event: AppEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         let request = match event {
             AppEvent::A11y(request) => request,
             AppEvent::InstanceMailbox => {
@@ -1231,22 +1294,50 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         use accesskit::{Action, ActionData};
         if request.target_tree != accesskit::TreeId::ROOT || self.fullscreen.is_active() { return; }
         let id = request.target_node.0;
-        self.menu_focused = false;
-        match (id, request.action) {
-            (BTN_BACK_ID, Action::Click) => self.go_back_active(),
-            (BTN_FORWARD_ID, Action::Click) => self.go_forward_active(),
-            (BTN_RELOAD_ID, Action::Click) => self.reload_active(),
-            (BTN_HOME_ID, Action::Click) => {
-                let home = self.lock_browser().profile.data.settings.home_url.clone();
-                self.navigate_active(&home);
+        if let Some(hit) = Self::a11y_node_to_chrome_hit(id) {
+            let actionable = self
+                .a11y_snapshot
+                .lock()
+                .ok()
+                .is_some_and(|state| Self::is_actionable_a11y_toolbar_control(&state, id));
+            if !actionable {
+                return;
             }
+            match request.action {
+                Action::Click => {
+                    self.set_focused_toolbar_btn(None);
+                    self.activate_toolbar_control(event_loop, hit);
+                    return;
+                }
+                Action::Focus => {
+                    self.set_focused_toolbar_btn(Some(hit));
+                    if let Some(w) = &self.window {
+                        crate::win_focus::focus_parent_window(w);
+                    }
+                    self.request_redraw();
+                    return;
+                }
+                _ => return,
+            }
+        }
+        if matches!(id, BTN_TAB_SCROLL_LEFT_ID | BTN_TAB_SCROLL_RIGHT_ID) {
+            let actionable = self
+                .a11y_snapshot
+                .lock()
+                .ok()
+                .is_some_and(|state| Self::is_actionable_a11y_tab_scroll(&state, id));
+            if !actionable {
+                return;
+            }
+        }
+        self.set_focused_toolbar_btn(None);
+        match (id, request.action) {
             (BTN_NEW_TAB_ID, Action::Click) => {
                 let url = self.lock_browser().new_tab_target_url();
                 self.create_tab(&url);
             }
             (BTN_TAB_SCROLL_LEFT_ID, Action::Click) => self.scroll_horizontal_tabs(-1),
             (BTN_TAB_SCROLL_RIGHT_ID, Action::Click) => self.scroll_horizontal_tabs(1),
-            (BTN_MENU_ID, Action::Click) => self.toggle_menu(),
             (URL_BAR_ID, Action::Focus) => self.focus_url_bar_and_select_all(),
             (URL_BAR_ID, Action::SetValue) => {
                 let Some(ActionData::Value(value)) = request.data else { return; };
@@ -1409,6 +1500,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 }
             }
             WindowEvent::Resized(size) => {
+                self.set_focused_toolbar_btn(None);
                 self.tab_scroll_follow_active = true;
                 self.sidebar_scroll_follow_active = true;
                 self.handle_resized_event(size);
@@ -1476,8 +1568,9 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 }
 
                 // Update tab hover & snapshot bookmarks
-                let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count) = {
+                let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count, toolbar_pins, can_back, can_forward) = {
                     let browser = self.lock_browser();
+                    let active_tab = browser.active_tab();
                     (
                         browser.tabs.len(),
                         browser.active_tab,
@@ -1501,6 +1594,9 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         browser.tabs.iter().map(|t| t.audible || t.muted).collect::<Vec<_>>(),
                         browser.tabs.iter().map(|t| t.pinned).collect::<Vec<_>>(),
                         browser.profile.data.extensions.iter().filter(|e| e.enabled).take(MAX_TOOLBAR_EXTENSIONS).count(),
+                        browser.profile.data.settings.toolbar_pins,
+                        active_tab.is_some_and(|t| t.history_pos > 0),
+                        active_tab.is_some_and(|t| t.history_pos + 1 < t.history.len()),
                     )
                 };
                 let layout = ChromeLayerLayout::compute(
@@ -1645,7 +1741,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 }
 
                 // Update toolbar & tab-strip control hover
-                let mut hit = hit_test_at_with_scroll(
+                let mut hit = hit_test_at_with_pins(
                     logical_mx,
                     logical_my,
                     logical_width,
@@ -1654,6 +1750,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                     self.find_bar.open,
                     layout.find_bar_y,
                     ext_count,
+                    toolbar_pins,
                     tab_layout.first_index,
                     false,
                 );
@@ -1737,6 +1834,10 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         CursorIcon::EwResize
                     } else if matches!(hit, Some(ChromeHit::UrlBar | ChromeHit::FindInput)) {
                         CursorIcon::Text
+                    } else if matches!(hit, Some(ChromeHit::Back)) && !can_back && !self.web_history().0
+                        || matches!(hit, Some(ChromeHit::Forward)) && !can_forward && !self.web_history().1
+                    {
+                        CursorIcon::Default
                     } else if hit.is_some()
                         || self.hovered_tab_index.is_some()
                         || self.hovered_bookmark_url.is_some()
@@ -1807,9 +1908,14 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                     let scale = self.scale_factor as f32;
                     let Some(window) = self.window.as_ref() else { return };
                     let width = window.inner_size().width as f32 / scale;
-                    let count = self.lock_browser().profile.data.extensions.iter().filter(|e| e.enabled).count();
+                    let layout = {
+                        let browser = self.lock_browser();
+                        let count = browser.profile.data.extensions.iter()
+                            .filter(|e| e.enabled).take(MAX_TOOLBAR_EXTENSIONS).count();
+                        toolbar_layout(width, count, browser.profile.data.settings.toolbar_pins)
+                    };
                     let pos = self.cursor_pos.to_logical::<f32>(self.scale_factor);
-                    if let Some(i) = extension_hit(width, count, pos.x, pos.y) {
+                    if let Some(NavControl::Extension(i)) = layout.hit_test(pos.x, pos.y) {
                         self.open_extension(event_loop, i, true);
                     }
                     return;
@@ -1904,8 +2010,9 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         }
                         return;
                     }
-                    let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count) = {
+                    let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count, toolbar_pins, can_back, can_forward) = {
                         let browser = self.lock_browser();
+                        let active_tab = browser.active_tab();
                         (
                             browser.tabs.len(),
                             browser.active_tab,
@@ -1929,6 +2036,9 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             browser.tabs.iter().map(|t| t.audible || t.muted).collect::<Vec<_>>(),
                             browser.tabs.iter().map(|t| t.pinned).collect::<Vec<_>>(),
                             browser.profile.data.extensions.iter().filter(|e| e.enabled).take(MAX_TOOLBAR_EXTENSIONS).count(),
+                            browser.profile.data.settings.toolbar_pins,
+                            active_tab.is_some_and(|t| t.history_pos > 0),
+                            active_tab.is_some_and(|t| t.history_pos + 1 < t.history.len()),
                         )
                     };
                     let layout = ChromeLayerLayout::compute(
@@ -2038,7 +2148,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         self.tab_scroll_follow_active,
                     );
                     let mut hit = banner_hit.or_else(|| {
-                        hit_test_at_with_scroll(
+                        hit_test_at_with_pins(
                             logical_mx,
                             logical_my,
                             logical_width,
@@ -2047,6 +2157,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             self.find_bar.open,
                             layout.find_bar_y,
                             ext_count,
+                            toolbar_pins,
                             tab_layout.first_index,
                             false,
                         )
@@ -2075,37 +2186,34 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         hit
                     );
 
+                    let hit_enabled = match hit {
+                        Some(ChromeHit::Back) => can_back || self.web_history().0,
+                        Some(ChromeHit::Forward) => can_forward || self.web_history().1,
+                        _ => true,
+                    };
+                    self.pressed_toolbar_btn = if hit_enabled { hit } else { None };
+                    if hit.is_some() {
+                        self.set_focused_toolbar_btn(None);
+                    }
                     match hit {
-                        Some(ChromeHit::Back) => {
-                            self.go_back_active();
-                        }
-                        Some(ChromeHit::Forward) => {
-                            self.go_forward_active();
-                        }
-                        Some(ChromeHit::Refresh) => {
-                            self.reload_active();
-                        }
-                        Some(ChromeHit::Home) => {
-                            let home = self.lock_browser().profile.data.settings.home_url.clone();
-                            self.navigate_active(&home);
-                        }
-                        Some(ChromeHit::FindToggle) => {
-                            self.toggle_find_bar();
-                        }
-                        Some(ChromeHit::SearchAction) => {
-                            let query = self.url_input.text.trim().to_string();
-                            if self.focus_target == FocusTarget::UrlBar && !query.is_empty() {
-                                self.focus_target = FocusTarget::WebPage;
-                                self.url_input.anchor = None;
-                                {
-                                    let mut b = self.lock_browser();
-                                    b.url_bar_focused = false;
-                                    b.url_bar_text = query.clone();
-                                }
-                                self.navigate_active(&query);
-                            } else {
-                                self.focus_url_bar_and_select_all();
+                        Some(
+                            ctrl @ (ChromeHit::Back
+                            | ChromeHit::Forward
+                            | ChromeHit::Refresh
+                            | ChromeHit::Home
+                            | ChromeHit::FindToggle
+                            | ChromeHit::SearchAction
+                            | ChromeHit::Bookmark
+                            | ChromeHit::QuickAccess(_)
+                            | ChromeHit::Extension(_)
+                            | ChromeHit::Vault
+                            | ChromeHit::Profile
+                            | ChromeHit::Menu),
+                        ) => {
+                            if hit_enabled {
+                                self.activate_toolbar_control(event_loop, ctrl);
                             }
+                            self.request_redraw();
                         }
                         Some(ChromeHit::UrlBar) => {
                             self.focus_url_bar_and_select_all();
@@ -2131,13 +2239,6 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         }
                         Some(ChromeHit::FindClose) => {
                             self.close_find_bar();
-                        }
-                        Some(ChromeHit::Bookmark) => {
-                            {
-                                let mut b = self.lock_browser();
-                                b.toggle_bookmark_active();
-                            }
-                            self.request_redraw();
                         }
                         Some(ChromeHit::NewTab) => {
                             let url = self.lock_browser().new_tab_target_url();
@@ -2165,21 +2266,6 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                                 self.tab_scroll_follow_active = false;
                                 self.request_redraw();
                             }
-                        }
-                        Some(ChromeHit::Extension(index)) => {
-                            #[cfg(windows)]
-                            self.open_extension(event_loop, index, false);
-                            #[cfg(not(windows))]
-                            self.create_tab("about:extensions");
-                        }
-                        Some(ChromeHit::Vault) => {
-                            self.navigate_active("about:vault");
-                        }
-                        Some(ChromeHit::Profile) => {
-                            self.navigate_active("about:account");
-                        }
-                        Some(ChromeHit::Menu) => {
-                            self.toggle_menu();
                         }
                         Some(ChromeHit::WinMinimize) => {
                             if let Some(ref window) = self.window {
@@ -2387,6 +2473,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                     }
                 } else {
                     self.mouse_down = false;
+                    self.pressed_toolbar_btn = None;
                     self.split_dragging = false;
                     self.tab_drag = None;
                     self.last_tab_drag_scroll = None;
@@ -2399,18 +2486,76 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                     let primary = mods.is_shortcut_primary();
                     let is_alt = mods.alt;
                     let is_shift = mods.shift;
-                    if event.physical_key == PhysicalKey::Code(KeyCode::F10)
-                        || (self.menu_focused && matches!(event.physical_key, PhysicalKey::Code(KeyCode::Enter | KeyCode::Space))) {
+                    if event.physical_key == PhysicalKey::Code(KeyCode::F10) {
                         self.toggle_menu();
                         return;
                     }
-                    if self.menu_focused && event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
-                        self.menu_focused = false;
-                        self.focus_active_webview();
-                        self.request_redraw();
+                    if event.physical_key == PhysicalKey::Code(KeyCode::F6) && !primary && !is_alt {
+                        self.toggle_toolbar_focus();
                         return;
                     }
-                    self.menu_focused = false;
+                    if let Some(focused) = self.focused_toolbar_btn {
+                        match event.physical_key {
+                            PhysicalKey::Code(KeyCode::Enter | KeyCode::Space | KeyCode::NumpadEnter)
+                                if !primary && !is_alt =>
+                            {
+                                self.activate_toolbar_control(event_loop, focused);
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::Escape) => {
+                                self.set_focused_toolbar_btn(None);
+                                self.focus_active_webview();
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::ArrowRight) if !primary && !is_alt => {
+                                let next = self.step_toolbar_focus(Some(focused), true);
+                                self.set_focused_toolbar_btn(next);
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::ArrowLeft) if !primary && !is_alt => {
+                                let next = self.step_toolbar_focus(Some(focused), false);
+                                self.set_focused_toolbar_btn(next);
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::Tab) if !primary && !is_alt => {
+                                let next = self.step_toolbar_focus(Some(focused), !is_shift);
+                                self.set_focused_toolbar_btn(next);
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::Home) if !primary && !is_alt => {
+                                let first = self.step_toolbar_focus(None, true);
+                                self.set_focused_toolbar_btn(first);
+                                self.request_redraw();
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::End) if !primary && !is_alt => {
+                                let last = self.step_toolbar_focus(None, false);
+                                self.set_focused_toolbar_btn(last);
+                                self.request_redraw();
+                                return;
+                            }
+                            _ => {
+                                self.set_focused_toolbar_btn(None);
+                            }
+                        }
+                    } else if self.menu_focused {
+                        if matches!(event.physical_key, PhysicalKey::Code(KeyCode::Enter | KeyCode::Space)) {
+                            self.toggle_menu();
+                            return;
+                        }
+                        if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                            self.set_focused_toolbar_btn(None);
+                            self.focus_active_webview();
+                            self.request_redraw();
+                            return;
+                        }
+                        self.set_focused_toolbar_btn(None);
+                    }
                     let printable =
                         extract_printable_text(event.text.as_deref(), &event.logical_key);
 
@@ -2614,16 +2759,16 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             self.request_redraw();
                         }
                         PhysicalKey::Code(KeyCode::KeyH) if primary && !is_shift && !is_alt => {
-                            self.navigate_active("about:history");
+                            self.open_or_focus_internal_tab("about:history");
                         }
                         PhysicalKey::Code(KeyCode::KeyY) if primary => {
-                            self.navigate_active("about:history");
+                            self.open_or_focus_internal_tab("about:history");
                         }
                         PhysicalKey::Code(KeyCode::KeyJ) if primary => {
-                            self.navigate_active("about:downloads");
+                            self.open_or_focus_internal_tab("about:downloads");
                         }
                         PhysicalKey::Code(KeyCode::Comma) if primary => {
-                            self.navigate_active("about:settings");
+                            self.open_or_focus_internal_tab("about:settings");
                         }
                         PhysicalKey::Code(KeyCode::KeyA) if primary && is_shift => {
                             let active_info = {
@@ -2645,8 +2790,8 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         PhysicalKey::Code(KeyCode::KeyP) if primary && is_shift => {
                             self.navigate_active("about:passwords");
                         }
-                        PhysicalKey::Code(KeyCode::KeyK) if primary && !is_shift && !is_alt => {
-                            self.toggle_command_palette();
+                        PhysicalKey::Code(KeyCode::KeyK) if primary && !is_alt => {
+                            self.toggle_palette_with_query(if is_shift { "@sekme " } else { "" });
                         }
                         PhysicalKey::Code(KeyCode::KeyV) if primary && is_shift && !is_alt => {
                             self.toggle_vertical_tabs();
@@ -2690,6 +2835,9 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         }
                         PhysicalKey::Code(KeyCode::Escape) if self.fullscreen.is_active() => {
                             self.exit_fullscreen();
+                        }
+                        PhysicalKey::Code(KeyCode::Escape) if self.focus_target == FocusTarget::WebPage => {
+                            self.stop_loading_active();
                         }
                         PhysicalKey::Code(KeyCode::PageUp)
                             if self.focus_target == FocusTarget::WebPage =>
@@ -4120,6 +4268,7 @@ mod webview_sync_tests {
 impl BrowserApp {
     fn clear_chrome_hover(&mut self) {
         self.hovered_toolbar_btn = None;
+        self.pressed_toolbar_btn = None;
         self.hovered_tab_index = None;
         self.hovered_close_tab = None;
         self.hovered_new_tab = false;
@@ -4431,9 +4580,13 @@ impl BrowserApp {
         prepared_tabs: Option<Vec<crate::a11y::A11yTabSnapshot>>,
     ) {
         let toolbar_y = TAB_STRIP_HEIGHT as f64;
-        let lw = logical_width as f64;
-        let url_x = 194.0_f64;
-        let url_right = url_bar_right_edge(logical_width, chrome.toolbar_extensions.len()) as f64;
+        let nav_layout = toolbar_layout(
+            logical_width,
+            chrome.toolbar_extensions.len(),
+            chrome.toolbar_pins,
+        );
+        let url_x = nav_layout.url_bar.x as f64;
+        let url_w = nav_layout.url_bar.w as f64;
         let top = self.top_chrome_height();
         let width = self.current_sidebar_width();
         let window_title = if self.last_window_title.is_empty() {
@@ -4446,11 +4599,14 @@ impl BrowserApp {
         } else {
             chrome.url.as_str()
         };
-        let url_bounds = (url_x, toolbar_y + 7.0, url_right - url_x, 32.0);
-        let back_bounds = (12.0, toolbar_y + 8.0, 30.0, 30.0);
-        let forward_bounds = (48.0, toolbar_y + 8.0, 30.0, 30.0);
-        let reload_bounds = (84.0, toolbar_y + 8.0, 30.0, 30.0);
-        let home_bounds = (120.0, toolbar_y + 8.0, 30.0, 30.0);
+        let url_bounds = (url_x, nav_layout.url_bar.y as f64, url_w, nav_layout.url_bar.h as f64);
+        let back_bounds = nav_layout.back.to_f64_tuple();
+        let forward_bounds = nav_layout.forward.to_f64_tuple();
+        let reload_bounds = nav_layout.refresh.to_f64_tuple();
+        let home_bounds = nav_layout
+            .home
+            .map(navbar::NavRect::to_f64_tuple)
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
         let new_tab_bounds = if chrome.vertical_tabs {
             (6.0, (top + 6.0) as f64, (width - 12.0).max(0.0) as f64, 30.0)
         } else {
@@ -4461,7 +4617,7 @@ impl BrowserApp {
                 tab_drag::NEW_TAB_BTN_SIZE as f64,
             )
         };
-        let menu_bounds = (lw - 42.0, toolbar_y + 8.0, 30.0, 30.0);
+        let menu_bounds = nav_layout.menu.to_f64_tuple();
         let tablist_bounds = if chrome.vertical_tabs {
             (
                 0.0,
@@ -4478,6 +4634,20 @@ impl BrowserApp {
             )
         };
         let tab_scroll = build_horizontal_a11y_scroll_controls(chrome.vertical_tabs, tab_layout);
+        let focused_hit = self.focused_toolbar_btn;
+        let toolbar_controls = Self::build_a11y_toolbar_controls(chrome, &nav_layout, focused_hit);
+        let focused_node_id = focused_hit
+            .and_then(ChromeHit::a11y_node_id)
+            .filter(|&id| {
+                toolbar_controls.iter().any(|c| {
+                    c.id == id
+                        && c.enabled
+                        && c.bounds.2.is_finite()
+                        && c.bounds.3.is_finite()
+                        && c.bounds.2 > 0.0
+                        && c.bounds.3 > 0.0
+                })
+            });
         let existing_tabs = {
             let guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
             let snap = &guard.snapshot;
@@ -4494,7 +4664,9 @@ impl BrowserApp {
                 && snap.new_tab_bounds == new_tab_bounds
                 && snap.menu_bounds == menu_bounds
                 && snap.tablist_bounds == tablist_bounds
-                && guard.tab_scroll == tab_scroll;
+                && guard.tab_scroll == tab_scroll
+                && guard.toolbar_controls == toolbar_controls
+                && guard.focused_node_id == focused_node_id;
             if meta_unchanged && prepared_tabs.is_none() {
                 return;
             }
@@ -4523,6 +4695,8 @@ impl BrowserApp {
                 tablist_bounds,
             },
             tab_scroll,
+            toolbar_controls,
+            focused_node_id,
         };
         if let Some(ref mut adapter) = self.a11y_adapter {
             let state_for_tree = next_state.clone();
@@ -4531,15 +4705,226 @@ impl BrowserApp {
                 *guard = next_state;
             }
             adapter.update_if_active(|| {
-                crate::a11y::build_chrome_a11y_tree_with_scroll(
-                    &state_for_tree.snapshot,
-                    &state_for_tree.tab_scroll,
-                )
+                crate::a11y::build_chrome_a11y_tree_full(&state_for_tree)
             });
         } else {
             let mut guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
             *guard = next_state;
         }
+    }
+
+    fn a11y_node_to_chrome_hit(id: u64) -> Option<ChromeHit> {
+        use crate::a11y::*;
+        if (EXT_ID_BASE..EXT_ID_BASE + EXT_ID_COUNT).contains(&id) {
+            return Some(ChromeHit::Extension((id - EXT_ID_BASE) as usize));
+        }
+        match id {
+            BTN_BACK_ID => Some(ChromeHit::Back),
+            BTN_FORWARD_ID => Some(ChromeHit::Forward),
+            BTN_RELOAD_ID => Some(ChromeHit::Refresh),
+            BTN_HOME_ID => Some(ChromeHit::Home),
+            BTN_FIND_ID => Some(ChromeHit::FindToggle),
+            BTN_SEARCH_ACTION_ID => Some(ChromeHit::SearchAction),
+            BTN_BOOKMARK_ID => Some(ChromeHit::Bookmark),
+            BTN_QUICK_TAB_SEARCH_ID => Some(ChromeHit::QuickAccess(QuickAction::TabSearch)),
+            BTN_QUICK_DOWNLOADS_ID => Some(ChromeHit::QuickAccess(QuickAction::Downloads)),
+            BTN_QUICK_SETTINGS_ID => Some(ChromeHit::QuickAccess(QuickAction::Settings)),
+            BTN_QUICK_HISTORY_ID => Some(ChromeHit::QuickAccess(QuickAction::History)),
+            BTN_VAULT_ID => Some(ChromeHit::Vault),
+            BTN_PROFILE_ID => Some(ChromeHit::Profile),
+            BTN_MENU_ID => Some(ChromeHit::Menu),
+            _ => None,
+        }
+    }
+
+    fn is_actionable_a11y_toolbar_control(state: &crate::a11y::ChromeA11yState, id: u64) -> bool {
+        state.toolbar_controls.iter().any(|c| {
+            c.id == id
+                && c.enabled
+                && c.bounds.2.is_finite()
+                && c.bounds.3.is_finite()
+                && c.bounds.2 > 0.0
+                && c.bounds.3 > 0.0
+        })
+    }
+
+    fn is_actionable_a11y_tab_scroll(state: &crate::a11y::ChromeA11yState, id: u64) -> bool {
+        let btn = match id {
+            crate::a11y::BTN_TAB_SCROLL_LEFT_ID => state.tab_scroll.left,
+            crate::a11y::BTN_TAB_SCROLL_RIGHT_ID => state.tab_scroll.right,
+            _ => None,
+        };
+        btn.is_some_and(|b| {
+            b.enabled
+                && b.bounds.2.is_finite()
+                && b.bounds.3.is_finite()
+                && b.bounds.2 > 0.0
+                && b.bounds.3 > 0.0
+        })
+    }
+
+    fn build_a11y_toolbar_controls(
+        chrome: &ChromeSnapshot,
+        nav_layout: &ToolbarLayout,
+        focused_hit: Option<ChromeHit>,
+    ) -> Vec<crate::a11y::A11yToolbarButton> {
+        let make_ctrl = |id: u64,
+                         hit: ChromeHit,
+                         nav: NavControl,
+                         bounds: (f64, f64, f64, f64),
+                         enabled: bool,
+                         selected: bool| {
+            let visible =
+                bounds.2.is_finite() && bounds.3.is_finite() && bounds.2 > 0.0 && bounds.3 > 0.0;
+            crate::a11y::A11yToolbarButton {
+                id,
+                label: nav_layout.tooltip_for(nav, chrome.active_download_count, chrome.loading),
+                shortcut: ToolbarLayout::shortcut_for(nav, chrome.loading).to_string(),
+                bounds,
+                enabled,
+                focused: focused_hit == Some(hit) && enabled && visible,
+                selected,
+            }
+        };
+        let home_bounds = nav_layout
+            .home
+            .map(navbar::NavRect::to_f64_tuple)
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let mut toolbar_controls = vec![
+            make_ctrl(
+                crate::a11y::BTN_BACK_ID,
+                ChromeHit::Back,
+                NavControl::Back,
+                nav_layout.back.to_f64_tuple(),
+                chrome.can_back,
+                false,
+            ),
+            make_ctrl(
+                crate::a11y::BTN_FORWARD_ID,
+                ChromeHit::Forward,
+                NavControl::Forward,
+                nav_layout.forward.to_f64_tuple(),
+                chrome.can_forward,
+                false,
+            ),
+            make_ctrl(
+                crate::a11y::BTN_RELOAD_ID,
+                ChromeHit::Refresh,
+                NavControl::Refresh,
+                nav_layout.refresh.to_f64_tuple(),
+                true,
+                chrome.loading,
+            ),
+            make_ctrl(
+                crate::a11y::BTN_HOME_ID,
+                ChromeHit::Home,
+                NavControl::Home,
+                home_bounds,
+                nav_layout.home.is_some(),
+                false,
+            ),
+        ];
+        if let Some(find_rect) = nav_layout.find_toggle {
+            toolbar_controls.push(make_ctrl(
+                crate::a11y::BTN_FIND_ID,
+                ChromeHit::FindToggle,
+                NavControl::FindToggle,
+                find_rect.to_f64_tuple(),
+                true,
+                chrome.find_bar_open,
+            ));
+        }
+        if let Some(search_rect) = nav_layout.search_action {
+            toolbar_controls.push(make_ctrl(
+                crate::a11y::BTN_SEARCH_ACTION_ID,
+                ChromeHit::SearchAction,
+                NavControl::SearchAction,
+                search_rect.to_f64_tuple(),
+                true,
+                false,
+            ));
+        }
+        if let Some(bm_rect) = nav_layout.bookmark {
+            let mut bm_ctrl = make_ctrl(
+                crate::a11y::BTN_BOOKMARK_ID,
+                ChromeHit::Bookmark,
+                NavControl::Bookmark,
+                bm_rect.to_f64_tuple(),
+                true,
+                chrome.bookmarked,
+            );
+            if chrome.bookmarked {
+                bm_ctrl.label = "Yer iminden kaldır · Ctrl+D".to_string();
+            }
+            toolbar_controls.push(bm_ctrl);
+        }
+        for &(action, rect) in &nav_layout.quick_actions {
+            let hit = ChromeHit::QuickAccess(action);
+            if let Some(node_id) = hit.a11y_node_id() {
+                let selected = match action {
+                    QuickAction::TabSearch => chrome.palette_open,
+                    _ => action
+                        .target_url()
+                        .is_some_and(|u| navbar::internal_page_matches(&chrome.url, u)),
+                };
+                toolbar_controls.push(make_ctrl(
+                    node_id,
+                    hit,
+                    NavControl::QuickAccess(action),
+                    rect.to_f64_tuple(),
+                    true,
+                    selected,
+                ));
+            }
+        }
+        for (idx, &rect) in nav_layout.extensions.iter().enumerate() {
+            if (idx as u64) >= crate::a11y::EXT_ID_COUNT {
+                break;
+            }
+            let hit = ChromeHit::Extension(idx);
+            let mut ext_ctrl = make_ctrl(
+                crate::a11y::EXT_ID_BASE + idx as u64,
+                hit,
+                NavControl::Extension(idx),
+                rect.to_f64_tuple(),
+                true,
+                false,
+            );
+            if let Some(name) = chrome
+                .toolbar_extensions
+                .get(idx)
+                .map(|e| e.name.trim())
+                .filter(|name| !name.is_empty())
+            {
+                ext_ctrl.label = format!("Uzantı: {name}");
+            }
+            toolbar_controls.push(ext_ctrl);
+        }
+        toolbar_controls.push(make_ctrl(
+            crate::a11y::BTN_VAULT_ID,
+            ChromeHit::Vault,
+            NavControl::Vault,
+            nav_layout.vault.to_f64_tuple(),
+            true,
+            navbar::internal_page_matches(&chrome.url, "about:vault"),
+        ));
+        toolbar_controls.push(make_ctrl(
+            crate::a11y::BTN_PROFILE_ID,
+            ChromeHit::Profile,
+            NavControl::Profile,
+            nav_layout.profile.to_f64_tuple(),
+            true,
+            navbar::internal_page_matches(&chrome.url, "about:account"),
+        ));
+        toolbar_controls.push(make_ctrl(
+            crate::a11y::BTN_MENU_ID,
+            ChromeHit::Menu,
+            NavControl::Menu,
+            nav_layout.menu.to_f64_tuple(),
+            true,
+            chrome.menu_open,
+        ));
+        toolbar_controls
     }
 
     fn scroll_horizontal_tabs(&mut self, delta_steps: isize) {
@@ -4904,16 +5289,23 @@ impl BrowserApp {
             if count_changed {
                 if let Some(ref w) = self.omnibox_window {
                     let h = omnibox::omnibox_height(self.omnibox_suggestions.len());
-                    let ext_count = self
-                        .lock_browser()
-                        .profile
-                        .data
-                        .extensions
-                        .iter()
-                        .filter(|e| e.enabled)
-                        .take(MAX_TOOLBAR_EXTENSIONS)
-                        .count();
-                    let width_logical = (url_bar_right_edge(self.window_width, ext_count) - 194.0).max(200.0);
+                    let (ext_count, pins) = {
+                        let b = self.lock_browser();
+                        (
+                            b.profile
+                                .data
+                                .extensions
+                                .iter()
+                                .filter(|e| e.enabled)
+                                .take(MAX_TOOLBAR_EXTENSIONS)
+                                .count(),
+                            b.profile.data.settings.toolbar_pins,
+                        )
+                    };
+                    let width_logical = toolbar_layout(self.window_width, ext_count, pins)
+                        .url_bar
+                        .w
+                        .max(200.0);
                     let _ = w.request_inner_size(LogicalSize::new(width_logical, h));
                 }
             }
@@ -4938,18 +5330,23 @@ impl BrowserApp {
             .unwrap_or(PhysicalPosition::new(100, 50));
         let main_size = main_window.inner_size();
         let logical_w = main_size.width as f64 / scale;
-        let ext_count = self
-            .lock_browser()
-            .profile
-            .data
-            .extensions
-            .iter()
-            .filter(|e| e.enabled)
-            .take(MAX_TOOLBAR_EXTENSIONS)
-            .count();
-        let popup_w = (url_bar_right_edge(logical_w as f32, ext_count) - 194.0).max(200.0) as f64;
+        let (ext_count, pins) = {
+            let b = self.lock_browser();
+            (
+                b.profile
+                    .data
+                    .extensions
+                    .iter()
+                    .filter(|e| e.enabled)
+                    .take(MAX_TOOLBAR_EXTENSIONS)
+                    .count(),
+                b.profile.data.settings.toolbar_pins,
+            )
+        };
+        let url_rect = toolbar_layout(logical_w as f32, ext_count, pins).url_bar;
+        let popup_w = url_rect.w.max(200.0) as f64;
         let popup_h = omnibox::omnibox_height(self.omnibox_suggestions.len()) as f64;
-        let mut x = main_pos.x + (194.0 * scale).round() as i32;
+        let mut x = main_pos.x + (url_rect.x as f64 * scale).round() as i32;
         let mut y = main_pos.y + ((TAB_STRIP_HEIGHT + 40.0) as f64 * scale).round() as i32;
         let popup_w_px = (popup_w * scale).round() as i32;
         let popup_h_px = (popup_h * scale).round() as i32;
@@ -5138,6 +5535,10 @@ impl BrowserApp {
     }
 
     fn toggle_command_palette(&mut self) {
+        self.toggle_palette_with_query("");
+    }
+
+    fn toggle_palette_with_query(&mut self, query: &str) {
         if self.palette_open {
             self.close_palette_popup(true);
             return;
@@ -5150,6 +5551,7 @@ impl BrowserApp {
         self.close_menu_popup(false);
         self.close_omnibox();
         self.palette_query.clear();
+        self.palette_query.push_str(query);
         self.refresh_palette_items();
         self.palette_needs_open = true;
     }
@@ -5439,9 +5841,9 @@ impl BrowserApp {
             CommandAction::TogglePinActiveTab => self.toggle_pin_active_tab(),
             CommandAction::GroupActiveTab => self.group_active_tab(),
             action @ (CommandAction::AssignGroup(_) | CommandAction::RenameGroup(_) | CommandAction::ColorGroup(_)) => self.edit_group(action),
-            CommandAction::OpenSettings => self.navigate_active("about:settings"),
-            CommandAction::OpenHistory => self.navigate_active("about:history"),
-            CommandAction::OpenDownloads => self.navigate_active("about:downloads"),
+            CommandAction::OpenSettings => self.open_or_focus_internal_tab("about:settings"),
+            CommandAction::OpenHistory => self.open_or_focus_internal_tab("about:history"),
+            CommandAction::OpenDownloads => self.open_or_focus_internal_tab("about:downloads"),
             CommandAction::OpenVault => self.navigate_active("about:vault"),
         }
     }
@@ -5601,7 +6003,7 @@ impl BrowserApp {
     }
 
     fn toggle_menu(&mut self) {
-        self.menu_focused = false;
+        self.set_focused_toolbar_btn(None);
         if self.menu_open {
             self.close_menu_popup(true);
             return;
@@ -5769,7 +6171,7 @@ impl BrowserApp {
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::Escape) => {
                         self.close_menu_popup(true);
-                        self.menu_focused = true;
+                        self.set_focused_toolbar_btn(Some(ChromeHit::Menu));
                         if let Some(w) = &self.window { crate::win_focus::focus_parent_window(w); }
                         self.request_redraw();
                     }
@@ -5816,6 +6218,21 @@ impl BrowserApp {
                 .iter()
                 .filter(|d| d.state == crate::browser::DownloadState::InProgress)
                 .count();
+            let ext_count = browser
+                .profile
+                .data
+                .extensions
+                .iter()
+                .filter(|e| e.enabled)
+                .take(MAX_TOOLBAR_EXTENSIONS)
+                .count();
+            let logical_w = self
+                .window
+                .as_ref()
+                .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+                .unwrap_or(self.window_width);
+            let nav_layout =
+                toolbar_layout(logical_w, ext_count, browser.profile.data.settings.toolbar_pins);
             MenuPopupState {
                 user_display_name: profile.display_name.clone(),
                 user_avatar_color: profile.avatar_color,
@@ -5827,6 +6244,7 @@ impl BrowserApp {
                 split_view_active: self.split_view.active,
                 active_tab_pinned: browser.active_tab().is_some_and(|t| t.pinned),
                 active_download_count,
+                overflow_quick_actions: nav_layout.overflow_actions,
                 hovered: self.hovered_menu_action,
             }
         };
@@ -5902,8 +6320,8 @@ impl BrowserApp {
             MenuAction::BookmarksBarToggle => {
                 self.toggle_bookmarks_bar();
             }
-            MenuAction::History => self.navigate_active("about:history"),
-            MenuAction::Downloads => self.navigate_active("about:downloads"),
+            MenuAction::History => self.open_or_focus_internal_tab("about:history"),
+            MenuAction::Downloads => self.open_or_focus_internal_tab("about:downloads"),
             MenuAction::Extensions => self.navigate_active("about:extensions"),
             MenuAction::ClearData => {
                 self.lock_browser().clear_browsing_data();
@@ -5917,12 +6335,12 @@ impl BrowserApp {
             MenuAction::ToggleVerticalTabs => self.toggle_vertical_tabs(),
             MenuAction::ToggleSplitView => self.toggle_split_view(),
             MenuAction::TogglePinTab => self.toggle_pin_active_tab(),
-            MenuAction::CommandPalette => self.toggle_command_palette(),
+            MenuAction::CommandPalette => self.toggle_palette_with_query("@sekme "),
             MenuAction::Security => self.navigate_active("about:security"),
             MenuAction::Shield => self.navigate_active("about:shield"),
             MenuAction::Performance => self.navigate_active("about:performance"),
             MenuAction::Cookies => self.navigate_active("about:cookies"),
-            MenuAction::Settings => self.navigate_active("about:settings"),
+            MenuAction::Settings => self.open_or_focus_internal_tab("about:settings"),
             MenuAction::About => self.navigate_active("about:version"),
             MenuAction::Exit => {
                 self.request_exit(event_loop);
@@ -7516,6 +7934,15 @@ impl BrowserApp {
     }
 
     fn navigate_tab(&mut self, tab_id: u32, input: &str) {
+        if input.trim().starts_with("about:action/toggle-toolbar-pin/")
+            || input.trim() == "about:action/reset-toolbar-pins"
+        {
+            // The tab can have navigated since the IPC message was queued.
+            if !allow_internal_navigation(self.lock_browser().tab(tab_id).map(|t| t.url.as_str()), input) {
+                return;
+            }
+            self.set_focused_toolbar_btn(None);
+        }
         let is_active = self.lock_browser().active_tab_id() == Some(tab_id);
         if is_active {
             self.navigate_active(input);
@@ -7706,6 +8133,156 @@ impl BrowserApp {
         }
     }
 
+    fn toggle_toolbar_focus(&mut self) {
+        if self.focused_toolbar_btn.is_some() {
+            self.set_focused_toolbar_btn(None);
+            self.focus_target = FocusTarget::WebPage;
+            self.focus_active_webview();
+        } else {
+            self.close_omnibox();
+            let next = self.step_toolbar_focus(None, true);
+            self.set_focused_toolbar_btn(next);
+            if let Some(w) = &self.window {
+                crate::win_focus::focus_parent_window(w);
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn leave_url_editor(&mut self) {
+        self.close_omnibox();
+        self.focus_target = FocusTarget::WebPage;
+        self.url_input.anchor = None;
+        let mut browser = self.lock_browser();
+        if browser.url_bar_focused {
+            browser.blur_url_bar();
+        }
+    }
+
+    fn set_focused_toolbar_btn(&mut self, next: Option<ChromeHit>) {
+        if next.is_some() && self.focus_target == FocusTarget::UrlBar {
+            self.leave_url_editor();
+        }
+        self.focused_toolbar_btn = next;
+        self.menu_focused = next == Some(ChromeHit::Menu);
+    }
+
+    fn step_toolbar_focus(&self, current: Option<ChromeHit>, forward: bool) -> Option<ChromeHit> {
+        let (ext_count, pins, can_back, can_forward) = {
+            let browser = self.lock_browser();
+            let active_tab = browser.active_tab();
+            (
+                browser
+                    .profile
+                    .data
+                    .extensions
+                    .iter()
+                    .filter(|e| e.enabled)
+                    .take(MAX_TOOLBAR_EXTENSIONS)
+                    .count(),
+                browser.profile.data.settings.toolbar_pins,
+                active_tab.is_some_and(|t| t.history_pos > 0),
+                active_tab.is_some_and(|t| t.history_pos + 1 < t.history.len()),
+            )
+        };
+        let logical_width = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+            .unwrap_or(self.window_width);
+        let layout = toolbar_layout(logical_width, ext_count, pins);
+        let (back, next) = self.web_history();
+        layout
+            .step_focus(current.and_then(ChromeHit::to_nav), forward, can_back || back, can_forward || next)
+            .map(ChromeHit::from_nav)
+    }
+
+    fn open_or_focus_internal_tab(&mut self, target_url: &str) {
+        self.leave_url_editor();
+        self.set_focused_toolbar_btn(None);
+        let (id, created_new) = {
+            let mut browser = self.lock_browser();
+            let res = browser.open_or_focus_internal_tab(target_url);
+            browser.persist_session_ui();
+            res
+        };
+        if created_new && self.webview_recovery.is_exhausted() {
+            self.webview_recovery.request_manual_retry();
+        }
+        // Existing internal pages are snapshots. Rebuild their contents without
+        // creating a second tab or adding a redundant history entry.
+        let refresh = !created_new && self.webviews.contains_key(&id);
+        self.sync_webviews();
+        if refresh {
+            if let Some(view) = self.webviews.get(&id) {
+                let target = {
+                    let browser = self.lock_browser();
+                    let url = browser.tab(id).map_or(target_url, |tab| tab.url.as_str());
+                    browser.navigation_target_for_url(url)
+                };
+                apply_navigation_target(view, target);
+            }
+        }
+        self.tab_scroll_follow_active = true;
+        self.sidebar_scroll_follow_active = true;
+        self.refresh_autofill_banner_force();
+        self.request_redraw();
+    }
+
+    fn activate_toolbar_control(&mut self, event_loop: &ActiveEventLoop, control: ChromeHit) {
+        match control {
+            ChromeHit::Back => self.go_back_active(),
+            ChromeHit::Forward => self.go_forward_active(),
+            ChromeHit::Refresh => {
+                if !self.stop_loading_active() {
+                    self.reload_active();
+                }
+            }
+            ChromeHit::Home => {
+                let home = self.lock_browser().profile.data.settings.home_url.clone();
+                self.navigate_active(&home);
+            }
+            ChromeHit::FindToggle => self.toggle_find_bar(),
+            ChromeHit::SearchAction => {
+                let query = self.url_input.text.trim().to_string();
+                if self.focus_target == FocusTarget::UrlBar && !query.is_empty() {
+                    self.focus_target = FocusTarget::WebPage;
+                    self.url_input.anchor = None;
+                    {
+                        let mut b = self.lock_browser();
+                        b.url_bar_focused = false;
+                        b.url_bar_text = query.clone();
+                    }
+                    self.navigate_active(&query);
+                } else {
+                    self.focus_url_bar_and_select_all();
+                }
+            }
+            ChromeHit::Bookmark => {
+                self.lock_browser().toggle_bookmark_active();
+                self.request_redraw();
+            }
+            ChromeHit::QuickAccess(QuickAction::TabSearch) => {
+                self.toggle_palette_with_query("@sekme ");
+            }
+            ChromeHit::QuickAccess(action) => {
+                if let Some(target_url) = action.target_url() {
+                    self.open_or_focus_internal_tab(target_url);
+                }
+            }
+            ChromeHit::Extension(index) => {
+                #[cfg(windows)]
+                self.open_extension(event_loop, index, false);
+                #[cfg(not(windows))]
+                self.open_or_focus_internal_tab("about:extensions");
+            }
+            ChromeHit::Vault => self.open_or_focus_internal_tab("about:vault"),
+            ChromeHit::Profile => self.open_or_focus_internal_tab("about:account"),
+            ChromeHit::Menu => self.toggle_menu(),
+            _ => {}
+        }
+    }
+
     fn switch_to_tab_by_id(&mut self, tab_id: u32) {
         let mut browser = self.lock_browser();
         if browser.switch_to_tab_id(tab_id) {
@@ -7824,6 +8401,29 @@ impl BrowserApp {
         }
     }
 
+    // SPA history entries can exist only in the native WebView.
+    fn web_history(&self) -> (bool, bool) {
+        let Some(view) = self.active_webview() else { return (false, false) };
+        #[cfg(windows)]
+        {
+            use wry::WebViewExtWindows;
+            let (mut back, mut forward) = (windows::core::BOOL(0), windows::core::BOOL(0));
+            // Read WebView2 on the UI thread without holding the browser lock.
+            unsafe {
+                let native = view.webview();
+                let _ = native.CanGoBack(&mut back);
+                let _ = native.CanGoForward(&mut forward);
+            }
+            (back.as_bool(), forward.as_bool())
+        }
+        #[cfg(not(windows))]
+        {
+            // Wry does not expose back/forward availability on all platforms.
+            view.url().ok().filter(|s| s.starts_with("https:") || s.starts_with("http:"))
+                .map_or((false, false), |_| (true, true))
+        }
+    }
+
     fn go_back_active(&mut self) {
         let target_opt = {
             let mut browser = self.lock_browser();
@@ -7880,6 +8480,33 @@ impl BrowserApp {
             let _ = webview.evaluate_script("history.forward()");
         }
         self.request_redraw();
+    }
+
+    fn stop_loading_active(&mut self) -> bool {
+        let Some(id) = self.lock_browser().active_tab().filter(|tab| tab.loading).map(|t| t.id) else {
+            return false;
+        };
+        let Some(view) = self.webviews.get(&id) else { return false };
+        #[cfg(windows)]
+        let stopped = {
+            use wry::WebViewExtWindows;
+            // On the WebView's UI thread, outside the browser mutex.
+            unsafe { view.webview().Stop() }.is_ok()
+        };
+        #[cfg(not(windows))]
+        let stopped = view.evaluate_script("window.stop()").is_ok();
+        if stopped {
+            {
+                let mut browser = self.lock_browser();
+                if let Some(tab) = browser.active_tab_mut().filter(|t| t.id == id) {
+                    // Stop may cancel navigation before a Finished event arrives.
+                    tab.loading = false;
+                    browser.loading = false;
+                }
+            }
+            self.request_redraw();
+        }
+        true
     }
 
     fn reload_active(&mut self) {
@@ -7972,7 +8599,7 @@ impl BrowserApp {
     }
 
     fn focus_url_bar_and_select_all(&mut self) {
-        self.menu_focused = false;
+        self.set_focused_toolbar_btn(None);
         if let Ok(mut pending) = self.pending_webview_focus.lock() { *pending = None; }
         let url_text = {
             let mut b = self.lock_browser();
@@ -8043,7 +8670,7 @@ impl BrowserApp {
                     self.top_chrome_height(), self.current_sidebar_width()).is_none()
                 || self.lock_browser().tab(id).is_none() { return; }
         }
-        self.menu_focused = false;
+        self.set_focused_toolbar_btn(None);
         self.focus_target = FocusTarget::WebPage;
         self.url_input.anchor = None;
         self.lock_browser().blur_url_bar();
@@ -8365,7 +8992,7 @@ impl BrowserApp {
                 "prev-tab" => self.switch_to_prev_tab(),
                 "reopen-tab" => self.reopen_last_closed_tab(),
                 "toggle-bookmarks-bar" => self.toggle_bookmarks_bar(),
-                "history" => self.navigate_active("about:history"),
+                "history" => self.open_or_focus_internal_tab("about:history"),
                 "devtools" => self.open_devtools(),
                 "tab-1" => self.switch_to_tab_index(0),
                 "tab-2" => self.switch_to_tab_index(1),
@@ -8382,7 +9009,15 @@ impl BrowserApp {
                 "fullscreen" => self.toggle_fullscreen(),
                 "menu" => self.toggle_menu(),
                 "exit-fullscreen" => {
-                    self.exit_fullscreen();
+                    if self.fullscreen.is_active() {
+                        self.exit_fullscreen();
+                    } else {
+                        self.stop_loading_active();
+                    }
+                }
+                "home" => {
+                    let url = self.lock_browser().profile.data.settings.home_url.clone();
+                    self.navigate_active(&url);
                 }
                 "move-tab-left" => {
                     if self.lock_browser().move_active_tab_by(-1) {
@@ -8399,6 +9034,10 @@ impl BrowserApp {
                     }
                 }
                 "command-palette" => self.toggle_command_palette(),
+                "tab-search" => self.toggle_palette_with_query("@sekme "),
+                "toolbar-focus" => self.toggle_toolbar_focus(),
+                "downloads" => self.open_or_focus_internal_tab("about:downloads"),
+                "settings" => self.open_or_focus_internal_tab("about:settings"),
                 "toggle-vertical-tabs" => self.toggle_vertical_tabs(),
                 "toggle-split-view" => self.toggle_split_view(),
                 _ => {}
@@ -8975,7 +9614,7 @@ impl BrowserApp {
 
         let (
             frame,
-            chrome,
+            mut chrome,
             active_tab_id,
             tab_layout,
             sidebar_list,
@@ -9054,6 +9693,11 @@ impl BrowserApp {
             );
             chrome.is_maximized = self.is_maximized;
             chrome.split_view_active = split_active_flag;
+            chrome.find_bar_open = self.find_bar.open;
+            chrome.palette_open = self.palette_open;
+            chrome.menu_open = self.menu_open;
+            chrome.pressed_toolbar_btn = self.pressed_toolbar_btn;
+            chrome.focused_toolbar_btn = self.focused_toolbar_btn;
             if chrome.url_bar_focused {
                 chrome.url_bar_text = self.url_input.text.clone();
                 chrome.url_selection = self.url_input.selection_range();
@@ -9090,6 +9734,21 @@ impl BrowserApp {
                 page_background,
             )
         };
+        if !fullscreen_active {
+            let (back, forward) = self.web_history();
+            chrome.can_back |= back;
+            chrome.can_forward |= forward;
+            if let Some(nav) = self.focused_toolbar_btn.and_then(ChromeHit::to_nav) {
+                let layout = toolbar_layout(logical_width, chrome.toolbar_extensions.len(), chrome.toolbar_pins);
+                if layout.rect_of(nav).is_none()
+                    || (nav == NavControl::Back && !chrome.can_back)
+                    || (nav == NavControl::Forward && !chrome.can_forward)
+                {
+                    self.set_focused_toolbar_btn(None);
+                    chrome.focused_toolbar_btn = None;
+                }
+            }
+        }
         // Pikselleri yalnızca önbellek boşsa, tarayıcı kilidi bırakıldıktan sonra çiz.
         let page_pixmap = self.page_render_cache.rasterize(frame);
 
@@ -9227,7 +9886,7 @@ impl BrowserApp {
                 self.hovered_close_tab,
                 self.hovered_new_tab,
                 self.hovered_mute_tab,
-                if self.menu_focused { Some(ChromeHit::Menu) } else { self.hovered_toolbar_btn },
+                self.hovered_toolbar_btn,
                 &self.hovered_link_url,
                 self.loading_phase,
                 self.close_hover_alpha,
@@ -9720,6 +10379,12 @@ impl ChromeSnapshot {
             split_view_active: false,
             active_download_count,
             has_downloads,
+            toolbar_pins: browser.profile.data.settings.toolbar_pins,
+            find_bar_open: false,
+            palette_open: false,
+            menu_open: false,
+            pressed_toolbar_btn: None,
+            focused_toolbar_btn: None,
         }
     }
 }
@@ -10123,6 +10788,11 @@ pub fn is_authorized_extensions_ipc(source_url: &str, tab_url: Option<&str>) -> 
 /// tetiklemesini engeller.
 pub fn allow_internal_navigation(tab_url: Option<&str>, target: &str) -> bool {
     let target = target.trim();
+    if target.starts_with("about:action/toggle-toolbar-pin/")
+        || target == "about:action/reset-toolbar-pins"
+    {
+        return tab_url.is_some_and(|url| navbar::internal_page_matches(url, "about:settings"));
+    }
     if target.starts_with("about:sync-") && tab_url != Some("about:sync") {
         return false;
     }
@@ -10178,6 +10848,11 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
         "move-tab-left" => Some("move-tab-left"),
         "move-tab-right" => Some("move-tab-right"),
         "command-palette" => Some("command-palette"),
+        "tab-search" => Some("tab-search"),
+        "toolbar-focus" => Some("toolbar-focus"),
+        "home" => Some("home"),
+        "downloads" => Some("downloads"),
+        "settings" => Some("settings"),
         "toggle-vertical-tabs" => Some("toggle-vertical-tabs"),
         "toggle-split-view" => Some("toggle-split-view"),
         _ => None,
@@ -10483,8 +11158,14 @@ fn shortcut_forwarder_script() -> &'static str {
       action = 'toggle-bookmarks-bar';
     } else if (primary && e.shiftKey && k === 'l') {
       action = 'lock-vault';
-    } else if (primary && !e.shiftKey && !e.altKey && k === 'k') {
-      action = 'command-palette';
+    } else if (primary && !e.altKey && k === 'k') {
+      action = e.shiftKey ? 'tab-search' : 'command-palette';
+    } else if (!primary && !e.altKey && e.key === 'F6') {
+      action = 'toolbar-focus';
+    } else if (primary && !e.altKey && !e.shiftKey && k === 'j') {
+      action = 'downloads';
+    } else if (primary && !e.altKey && !e.shiftKey && k === ',') {
+      action = 'settings';
     } else if (primary && e.shiftKey && !e.altKey && k === 'v') {
       action = 'toggle-vertical-tabs';
     } else if (primary && e.shiftKey && !e.altKey && k === 's') {
@@ -10497,8 +11178,10 @@ fn shortcut_forwarder_script() -> &'static str {
       action = 'close-tab';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'd') {
       action = 'bookmark';
-    } else if (primary && !e.shiftKey && !e.altKey && k === 'h') {
+    } else if (primary && !e.shiftKey && !e.altKey && (k === 'h' || (k === 'y' && !editable))) {
       action = 'history';
+    } else if (e.altKey && !primary && e.key === 'Home') {
+      action = 'home';
     } else if (e.key === 'F10') {
       action = 'menu';
     } else if (e.key === 'F11') {
@@ -12202,7 +12885,6 @@ fn draw_split_divider(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn draw_toolbar(
     pixmap: &mut Pixmap,
     width: f32,
@@ -12223,60 +12905,79 @@ fn draw_toolbar(
         palette.toolbar_bg,
     );
 
-    let btn_y = y + 8.0 * scale;
+    let layout = toolbar_layout(
+        logical_width,
+        chrome.toolbar_extensions.len(),
+        chrome.toolbar_pins,
+    );
+    let btn_state = |hit: ChromeHit, enabled: bool, selected: bool| ToolbarBtnState {
+        enabled,
+        hovered: enabled && hovered_toolbar_btn == Some(hit),
+        pressed: enabled && chrome.pressed_toolbar_btn == Some(hit),
+        focused: enabled && chrome.focused_toolbar_btn == Some(hit),
+        selected,
+    };
 
-    // Back button
-    let back_hover = hovered_toolbar_btn == Some(ChromeHit::Back);
-    draw_nav_button(pixmap, 12.0 * scale, btn_y, "back", chrome.can_back, back_hover, scale, palette);
-    // Forward button
-    let fwd_hover = hovered_toolbar_btn == Some(ChromeHit::Forward);
-    draw_nav_button(pixmap, 48.0 * scale, btn_y, "forward", chrome.can_forward, fwd_hover, scale, palette);
-    // Refresh button
-    let refresh_hover = hovered_toolbar_btn == Some(ChromeHit::Refresh);
-    draw_nav_button(
+    // Left navigation buttons (32x32 from unified ToolbarLayout)
+    draw_toolbar_button(
         pixmap,
-        84.0 * scale,
-        btn_y,
+        layout.back,
+        "back",
+        btn_state(ChromeHit::Back, chrome.can_back, false),
+        scale,
+        palette,
+    );
+    draw_toolbar_button(
+        pixmap,
+        layout.forward,
+        "forward",
+        btn_state(ChromeHit::Forward, chrome.can_forward, false),
+        scale,
+        palette,
+    );
+    draw_toolbar_button(
+        pixmap,
+        layout.refresh,
         if chrome.loading { "close" } else { "refresh" },
-        true,
-        refresh_hover,
+        btn_state(ChromeHit::Refresh, true, chrome.loading),
         scale,
         palette,
     );
-    // Home button
-    let home_hover = hovered_toolbar_btn == Some(ChromeHit::Home);
-    draw_nav_button(pixmap, 120.0 * scale, btn_y, "home", true, home_hover, scale, palette);
-    // Find toggle button (Ctrl+F)
-    let find_hover = hovered_toolbar_btn == Some(ChromeHit::FindToggle);
-    draw_nav_button(
-        pixmap,
-        156.0 * scale,
-        btn_y,
-        "search",
-        true,
-        find_hover,
-        scale,
-        palette,
-    );
+    if let Some(home_rect) = layout.home {
+        draw_toolbar_button(
+            pixmap,
+            home_rect,
+            "home",
+            btn_state(ChromeHit::Home, true, false),
+            scale,
+            palette,
+        );
+    }
+    if let Some(find_rect) = layout.find_toggle {
+        draw_toolbar_button(
+            pixmap,
+            find_rect,
+            "search",
+            btn_state(ChromeHit::FindToggle, true, chrome.find_bar_open),
+            scale,
+            palette,
+        );
+    }
 
-    // URL bar (Chrome Refresh pill)
-    let address_x = 194.0 * scale;
-    let url_right_logical = url_bar_right_edge(logical_width, chrome.toolbar_extensions.len());
-    let address_w = (url_right_logical - 194.0).max(140.0) * scale;
-    let url_y = y + 7.0 * scale;
-    let url_h = 32.0 * scale;
+    // URL bar (single consistent layout rect)
+    let address_x = layout.url_bar.x * scale;
+    let address_w = layout.url_bar.w * scale;
+    let url_y = layout.url_bar.y * scale;
+    let url_h = layout.url_bar.h * scale;
     let url_r = 16.0 * scale;
 
-    // URL bar background
-    let url_bg = if chrome.url_bar_focused {
-        palette.popup_card_bg
-    } else {
-        palette.url_bar_bg
-    };
-    fill_rounded_rect(pixmap, address_x, url_y, address_w, url_h, url_r, url_bg);
-
-    // Focus border
-    if chrome.url_bar_focused {
+    if layout.url_bar.w > 0.0 {
+        let url_bg = if chrome.url_bar_focused {
+            palette.popup_card_bg
+        } else {
+            palette.url_bar_bg
+        };
+        fill_rounded_rect(pixmap, address_x, url_y, address_w, url_h, url_r, url_bg);
         stroke_rounded_rect(
             pixmap,
             address_x,
@@ -12284,183 +12985,329 @@ fn draw_toolbar(
             address_w,
             url_h,
             url_r,
-            1.5 * scale,
-            palette.url_bar_focus_border,
+            if chrome.url_bar_focused {
+                1.5 * scale
+            } else {
+                1.0 * scale
+            },
+            if chrome.url_bar_focused {
+                palette.url_bar_focus_border
+            } else {
+                palette.url_bar_border
+            },
+        );
+
+        // Lock / security indicator
+        let is_start_placeholder = !chrome.url_bar_focused
+            && (chrome.url.is_empty()
+                || chrome.url == "about:welcome"
+                || chrome.url == "about:blank");
+        let is_https = chrome.url.starts_with("https://");
+        let is_http = chrome.url.starts_with("http://");
+        let lock_color = if is_https {
+            palette.success
+        } else {
+            palette.icon_muted
+        };
+        let lock_icon_name = if is_https {
+            "lock"
+        } else if is_http {
+            "globe"
+        } else {
+            "search"
+        };
+        if layout.url_bar.w >= 40.0 {
+            icons::draw_icon(
+                pixmap,
+                lock_icon_name,
+                address_x + 10.0 * scale,
+                url_y + 8.5 * scale,
+                15.0 * scale,
+                lock_color,
+            );
+        }
+
+        // Optional in-bar Turkish action tooltip pill for hovered/focused toolbar buttons
+        let tooltip_info = if !chrome.url_bar_focused && layout.url_bar.w >= 260.0 {
+            chrome
+                .focused_toolbar_btn
+                .or(hovered_toolbar_btn)
+                .filter(|&hit| hit != ChromeHit::UrlBar)
+                .and_then(ChromeHit::to_nav)
+                .map(|nav| layout.tooltip_for(nav, chrome.active_download_count, chrome.loading))
+        } else {
+            None
+        };
+        let has_zoom_pill =
+            chrome.zoom_percent != DEFAULT_ZOOM_PERCENT && layout.can_show_zoom();
+        let (text_x_logical, mut max_text_w_logical) = layout.url_text_bounds(has_zoom_pill);
+        let tip_pill = tooltip_info.as_deref().and_then(|label| {
+            let max_pill_w = (max_text_w_logical - 90.0).min(220.0);
+            if max_pill_w < 84.0 {
+                return None;
+            }
+            let fitted = fit_text_exact(label, 10.5, max_pill_w - 14.0);
+            let pill_w =
+                (crate::render::measure_ui_text_width(&fitted, 10.5) + 14.0).clamp(54.0, max_pill_w);
+            let right_edge = text_x_logical + max_text_w_logical;
+            let pill_x = right_edge - pill_w;
+            max_text_w_logical = (max_text_w_logical - pill_w - 8.0).max(0.0);
+            Some((fitted, pill_x, pill_w))
+        });
+
+        let url_display = if chrome.url_bar_focused {
+            chrome.url_bar_text.as_str()
+        } else if is_start_placeholder {
+            "Arama yapın veya URL girin"
+        } else {
+            chrome.url.as_str()
+        };
+        let url_color = if chrome.url_bar_focused {
+            palette.text_primary
+        } else if is_start_placeholder {
+            palette.text_muted
+        } else {
+            palette.text_secondary
+        };
+        let text_x = text_x_logical * scale;
+        let text_y = url_y + 9.0 * scale;
+        let max_text_w = max_text_w_logical * scale;
+        let font_px = 13.0 * scale;
+        if max_text_w > 8.0 * scale {
+            let (offset, url_text) = if chrome.url_bar_focused {
+                let (offset, view) = crate::url_input::address_view(
+                    url_display,
+                    chrome.url_cursor_char,
+                    (max_text_w - 2.0 * scale).max(0.0),
+                    |s| crate::render::measure_ui_text_width(s, font_px),
+                );
+                (offset, view.to_string())
+            } else {
+                (0, fit_text_exact(url_display, 13.0, max_text_w / scale))
+            };
+
+            if chrome.url_bar_focused {
+                if let Some((sel_start, sel_end)) = chrome.url_selection {
+                    let sel_start = sel_start.saturating_sub(offset);
+                    let sel_end = sel_end.saturating_sub(offset);
+                    let before_sel: String = url_text.chars().take(sel_start).collect();
+                    let selected_str: String = url_text
+                        .chars()
+                        .skip(sel_start)
+                        .take(sel_end.saturating_sub(sel_start))
+                        .collect();
+                    let sx =
+                        crate::render::measure_ui_text_width(&before_sel, font_px).min(max_text_w);
+                    let sw = crate::render::measure_ui_text_width(&selected_str, font_px)
+                        .min((max_text_w - sx).max(0.0));
+                    if sw > 0.0 {
+                        crate::render::fill_solid_rect(
+                            pixmap,
+                            text_x + sx,
+                            text_y - 1.0 * scale,
+                            sw,
+                            16.0 * scale,
+                            if palette.is_dark {
+                                palette.accent_soft
+                            } else {
+                                Color::new(174, 203, 250, 180)
+                            },
+                        );
+                    }
+                }
+            }
+
+            crate::render::draw_ui_text(
+                pixmap,
+                &url_text,
+                text_x,
+                text_y,
+                max_text_w,
+                font_px,
+                url_color,
+                TextAlign::Left,
+            );
+
+            if chrome.url_bar_focused {
+                let before_cursor: String = url_text
+                    .chars()
+                    .take(chrome.url_cursor_char.saturating_sub(offset))
+                    .collect();
+                let caret_offset =
+                    crate::render::measure_ui_text_width(&before_cursor, font_px).min(max_text_w);
+                crate::render::fill_solid_rect(
+                    pixmap,
+                    text_x + caret_offset,
+                    text_y,
+                    1.5 * scale,
+                    14.0 * scale,
+                    palette.text_primary,
+                );
+            }
+        }
+
+        if let Some((label, pill_x, pill_w)) = tip_pill {
+            let py = url_y + 6.0 * scale;
+            let ph = 20.0 * scale;
+            fill_rounded_rect(
+                pixmap,
+                pill_x * scale,
+                py,
+                pill_w * scale,
+                ph,
+                10.0 * scale,
+                palette.popup_card_bg,
+            );
+            stroke_rounded_rect(
+                pixmap,
+                pill_x * scale,
+                py,
+                pill_w * scale,
+                ph,
+                10.0 * scale,
+                1.0 * scale,
+                palette.popup_border,
+            );
+            crate::render::draw_ui_text(
+                pixmap,
+                &label,
+                pill_x * scale,
+                py + 4.5 * scale,
+                pill_w * scale,
+                10.5 * scale,
+                palette.text_primary,
+                TextAlign::Center,
+            );
+        }
+
+        // Zoom pill inside URL bar (left of search button) when zoom != 100%
+        if let Some(search_rect) = layout.search_action {
+            if has_zoom_pill {
+                let zoom_label = format!("{}%", chrome.zoom_percent);
+                crate::render::draw_ui_text(
+                    pixmap,
+                    &zoom_label,
+                    (search_rect.x - 44.0) * scale,
+                    url_y + 10.5 * scale,
+                    40.0 * scale,
+                    11.0 * scale,
+                    palette.accent,
+                    TextAlign::Right,
+                );
+            }
+
+            // Search action button inside URL bar (32x32)
+            draw_toolbar_button_tinted(
+                pixmap,
+                search_rect,
+                "search",
+                btn_state(ChromeHit::SearchAction, true, false),
+                Some(palette.icon_muted),
+                true,
+                scale,
+                palette,
+            );
+        }
+
+        // Bookmark star button inside URL bar (32x32)
+        if let Some(bm_rect) = layout.bookmark {
+            let star_tint = if chrome.bookmarked {
+                Some(Color::new(251, 188, 4, 255))
+            } else {
+                Some(palette.icon_muted)
+            };
+            draw_toolbar_button_tinted(
+                pixmap,
+                bm_rect,
+                if chrome.bookmarked {
+                    "star"
+                } else {
+                    "star_outline"
+                },
+                btn_state(ChromeHit::Bookmark, true, false),
+                star_tint,
+                true,
+                scale,
+                palette,
+            );
+        }
+    }
+
+    // Subtle vertical divider between URL bar and quick access buttons
+    if let Some(div_x) = layout.divider_after_url {
+        crate::render::fill_solid_rect(
+            pixmap,
+            div_x * scale,
+            y + 13.0 * scale,
+            1.0 * scale,
+            20.0 * scale,
+            palette.toolbar_border,
         );
     }
 
-    // Lock/security icon
-    let is_https = chrome.url.starts_with("https://");
-    let lock_color = if is_https {
-        palette.success
-    } else {
-        palette.icon_muted
-    };
-    let lock_icon_name = if is_https { "lock" } else { "search" };
-    icons::draw_icon(
-        pixmap,
-        lock_icon_name,
-        address_x + 11.0 * scale,
-        y + 15.0 * scale,
-        15.0 * scale,
-        lock_color,
-    );
+    // Customizable quick access buttons immediately to the right of the URL bar
+    let mut downloads_visible = false;
+    for &(action, rect) in &layout.quick_actions {
+        if action == QuickAction::Downloads {
+            downloads_visible = true;
+        }
+        let selected = match action {
+            QuickAction::TabSearch => chrome.palette_open,
+            _ => action
+                .target_url()
+                .is_some_and(|target| navbar::internal_page_matches(&chrome.url, target)),
+        };
+        let state = btn_state(ChromeHit::QuickAccess(action), true, selected);
+        draw_toolbar_button(pixmap, rect, action.icon_name(), state, scale, palette);
 
-    // URL text - show typed text when focused, hide raw about:welcome / about:blank as placeholder
-    let is_start_placeholder = !chrome.url_bar_focused
-        && (chrome.url.is_empty()
-            || chrome.url == "about:welcome"
-            || chrome.url == "about:blank");
-    let url_display = if chrome.url_bar_focused {
-        chrome.url_bar_text.as_str()
-    } else if is_start_placeholder {
-        "Arama yapın veya URL girin"
-    } else {
-        chrome.url.as_str()
-    };
-    let url_color = if chrome.url_bar_focused {
-        palette.text_primary
-    } else if is_start_placeholder {
-        palette.text_muted
-    } else {
-        palette.text_secondary
-    };
-    let text_x = address_x + 32.0 * scale;
-    let text_y = y + 16.0 * scale;
-    let max_text_w = (address_w - 110.0 * scale).max(0.0);
-    let font_px = 13.0 * scale;
-    let (offset, url_text) = if chrome.url_bar_focused {
-        let (offset, view) = crate::url_input::address_view(url_display, chrome.url_cursor_char,
-            (max_text_w - 2.0 * scale).max(0.0), |s| crate::render::measure_ui_text_width(s, font_px));
-        (offset, view.to_string())
-    } else { (0, fit_text_exact(url_display, 13.0, max_text_w / scale)) };
-
-    // Selection highlight behind text when focused
-    if chrome.url_bar_focused {
-        if let Some((sel_start, sel_end)) = chrome.url_selection {
-            let sel_start = sel_start.saturating_sub(offset);
-            let sel_end = sel_end.saturating_sub(offset);
-            let before_sel: String = url_text.chars().take(sel_start).collect();
-            let selected_str: String = url_text
-                .chars()
-                .skip(sel_start)
-                .take(sel_end.saturating_sub(sel_start))
-                .collect();
-            let sx = crate::render::measure_ui_text_width(&before_sel, font_px).min(max_text_w);
-            let sw = crate::render::measure_ui_text_width(&selected_str, font_px)
-                .min((max_text_w - sx).max(0.0));
-            if sw > 0.0 {
-                crate::render::fill_solid_rect(
+        if action == QuickAction::Downloads {
+            if let Some(badge) = navbar::format_download_badge(chrome.active_download_count) {
+                let badge_w = if badge.len() > 1 { 17.0 } else { 14.0 };
+                let badge_h = 13.0;
+                let bx = (rect.right() - badge_w + 1.0) * scale;
+                let by = (rect.y + 1.0) * scale;
+                fill_rounded_rect(
                     pixmap,
-                    text_x + sx,
-                    text_y - 1.0 * scale,
-                    sw,
-                    16.0 * scale,
-                    if palette.is_dark {
-                        palette.accent_soft
-                    } else {
-                        Color::new(174, 203, 250, 180)
-                    },
+                    bx,
+                    by,
+                    badge_w * scale,
+                    badge_h * scale,
+                    6.5 * scale,
+                    palette.accent,
+                );
+                let ink = crate::theme::contrast_text_on(palette.accent);
+                crate::render::draw_ui_text(
+                    pixmap,
+                    &badge,
+                    bx,
+                    by + 1.5 * scale,
+                    badge_w * scale,
+                    9.5 * scale,
+                    ink,
+                    TextAlign::Center,
+                );
+            } else if chrome.has_downloads {
+                fill_rounded_rect(
+                    pixmap,
+                    (rect.right() - 8.0) * scale,
+                    (rect.y + 3.0) * scale,
+                    6.0 * scale,
+                    6.0 * scale,
+                    3.0 * scale,
+                    palette.success,
                 );
             }
         }
     }
 
-    crate::render::draw_ui_text(
-        pixmap,
-        &url_text,
-        text_x,
-        text_y,
-        max_text_w,
-        font_px,
-        url_color,
-        TextAlign::Left,
-    );
-
-    // Cursor indicator when focused (accurate cosmic-text width)
-    if chrome.url_bar_focused {
-        let before_cursor: String = url_text.chars().take(chrome.url_cursor_char.saturating_sub(offset)).collect();
-        let caret_offset =
-            crate::render::measure_ui_text_width(&before_cursor, font_px).min(max_text_w);
-        crate::render::fill_solid_rect(
-            pixmap,
-            text_x + caret_offset,
-            text_y,
-            1.5 * scale,
-            14.0 * scale,
-            palette.text_primary,
-        );
-    }
-
-    // Search action button inside URL bar (left of bookmark star)
-    let search_hover = hovered_toolbar_btn == Some(ChromeHit::SearchAction);
-    let search_x = address_x + address_w - 68.0 * scale;
-    let search_y = y + 11.0 * scale;
-    if search_hover {
-        fill_rounded_rect(
-            pixmap,
-            search_x,
-            search_y,
-            24.0 * scale,
-            24.0 * scale,
-            12.0 * scale,
-            palette.popup_hover_bg,
-        );
-    }
-    let search_icon_color = if search_hover {
-        palette.text_primary
-    } else {
-        palette.icon_muted
-    };
-    icons::draw_icon(
-        pixmap,
-        "search",
-        search_x + 4.0 * scale,
-        search_y + 4.0 * scale,
-        16.0 * scale,
-        search_icon_color,
-    );
-
-    // Star/bookmark button
-    let star_hover = hovered_toolbar_btn == Some(ChromeHit::Bookmark);
-    let star_color = if chrome.bookmarked {
-        Color::new(251, 188, 4, 255)
-    } else if star_hover {
-        palette.text_primary
-    } else {
-        palette.icon_muted
-    };
-    icons::draw_icon(
-        pixmap,
-        if chrome.bookmarked { "star" } else { "star_outline" },
-        address_x + address_w - 34.0 * scale,
-        y + 14.0 * scale,
-        18.0 * scale,
-        star_color,
-    );
-
-    // Installed & enabled extension logos (left of Vault button)
-    let visible_exts = visible_toolbar_ext_count(logical_width, chrome.toolbar_extensions.len());
-    for idx in 0..visible_exts {
-        let (bx, by, bw, bh) = extension_btn_rect(logical_width, visible_exts, idx);
-        let btn_x = bx * scale;
-        let btn_y_ext = by * scale;
-        let btn_w = bw * scale;
-        let btn_h = bh * scale;
-        if hovered_toolbar_btn == Some(ChromeHit::Extension(idx)) {
-            fill_rounded_rect(
-                pixmap,
-                btn_x,
-                btn_y_ext,
-                btn_w,
-                btn_h,
-                (bw * 0.5) * scale,
-                palette.popup_hover_bg,
-            );
-        }
+    // Installed & enabled extension buttons (32x32 from unified ToolbarLayout)
+    for (idx, &rect) in layout.extensions.iter().enumerate() {
+        let state = btn_state(ChromeHit::Extension(idx), true, false);
+        draw_toolbar_button_surface(pixmap, rect, state, false, scale, palette);
+        let press_y = if state.pressed { 1.0 * scale } else { 0.0 };
         let draw_size = EXT_ICON_DRAW_SIZE * scale;
-        let icon_x = btn_x + (btn_w - draw_size) * 0.5;
-        let icon_y = btn_y_ext + (btn_h - draw_size) * 0.5;
+        let icon_x = rect.x * scale + (rect.w * scale - draw_size) * 0.5;
+        let icon_y = rect.y * scale + (rect.h * scale - draw_size) * 0.5 + press_y;
         if let Some(Some(icon_pm)) = ext_icons.get(idx) {
             let sx = draw_size / icon_pm.width().max(1) as f32;
             let sy = draw_size / icon_pm.height().max(1) as f32;
@@ -12495,52 +13342,77 @@ fn draw_toolbar(
         }
     }
 
-    // Vault button (OxiVault key icon)
-    let vault_x = width - 114.0 * scale;
-    let vault_hover = hovered_toolbar_btn == Some(ChromeHit::Vault);
-    if vault_hover {
-        fill_rounded_rect(
+    // Subtle vertical divider before core right controls
+    if let Some(div_x) = layout.divider_before_right {
+        crate::render::fill_solid_rect(
             pixmap,
-            vault_x,
-            y + 9.0 * scale,
-            28.0 * scale,
-            28.0 * scale,
-            14.0 * scale,
-            palette.popup_hover_bg,
+            div_x * scale,
+            y + 13.0 * scale,
+            1.0 * scale,
+            20.0 * scale,
+            palette.toolbar_border,
         );
     }
+
+    // Vault button (OxiVault key icon, 32x32)
     let vault_color = match chrome.vault_state {
         crate::vault_locker::VaultLockState::Unlocked => palette.success,
         crate::vault_locker::VaultLockState::Locked => Color::new(217, 119, 6, 255),
         crate::vault_locker::VaultLockState::Uninitialized => palette.icon_muted,
     };
-    icons::draw_icon(
+    draw_toolbar_button_tinted(
         pixmap,
+        layout.vault,
         "key",
-        vault_x + 4.0 * scale,
-        y + 13.0 * scale,
-        20.0 * scale,
-        vault_color,
+        btn_state(
+            ChromeHit::Vault,
+            true,
+            navbar::internal_page_matches(&chrome.url, "about:vault"),
+        ),
+        Some(vault_color),
+        false,
+        scale,
+        palette,
     );
 
-    // Profile button
-    let prof_x = width - 78.0 * scale;
-    let prof_hover = hovered_toolbar_btn == Some(ChromeHit::Profile);
+    // Profile button (32x32)
+    let prof_state = btn_state(
+        ChromeHit::Profile,
+        true,
+        navbar::internal_page_matches(&chrome.url, "about:account"),
+    );
+    let prof_rect = layout.profile;
+    let prof_x = prof_rect.x * scale;
+    let prof_y = prof_rect.y * scale;
+    let prof_s = prof_rect.w * scale;
+    let avatar_pad = 2.0 * scale;
+    let avatar_d = (prof_rect.w - 4.0) * scale;
     if chrome.user_signed_in {
         let avatar_r = ((chrome.user_avatar_color >> 16) & 0xFF) as u8;
         let avatar_g = ((chrome.user_avatar_color >> 8) & 0xFF) as u8;
         let avatar_b = (chrome.user_avatar_color & 0xFF) as u8;
-        let prof_bg = if prof_hover {
-            Color::new(
-                avatar_r.saturating_sub(20),
-                avatar_g.saturating_sub(20),
-                avatar_b.saturating_sub(20),
-                255,
-            )
+        let delta = if prof_state.pressed {
+            34
+        } else if prof_state.hovered {
+            18
         } else {
-            Color::new(avatar_r, avatar_g, avatar_b, 255)
+            0
         };
-        fill_rounded_rect(pixmap, prof_x, y + 9.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, prof_bg);
+        let prof_bg = Color::new(
+            avatar_r.saturating_sub(delta),
+            avatar_g.saturating_sub(delta),
+            avatar_b.saturating_sub(delta),
+            255,
+        );
+        fill_rounded_rect(
+            pixmap,
+            prof_x + avatar_pad,
+            prof_y + avatar_pad,
+            avatar_d,
+            avatar_d,
+            avatar_d * 0.5,
+            prof_bg,
+        );
         let initial = chrome
             .user_display_name
             .chars()
@@ -12548,38 +13420,63 @@ fn draw_toolbar(
             .unwrap_or('K')
             .to_uppercase()
             .to_string();
+        let press_y = if prof_state.pressed { 1.0 * scale } else { 0.0 };
         crate::render::draw_ui_text(
             pixmap,
             &initial,
             prof_x,
-            y + 12.0 * scale,
-            28.0 * scale,
-            14.0 * scale,
-            Color::WHITE,
+            prof_y + 4.5 * scale + press_y,
+            prof_s,
+            13.5 * scale,
+            crate::theme::contrast_text_on(prof_bg),
             TextAlign::Center,
         );
+        if prof_state.focused {
+            stroke_rounded_rect(
+                pixmap,
+                prof_x,
+                prof_y,
+                prof_s,
+                prof_s,
+                16.0 * scale,
+                2.0 * scale,
+                palette.url_bar_focus_border,
+            );
+        } else if prof_state.selected {
+            stroke_rounded_rect(
+                pixmap,
+                prof_x,
+                prof_y,
+                prof_s,
+                prof_s,
+                16.0 * scale,
+                1.5 * scale,
+                palette.accent,
+            );
+        }
     } else {
-        let prof_bg = if prof_hover {
-            palette.btn_hover_bg
-        } else {
-            palette.popup_hover_bg
-        };
-        fill_rounded_rect(pixmap, prof_x, y + 9.0 * scale, 28.0 * scale, 28.0 * scale, 14.0 * scale, prof_bg);
-        crate::icons::draw_icon(
+        draw_toolbar_button_tinted(
             pixmap,
+            prof_rect,
             "person",
-            prof_x + 5.0 * scale,
-            y + 14.0 * scale,
-            18.0 * scale,
-            palette.icon_muted,
+            prof_state,
+            Some(palette.icon_muted),
+            false,
+            scale,
+            palette,
         );
     }
 
-    // Menu button (3-nokta Chrome tarzı açılır menü) + subtle download badge dot
-    let menu_x = width - 42.0 * scale;
-    let menu_hover = hovered_toolbar_btn == Some(ChromeHit::Menu);
-    draw_nav_button(pixmap, menu_x, btn_y, "more_vert", true, menu_hover, scale, palette);
-    if chrome.active_download_count > 0 || chrome.has_downloads {
+    // Menu ("Diğer") button (32x32)
+    draw_toolbar_button(
+        pixmap,
+        layout.menu,
+        "more_vert",
+        btn_state(ChromeHit::Menu, true, chrome.menu_open),
+        scale,
+        palette,
+    );
+    if !downloads_visible && (chrome.active_download_count > 0 || chrome.has_downloads) {
         let dot_color = if chrome.active_download_count > 0 {
             palette.accent
         } else {
@@ -12587,27 +13484,34 @@ fn draw_toolbar(
         };
         fill_rounded_rect(
             pixmap,
-            menu_x + 21.0 * scale,
-            btn_y + 4.0 * scale,
+            (layout.menu.right() - 8.0) * scale,
+            (layout.menu.y + 3.0) * scale,
+            6.5 * scale,
+            6.5 * scale,
+            3.25 * scale,
+            dot_color,
+        );
+    } else if !layout.overflow_actions.is_empty() {
+        let dx = (layout.menu.right() - 8.5) * scale;
+        let dy = (layout.menu.y + 3.0) * scale;
+        fill_rounded_rect(
+            pixmap,
+            dx,
+            dy,
             6.0 * scale,
             6.0 * scale,
             3.0 * scale,
-            dot_color,
-        );
-    }
-
-    // Zoom pill inside URL bar (right side, left of search button) when zoom != 100%
-    if chrome.zoom_percent != DEFAULT_ZOOM_PERCENT {
-        let zoom_label = format!("{}%", chrome.zoom_percent);
-        crate::render::draw_ui_text(
-            pixmap,
-            &zoom_label,
-            address_x + address_w - 112.0 * scale,
-            y + 18.0 * scale,
-            40.0 * scale,
-            11.0 * scale,
             palette.accent,
-            TextAlign::Right,
+        );
+        stroke_rounded_rect(
+            pixmap,
+            dx,
+            dy,
+            6.0 * scale,
+            6.0 * scale,
+            3.0 * scale,
+            1.0 * scale,
+            palette.toolbar_bg,
         );
     }
 }
@@ -12674,30 +13578,110 @@ fn draw_empty_page(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_nav_button(
+fn draw_toolbar_button_surface(
     pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    icon: &str,
-    enabled: bool,
-    hover: bool,
+    rect: navbar::NavRect,
+    state: ToolbarBtnState,
+    round_pill: bool,
     scale: f32,
     palette: &ThemePalette,
 ) {
-    let bg = if hover {
-        palette.popup_hover_bg
-    } else {
-        palette.toolbar_bg
-    };
-    let fg = if enabled {
-        palette.icon_default
-    } else {
-        palette.tab_divider
-    };
+    let x = rect.x * scale;
+    let y = rect.y * scale;
+    let w = rect.w * scale;
+    let h = rect.h * scale;
+    let radius = if round_pill { 14.0 * scale } else { 8.0 * scale };
+    let inset = if round_pill { 3.0 * scale } else { 1.0 * scale };
+    let sx = x + inset;
+    let sy = y + inset;
+    let sw = (w - inset * 2.0).max(0.0);
+    let sh = (h - inset * 2.0).max(0.0);
 
-    fill_rounded_rect(pixmap, x, y, 30.0 * scale, 30.0 * scale, 15.0 * scale, bg);
-    icons::draw_icon(pixmap, icon, x + 7.0 * scale, y + 7.0 * scale, 16.0 * scale, fg);
+    if state.enabled {
+        if state.pressed {
+            fill_rounded_rect(pixmap, sx, sy, sw, sh, radius, palette.btn_pressed_bg);
+            stroke_rounded_rect(pixmap, sx, sy, sw, sh, radius, 1.0 * scale, palette.toolbar_border);
+        } else if state.selected {
+            fill_rounded_rect(pixmap, sx, sy, sw, sh, radius, palette.accent_soft);
+            stroke_rounded_rect(pixmap, sx, sy, sw, sh, radius, 1.0 * scale, palette.accent);
+            // Durumu yalnızca renkle anlatmamak için alt aktif gösterge çubuğu.
+            let bar_w = 14.0 * scale;
+            fill_rounded_rect(
+                pixmap,
+                x + (w - bar_w) * 0.5,
+                y + h - 3.5 * scale,
+                bar_w,
+                2.0 * scale,
+                1.0 * scale,
+                palette.accent,
+            );
+        } else if state.hovered {
+            fill_rounded_rect(pixmap, sx, sy, sw, sh, radius, palette.popup_hover_bg);
+            stroke_rounded_rect(pixmap, sx, sy, sw, sh, radius, 1.0 * scale, palette.toolbar_border);
+        }
+    }
+
+    if state.focused && state.enabled {
+        stroke_rounded_rect(
+            pixmap,
+            x,
+            y,
+            w,
+            h,
+            if round_pill { 16.0 * scale } else { 9.0 * scale },
+            2.0 * scale,
+            palette.url_bar_focus_border,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_toolbar_button_tinted(
+    pixmap: &mut Pixmap,
+    rect: navbar::NavRect,
+    icon: &str,
+    state: ToolbarBtnState,
+    tint: Option<Color>,
+    round_pill: bool,
+    scale: f32,
+    palette: &ThemePalette,
+) {
+    draw_toolbar_button_surface(pixmap, rect, state, round_pill, scale, palette);
+    let fg = if !state.enabled {
+        palette.tab_divider
+    } else if state.selected {
+        palette.accent
+    } else if state.hovered || state.pressed {
+        palette.text_primary
+    } else {
+        tint.unwrap_or(palette.icon_default)
+    };
+    let icon_size = 17.0 * scale;
+    let press_y = if state.enabled && state.pressed {
+        1.0 * scale
+    } else {
+        0.0
+    };
+    icons::draw_icon(
+        pixmap,
+        icon,
+        rect.x * scale + (rect.w * scale - icon_size) * 0.5,
+        rect.y * scale + (rect.h * scale - icon_size) * 0.5 + press_y,
+        icon_size,
+        fg,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_toolbar_button(
+    pixmap: &mut Pixmap,
+    rect: navbar::NavRect,
+    icon: &str,
+    state: ToolbarBtnState,
+    scale: f32,
+    palette: &ThemePalette,
+) {
+    draw_toolbar_button_tinted(pixmap, rect, icon, state, None, false, scale, palette);
 }
 
 /// Detects frameless window resize edge/corner in logical coordinates.
@@ -12850,6 +13834,35 @@ fn hit_test_at_with_scroll(
     first_index: usize,
     ensure_active_visible: bool,
 ) -> Option<ChromeHit> {
+    hit_test_at_with_pins(
+        mx,
+        my,
+        logical_width,
+        tab_count,
+        active_tab,
+        find_bar_open,
+        find_bar_y,
+        ext_count,
+        ToolbarPins::default(),
+        first_index,
+        ensure_active_visible,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_test_at_with_pins(
+    mx: f32,
+    my: f32,
+    logical_width: f32,
+    tab_count: usize,
+    active_tab: usize,
+    find_bar_open: bool,
+    find_bar_y: f32,
+    ext_count: usize,
+    toolbar_pins: ToolbarPins,
+    first_index: usize,
+    ensure_active_visible: bool,
+) -> Option<ChromeHit> {
     // Native Windows 11 caption controls (46x40 logical px each, flush to right edge)
     if my >= 0.0 && my < TAB_STRIP_HEIGHT {
         // Physical width and cursor x are divided independently at fractional DPI.
@@ -12877,81 +13890,10 @@ fn hit_test_at_with_scroll(
         }
     }
 
-    let toolbar_y = TAB_STRIP_HEIGHT;
-
-    // Back button: x=12..42, y=toolbar_y+8..toolbar_y+38
-    if mx >= 12.0 && mx < 42.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
-        return Some(ChromeHit::Back);
-    }
-    // Forward: x=48..78
-    if mx >= 48.0 && mx < 78.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
-        return Some(ChromeHit::Forward);
-    }
-    // Refresh: x=84..114
-    if mx >= 84.0 && mx < 114.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
-        return Some(ChromeHit::Refresh);
-    }
-    // Home button: x=120..150
-    if mx >= 120.0 && mx < 150.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
-        return Some(ChromeHit::Home);
-    }
-    // Find toggle button (Ctrl+F): x=156..186
-    if mx >= 156.0 && mx < 186.0 && my >= toolbar_y + 8.0 && my < toolbar_y + 38.0 {
-        return Some(ChromeHit::FindToggle);
-    }
-
-    // URL bar: x=194..url_right, y=toolbar_y+7..toolbar_y+39
-    let url_x = 194.0;
-    let url_right = url_bar_right_edge(logical_width, ext_count);
-    // Search action icon inside URL bar, left of bookmark star
-    if mx >= url_right - 68.0
-        && mx < url_right - 42.0
-        && my >= toolbar_y + 7.0
-        && my < toolbar_y + 39.0
-    {
-        return Some(ChromeHit::SearchAction);
-    }
-    // Bookmark star at the right side of URL bar
-    if mx >= url_right - 42.0
-        && mx < url_right - 10.0
-        && my >= toolbar_y + 7.0
-        && my < toolbar_y + 39.0
-    {
-        return Some(ChromeHit::Bookmark);
-    }
-    if mx >= url_x && mx < url_right && my >= toolbar_y + 7.0 && my < toolbar_y + 39.0 {
-        return Some(ChromeHit::UrlBar);
-    }
-
-    // Extension logo buttons (left of Vault button)
-    if let Some(idx) = extension_hit(logical_width, ext_count, mx, my) {
-        return Some(ChromeHit::Extension(idx));
-    }
-
-    // Vault: x=width-114..width-86
-    if mx >= logical_width - 114.0
-        && mx < logical_width - 86.0
-        && my >= toolbar_y + 9.0
-        && my < toolbar_y + 37.0
-    {
-        return Some(ChromeHit::Vault);
-    }
-
-    // Profile: x=width-78..width-50
-    if mx >= logical_width - 78.0
-        && mx < logical_width - 50.0
-        && my >= toolbar_y + 9.0
-        && my < toolbar_y + 37.0
-    {
-        return Some(ChromeHit::Profile);
-    }
-    // Menu: x=width-42..width-12
-    if mx >= logical_width - 42.0
-        && mx < logical_width - 12.0
-        && my >= toolbar_y + 8.0
-        && my < toolbar_y + 38.0
-    {
-        return Some(ChromeHit::Menu);
+    // Toolbar buttons & URL bar computed from the exact same ToolbarLayout as draw_toolbar
+    let nav_layout = toolbar_layout(logical_width, ext_count, toolbar_pins);
+    if let Some(nav_hit) = nav_layout.hit_test(mx, my) {
+        return Some(ChromeHit::from_nav(nav_hit));
     }
 
     // Tab strip buttons computed with exact same geometry as draw_tab_strip
@@ -13025,8 +13967,9 @@ mod tests {
     #[test]
     fn hit_test_matches_toolbar_extensions_and_shifts_url_bar() {
         let w = 1200.0;
+        let layout = toolbar_layout(w, 2, ToolbarPins::default());
         let url_right = url_bar_right_edge(w, 2);
-        assert_eq!(url_right, w - 126.0 - 66.0);
+        assert_eq!(url_right, layout.url_bar.right());
 
         let (e0x, e0y, e0w, e0h) = extension_btn_rect(w, 2, 0);
         let (e1x, e1y, e1w, e1h) = extension_btn_rect(w, 2, 1);
@@ -13039,48 +13982,301 @@ mod tests {
             Some(ChromeHit::Extension(1))
         );
         assert_eq!(
-            hit_test_at(url_right - 20.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false, CHROME_HEIGHT, 2),
+            hit_test_at(url_right - 16.0, TAB_STRIP_HEIGHT + 23.0, w, 1, 0, false, CHROME_HEIGHT, 2),
             Some(ChromeHit::Bookmark)
         );
         assert_eq!(
-            hit_test_at(w - 100.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false, CHROME_HEIGHT, 2),
+            hit_test_at(
+                layout.vault.x + layout.vault.w * 0.5,
+                layout.vault.y + layout.vault.h * 0.5,
+                w,
+                1,
+                0,
+                false,
+                CHROME_HEIGHT,
+                2
+            ),
             Some(ChromeHit::Vault)
         );
         // Very narrow window hides overflow extensions so URL bar stays usable
         assert_eq!(visible_toolbar_ext_count(530.0, 5), 2);
-        assert_eq!(visible_toolbar_ext_count(420.0, 5), 0);
+        assert_eq!(visible_toolbar_ext_count(420.0, 5), 1);
+        assert_eq!(visible_toolbar_ext_count(360.0, 5), 0);
     }
 
     #[test]
     fn hit_test_matches_toolbar_controls() {
         let w = 1200.0;
-        let url_right = w - 126.0;
-        assert_eq!(hit_test(25.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Back));
-        assert_eq!(hit_test(60.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Forward));
-        assert_eq!(hit_test(95.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Refresh));
-        assert_eq!(hit_test(135.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::Home));
-        assert_eq!(hit_test(170.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::FindToggle));
-        assert_eq!(hit_test(300.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false), Some(ChromeHit::UrlBar));
+        let layout = toolbar_layout(w, 0, ToolbarPins::default());
+        let center = |r: navbar::NavRect| (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        for (rect, expected) in [
+            (layout.back, ChromeHit::Back),
+            (layout.forward, ChromeHit::Forward),
+            (layout.refresh, ChromeHit::Refresh),
+            (layout.home.unwrap(), ChromeHit::Home),
+            (layout.find_toggle.unwrap(), ChromeHit::FindToggle),
+            (layout.search_action.unwrap(), ChromeHit::SearchAction),
+            (layout.bookmark.unwrap(), ChromeHit::Bookmark),
+            (layout.vault, ChromeHit::Vault),
+            (layout.profile, ChromeHit::Profile),
+            (layout.menu, ChromeHit::Menu),
+        ] {
+            let (cx, cy) = center(rect);
+            assert_eq!(hit_test(cx, cy, w, 1, 0, false), Some(expected));
+        }
         assert_eq!(
-            hit_test(url_right - 55.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
-            Some(ChromeHit::SearchAction)
+            hit_test(layout.url_bar.x + 24.0, layout.url_bar.y + 16.0, w, 1, 0, false),
+            Some(ChromeHit::UrlBar)
         );
-        assert_eq!(
-            hit_test(w - 152.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
-            Some(ChromeHit::Bookmark)
+        for &(action, rect) in &layout.quick_actions {
+            let (cx, cy) = center(rect);
+            assert_eq!(
+                hit_test(cx, cy, w, 1, 0, false),
+                Some(ChromeHit::QuickAccess(action))
+            );
+        }
+    }
+
+    #[test]
+    fn toolbar_draw_and_hit_align_for_quick_access_and_button_states() {
+        let pins = ToolbarPins {
+            tab_search: true,
+            downloads: true,
+            settings: true,
+            history: true,
+        };
+        let palette_light = ThemePalette::light();
+        let palette_dark = ThemePalette::dark();
+        for w in [800.0_f32, 1024.0, 1366.0] {
+            for ext_count in [0usize, 8] {
+                let layout = toolbar_layout(w, ext_count, pins);
+                for &(action, rect) in &layout.quick_actions {
+                    assert_eq!(
+                        hit_test_at_with_pins(
+                            rect.x + rect.w * 0.5,
+                            rect.y + rect.h * 0.5,
+                            w,
+                            1,
+                            0,
+                            false,
+                            CHROME_HEIGHT,
+                            ext_count,
+                            pins,
+                            0,
+                            true,
+                        ),
+                        Some(ChromeHit::QuickAccess(action))
+                    );
+                }
+                let chrome = ChromeSnapshot {
+                    title: "Test".to_string(),
+                    url: "about:downloads".to_string(),
+                    url_bar_text: String::new(),
+                    url_bar_focused: false,
+                    url_selection: None,
+                    url_cursor_char: 0,
+                    can_back: false,
+                    can_forward: true,
+                    loading: false,
+                    zoom_percent: 125,
+                    bookmarked: true,
+                    tabs: Vec::new(),
+                    active_tab_index: 0,
+                    incognito: false,
+                    user_display_name: "Kutay".to_string(),
+                    user_avatar_color: 0x4285F4,
+                    user_signed_in: true,
+                    vault_state: crate::vault_locker::VaultLockState::Unlocked,
+                    bookmarks_bar_open: false,
+                    bookmarks: Vec::new(),
+                    toolbar_extensions: (0..ext_count)
+                        .map(|i| ToolbarExtensionInfo {
+                            name: format!("Ext {i}"),
+                            path: PathBuf::new(),
+                        })
+                        .collect(),
+                    is_maximized: false,
+                    theme_mode: crate::theme::ThemeMode::Light,
+                    vertical_tabs: false,
+                    split_view_active: false,
+                    active_download_count: 2,
+                    has_downloads: true,
+                    toolbar_pins: pins,
+                    find_bar_open: true,
+                    palette_open: false,
+                    menu_open: false,
+                    pressed_toolbar_btn: Some(ChromeHit::QuickAccess(QuickAction::Settings)),
+                    focused_toolbar_btn: Some(ChromeHit::QuickAccess(QuickAction::Downloads)),
+                };
+                for palette in [&palette_light, &palette_dark] {
+                    let mut pm = Pixmap::new(w as u32, CHROME_HEIGHT as u32).unwrap();
+                    draw_toolbar(
+                        &mut pm,
+                        w,
+                        &chrome,
+                        &[],
+                        Some(ChromeHit::QuickAccess(QuickAction::Settings)),
+                        1.0,
+                        w,
+                        palette,
+                    );
+                    let painted = pm.pixels().iter().any(|p| p.alpha() > 0);
+                    assert!(painted);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a11y_toolbar_controls_map_real_layout_and_skip_stale_or_disabled_actions() {
+        use crate::a11y::*;
+        use std::collections::HashSet;
+
+        for hit in [
+            ChromeHit::Back,
+            ChromeHit::Forward,
+            ChromeHit::Refresh,
+            ChromeHit::Home,
+            ChromeHit::FindToggle,
+            ChromeHit::SearchAction,
+            ChromeHit::Bookmark,
+            ChromeHit::QuickAccess(QuickAction::TabSearch),
+            ChromeHit::QuickAccess(QuickAction::Downloads),
+            ChromeHit::QuickAccess(QuickAction::Settings),
+            ChromeHit::QuickAccess(QuickAction::History),
+            ChromeHit::Extension(0),
+            ChromeHit::Extension(7),
+            ChromeHit::Vault,
+            ChromeHit::Profile,
+            ChromeHit::Menu,
+        ] {
+            let id = hit.a11y_node_id().expect("node id mapped");
+            assert_eq!(BrowserApp::a11y_node_to_chrome_hit(id), Some(hit));
+        }
+        assert_eq!(ChromeHit::Extension(8).a11y_node_id(), None);
+        assert_eq!(BrowserApp::a11y_node_to_chrome_hit(EXT_ID_BASE + EXT_ID_COUNT), None);
+
+        let pins = ToolbarPins::default();
+        let wide_layout = toolbar_layout(1024.0, 8, pins);
+        let chrome = ChromeSnapshot {
+            title: "Test".to_string(),
+            url: "https://example.com".to_string(),
+            url_bar_text: String::new(),
+            url_bar_focused: false,
+            url_selection: None,
+            url_cursor_char: 0,
+            can_back: false,
+            can_forward: true,
+            loading: false,
+            zoom_percent: DEFAULT_ZOOM_PERCENT,
+            bookmarked: true,
+            tabs: Vec::new(),
+            active_tab_index: 0,
+            incognito: false,
+            user_display_name: "Kutay".to_string(),
+            user_avatar_color: 0x4285F4,
+            user_signed_in: false,
+            vault_state: crate::vault_locker::VaultLockState::Uninitialized,
+            bookmarks_bar_open: false,
+            bookmarks: Vec::new(),
+            toolbar_extensions: (0..8)
+                .map(|i| ToolbarExtensionInfo {
+                    name: if i == 0 {
+                        "uBlock Origin".to_string()
+                    } else {
+                        format!("Ext {i}")
+                    },
+                    path: PathBuf::new(),
+                })
+                .collect(),
+            is_maximized: false,
+            theme_mode: crate::theme::ThemeMode::Light,
+            vertical_tabs: false,
+            split_view_active: false,
+            active_download_count: 1,
+            has_downloads: true,
+            toolbar_pins: pins,
+            find_bar_open: false,
+            palette_open: false,
+            menu_open: false,
+            pressed_toolbar_btn: None,
+            focused_toolbar_btn: Some(ChromeHit::Extension(0)),
+        };
+
+        let controls = BrowserApp::build_a11y_toolbar_controls(
+            &chrome,
+            &wide_layout,
+            chrome.focused_toolbar_btn,
         );
-        assert_eq!(
-            hit_test(w - 100.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
-            Some(ChromeHit::Vault)
+        let unique_ids: HashSet<u64> = controls.iter().map(|c| c.id).collect();
+        assert_eq!(unique_ids.len(), controls.len());
+
+        let search_ctrl = controls.iter().find(|c| c.id == BTN_SEARCH_ACTION_ID).unwrap();
+        assert_eq!(search_ctrl.bounds, wide_layout.search_action.unwrap().to_f64_tuple());
+        let bm_ctrl = controls.iter().find(|c| c.id == BTN_BOOKMARK_ID).unwrap();
+        assert_eq!(bm_ctrl.bounds, wide_layout.bookmark.unwrap().to_f64_tuple());
+        assert!(bm_ctrl.selected);
+        assert!(bm_ctrl.label.contains("Yer iminden kaldır"));
+        let ext0 = controls.iter().find(|c| c.id == EXT_ID_BASE).unwrap();
+        assert_eq!(ext0.label, "Uzantı: uBlock Origin");
+        assert_eq!(ext0.bounds, wide_layout.extensions[0].to_f64_tuple());
+        assert!(ext0.focused);
+
+        let state = ChromeA11yState {
+            snapshot: ChromeA11ySnapshot {
+                scale: 1.0,
+                menu_focused: false,
+                window_title: "OxiBrowser".to_string(),
+                url_value: chrome.url.clone(),
+                url_focused: false,
+                url_bounds: wide_layout.url_bar.to_f64_tuple(),
+                tabs: Vec::new(),
+                back_bounds: wide_layout.back.to_f64_tuple(),
+                forward_bounds: wide_layout.forward.to_f64_tuple(),
+                reload_bounds: wide_layout.refresh.to_f64_tuple(),
+                home_bounds: wide_layout.home.unwrap().to_f64_tuple(),
+                new_tab_bounds: (0.0, 8.0, 28.0, 28.0),
+                menu_bounds: wide_layout.menu.to_f64_tuple(),
+                tablist_bounds: (0.0, 0.0, 800.0, TAB_STRIP_HEIGHT as f64),
+            },
+            tab_scroll: A11yTabScrollControls {
+                left: Some(A11yTabScrollButton {
+                    bounds: (10.0, 10.0, 24.0, 24.0),
+                    enabled: false,
+                }),
+                right: Some(A11yTabScrollButton {
+                    bounds: (700.0, 10.0, 24.0, 24.0),
+                    enabled: true,
+                }),
+            },
+            toolbar_controls: controls,
+            focused_node_id: Some(EXT_ID_BASE),
+        };
+        assert!(!BrowserApp::is_actionable_a11y_toolbar_control(&state, BTN_BACK_ID));
+        assert!(!BrowserApp::is_actionable_a11y_toolbar_control(&state, BTN_QUICK_HISTORY_ID));
+        assert!(BrowserApp::is_actionable_a11y_toolbar_control(&state, BTN_SEARCH_ACTION_ID));
+        assert!(BrowserApp::is_actionable_a11y_toolbar_control(&state, BTN_BOOKMARK_ID));
+        assert!(BrowserApp::is_actionable_a11y_toolbar_control(&state, EXT_ID_BASE));
+        assert!(!BrowserApp::is_actionable_a11y_tab_scroll(&state, BTN_TAB_SCROLL_LEFT_ID));
+        assert!(BrowserApp::is_actionable_a11y_tab_scroll(&state, BTN_TAB_SCROLL_RIGHT_ID));
+
+        // Narrow layout hides TabSearch & Extension(7): no dangling focus in emitted tree.
+        let narrow_layout = toolbar_layout(800.0, 8, pins);
+        let narrow_controls = BrowserApp::build_a11y_toolbar_controls(
+            &chrome,
+            &narrow_layout,
+            Some(ChromeHit::Extension(7)),
         );
-        assert_eq!(
-            hit_test(w - 64.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
-            Some(ChromeHit::Profile)
-        );
-        assert_eq!(
-            hit_test(w - 28.0, TAB_STRIP_HEIGHT + 25.0, w, 1, 0, false),
-            Some(ChromeHit::Menu)
-        );
+        assert!(!narrow_controls.iter().any(|c| c.id == EXT_ID_BASE + 7));
+        assert!(!narrow_controls.iter().any(|c| c.id == BTN_QUICK_TAB_SEARCH_ID));
+        let narrow_state = ChromeA11yState {
+            toolbar_controls: narrow_controls,
+            focused_node_id: Some(EXT_ID_BASE + 7),
+            ..state
+        };
+        let tree = build_chrome_a11y_tree_full(&narrow_state);
+        assert!(tree.nodes.iter().any(|(id, _)| *id == tree.focus));
+        assert_ne!(tree.focus, accesskit::NodeId(EXT_ID_BASE + 7));
     }
 
     #[test]
@@ -13314,6 +14510,16 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_pin_actions_require_settings_context() {
+        for action in ["about:action/toggle-toolbar-pin/history", "about:action/reset-toolbar-pins"] {
+            assert!(is_authorized_internal_nav_ipc("about:blank", Some("about:settings"), action));
+            for url in ["about:welcome", "about:settings2", "https://example.org/"] {
+                assert!(!allow_internal_navigation(Some(url), action));
+            }
+        }
+    }
+
+    #[test]
     fn allow_internal_navigation_blocks_external_tabs_and_allows_about_tabs() {
         assert!(allow_internal_navigation(Some("about:welcome"), "about:history"));
         assert!(allow_internal_navigation(Some("about:history?q=rust"), "about:clear-history-hour"));
@@ -13504,6 +14710,10 @@ mod tests {
             "forward",
             "lock-vault",
             "command-palette",
+            "tab-search",
+            "toolbar-focus",
+            "downloads",
+            "settings",
             "toggle-vertical-tabs",
             "toggle-split-view",
         ];
@@ -14113,6 +15323,12 @@ mod tests {
             split_view_active: false,
             active_download_count: 0,
             has_downloads: false,
+            toolbar_pins: ToolbarPins::default(),
+            find_bar_open: false,
+            palette_open: false,
+            menu_open: false,
+            pressed_toolbar_btn: None,
+            focused_toolbar_btn: None,
         };
         let mut pixmap = Pixmap::new(w as u32, TAB_STRIP_HEIGHT as u32).unwrap();
         let palette = ThemePalette::light();
@@ -14218,6 +15434,8 @@ mod tests {
                 tablist_bounds: (0.0, 128.0, 220.0, 372.0),
             },
             tab_scroll: controls,
+            toolbar_controls: Vec::new(),
+            focused_node_id: None,
         };
         assert!(!should_publish_a11y_state(&s1, &s1.clone()));
         let mut s2 = s1.clone();
@@ -14373,6 +15591,12 @@ mod tests {
             split_view_active: false,
             active_download_count: 0,
             has_downloads: false,
+            toolbar_pins: ToolbarPins::default(),
+            find_bar_open: false,
+            palette_open: false,
+            menu_open: false,
+            pressed_toolbar_btn: None,
+            focused_toolbar_btn: None,
         };
         let palette = ThemePalette::light();
         let groups = TabGroupRegistry::default();
@@ -15490,6 +16714,8 @@ mod tests {
                 tablist_bounds: (0.0, 0.0, 0.0, 0.0),
             },
             tab_scroll: crate::a11y::A11yTabScrollControls::default(),
+            toolbar_controls: Vec::new(),
+            focused_node_id: None,
         }));
         let built_h = prepare_a11y_tabs_update(
             &a11y_state,
