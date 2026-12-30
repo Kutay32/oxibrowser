@@ -314,14 +314,25 @@ pub const TITLE_SAVE_MAX_DELAY: std::time::Duration = std::time::Duration::from_
 
 enum WriteInput {
     Ready(Result<Vec<u8>, String>),
+    #[cfg(test)]
     Lazy(Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
     Snapshot(u64, Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
+    // A full save can replace a session snapshot before I/O, but once it is
+    // being serialized it cannot itself be superseded by a session or title.
+    Verified(u64, Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
 }
 
 impl WriteInput {
     fn snapshot_store(&self) -> Option<u64> {
         match self {
             Self::Snapshot(store_id, _) => Some(*store_id),
+            _ => None,
+        }
+    }
+
+    fn superseding_immediate_store(&self) -> Option<u64> {
+        match self {
+            Self::Snapshot(store_id, _) | Self::Verified(store_id, _) => Some(*store_id),
             _ => None,
         }
     }
@@ -590,12 +601,24 @@ impl AsyncProfileWriter {
             .enqueue_immediate(WriteInput::Ready(payload), &self.last_error)
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue_serialize(
         &self,
         serializer: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
     ) -> Result<(), String> {
         self.queue
             .enqueue_immediate(WriteInput::Lazy(Box::new(serializer)), &self.last_error)
+    }
+
+    pub(crate) fn enqueue_verified(
+        &self,
+        store_id: u64,
+        serializer: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    ) -> Result<(), String> {
+        self.queue.enqueue_immediate(
+            WriteInput::Verified(store_id, Box::new(serializer)),
+            &self.last_error,
+        )
     }
 
     pub(crate) fn enqueue_snapshot(
@@ -667,17 +690,18 @@ fn write_atomic_with_retry(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn serialize_input(latest: WriteInput) -> Result<Vec<u8>, String> {
-    match latest {
-        WriteInput::Ready(result) => result,
-        WriteInput::Lazy(serialize) | WriteInput::Snapshot(_, serialize) => {
-            #[cfg(test)]
-            let start = std::time::Instant::now();
-            let result = serialize();
-            #[cfg(test)]
-            crate::flush_bench::record(start, |s, t| s.serialize += t);
-            result
-        }
-    }
+    let serialize = match latest {
+        WriteInput::Ready(result) => return result,
+        #[cfg(test)]
+        WriteInput::Lazy(serialize) => serialize,
+        WriteInput::Snapshot(_, serialize) | WriteInput::Verified(_, serialize) => serialize,
+    };
+    #[cfg(test)]
+    let start = std::time::Instant::now();
+    let result = serialize();
+    #[cfg(test)]
+    crate::flush_bench::record(start, |s, t| s.serialize += t);
+    result
 }
 
 fn finish_write(
@@ -726,7 +750,8 @@ fn next_superseding_snapshot(state: &mut WriterQueueState, store_id: u64) -> Sup
         {
             Supersede::SkipForFrontBarrier
         } else if front.deferred.is_none()
-            && front.immediate.as_ref().and_then(WriteInput::snapshot_store) == Some(store_id)
+            && front.immediate.as_ref().and_then(WriteInput::superseding_immediate_store)
+                == Some(store_id)
         {
             Supersede::TakeImmediate(front.immediate.take().unwrap())
         } else {
@@ -738,7 +763,12 @@ fn next_superseding_snapshot(state: &mut WriterQueueState, store_id: u64) -> Sup
     {
         Supersede::TakeActive(state.active.deferred.take().unwrap().input)
     } else if state.active.deferred.is_none()
-        && state.active.immediate.as_ref().and_then(WriteInput::snapshot_store) == Some(store_id)
+        && state
+            .active
+            .immediate
+            .as_ref()
+            .and_then(WriteInput::superseding_immediate_store)
+            == Some(store_id)
     {
         Supersede::TakeImmediate(state.active.immediate.take().unwrap())
     } else {
@@ -2068,6 +2098,223 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(*last_err.lock().unwrap(), None);
         assert_eq!(w_rx.recv_timeout(t).unwrap(), b"ok-new");
+        assert!(w_rx.try_recv().is_err());
+    }
+
+    fn verified(store: u64, bytes: &'static [u8]) -> WriteInput {
+        WriteInput::Verified(store, Box::new(move || Ok(bytes.to_vec())))
+    }
+
+    fn pause_verified(
+        store: u64,
+        res: Result<&'static [u8], &'static str>,
+    ) -> (WriteInput, Receiver<()>, Sender<()>) {
+        let ((in_tx, in_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel());
+        let input = WriteInput::Verified(
+            store,
+            Box::new(move || {
+                let _ = in_tx.send(());
+                go_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("gate");
+                res.map(|b| b.to_vec()).map_err(str::to_string)
+            }),
+        );
+        (input, in_rx, go_tx)
+    }
+
+    #[test]
+    fn verified_supersedes_snapshot_active_and_sealed_and_blocks_invalid_cases() {
+        let (t, long) = (std::time::Duration::from_secs(5), std::time::Duration::from_secs(60));
+        let (queue, last_err) = (WriterQueue::new(), Arc::new(Mutex::new(None)));
+        let (w_tx, w_rx) = mpsc::channel();
+        let handle = spawn_test_writer(&queue, &last_err, w_tx, Some(b"s-err"));
+
+        // Positive active: skips s1 write, runs v1 immediately, and v2 cannot starve v1.
+        let (s1, s1_rx, s1_go) = pause_snapshot(1, Ok(b"s1"));
+        let (v1, v1_rx, v1_go) = pause_verified(1, Ok(b"v1"));
+        queue.enqueue_immediate(s1, &last_err).unwrap();
+        s1_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(v1, &last_err).unwrap();
+        s1_go.send(()).unwrap();
+        v1_rx.recv_timeout(t).unwrap();
+        assert!(w_rx.try_recv().is_err());
+        queue.enqueue_immediate(verified(1, b"v2"), &last_err).unwrap();
+        v1_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"v1");
+        queue.enqueue_barrier(false).unwrap().recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"v2");
+
+        // Positive sealed: skips s2 write and keeps front-barrier waiters intact.
+        let (s2, s2_rx, s2_go) = pause_snapshot(1, Ok(b"s2"));
+        queue.enqueue_immediate(s2, &last_err).unwrap();
+        s2_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(verified(1, b"v3"), &last_err).unwrap();
+        let b_sealed = queue.enqueue_barrier(false).unwrap();
+        assert_eq!(queue.pending_counts(), (0, 0, 1));
+        s2_go.send(()).unwrap();
+        b_sealed.recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"v3");
+        assert!(w_rx.try_recv().is_err());
+
+        // Negative other-store (active and sealed): never supersedes.
+        let (s3, s3_rx, s3_go) = pause_snapshot(1, Ok(b"s3"));
+        queue.enqueue_immediate(s3, &last_err).unwrap();
+        s3_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(verified(2, b"other-a"), &last_err).unwrap();
+        s3_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s3");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"other-a");
+
+        let (s4, s4_rx, s4_go) = pause_snapshot(1, Ok(b"s4"));
+        queue.enqueue_immediate(s4, &last_err).unwrap();
+        s4_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(verified(2, b"other-s"), &last_err).unwrap();
+        let b_other = queue.enqueue_barrier(false).unwrap();
+        s4_go.send(()).unwrap();
+        b_other.recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s4");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"other-s");
+
+        // Negative verified predecessor: active Snapshot and sealed Verified never skip it.
+        let (vp1, vp1_rx, vp1_go) = pause_verified(1, Ok(b"vp1"));
+        queue.enqueue_immediate(vp1, &last_err).unwrap();
+        vp1_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(snap(1, b"after-vp1"), &last_err).unwrap();
+        vp1_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"vp1");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"after-vp1");
+
+        let (vp2, vp2_rx, vp2_go) = pause_verified(1, Ok(b"vp2"));
+        queue.enqueue_immediate(vp2, &last_err).unwrap();
+        vp2_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(verified(1, b"after-vp2"), &last_err).unwrap();
+        let b_vp2 = queue.enqueue_barrier(false).unwrap();
+        vp2_go.send(()).unwrap();
+        b_vp2.recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"vp2");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"after-vp2");
+
+        // Negative deferred title coalescing: deferred Snapshot must not promote over Verified,
+        // and verified predecessor must not skip deferred Snapshot.
+        let (vp3, vp3_rx, vp3_go) = pause_verified(1, Ok(b"vp3"));
+        queue.enqueue_immediate(vp3, &last_err).unwrap();
+        vp3_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(verified(1, b"v-keep"), &last_err).unwrap();
+        queue.enqueue_deferred(snap(1, b"def-keep"), long, long, &last_err).unwrap();
+        assert_eq!(queue.pending_counts(), (1, 1, 0));
+        vp3_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"vp3");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"v-keep");
+        queue.enqueue_barrier(false).unwrap().recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"def-keep");
+
+        // Negative empty front barrier: blocks crossing and preserves predecessor error.
+        let (s5, s5_rx, s5_go) = pause_snapshot(1, Ok(b"s-err"));
+        queue.enqueue_immediate(s5, &last_err).unwrap();
+        s5_rx.recv_timeout(t).unwrap();
+        let empty = queue.enqueue_barrier(false).unwrap();
+        queue.enqueue_immediate(verified(1, b"after-b"), &last_err).unwrap();
+        let b_after = queue.enqueue_barrier(false).unwrap();
+        s5_go.send(()).unwrap();
+        assert_eq!(empty.recv_timeout(t).unwrap().unwrap_err(), "write-err");
+        b_after.recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s-err");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"after-b");
+
+        // Negative deferred beside verified (sealed) prevents skipping s6.
+        let (s6, s6_rx, s6_go) = pause_snapshot(1, Ok(b"s6"));
+        queue.enqueue_immediate(s6, &last_err).unwrap();
+        s6_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(verified(1, b"v6"), &last_err).unwrap();
+        queue.enqueue_deferred(snap(1, b"d6"), long, long, &last_err).unwrap();
+        let shut = queue.enqueue_barrier(true).unwrap();
+        s6_go.send(()).unwrap();
+        shut.recv_timeout(t).unwrap().unwrap();
+        handle.join().unwrap();
+        let got: Vec<_> = (0..3).map(|_| w_rx.recv_timeout(t).unwrap()).collect();
+        assert_eq!(got, vec![b"s6".to_vec(), b"v6".to_vec(), b"d6".to_vec()]);
+        assert!(w_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn verified_superseding_failure_propagates_with_original_fallback() {
+        let t = std::time::Duration::from_secs(5);
+        let (queue, last_err) = (WriterQueue::new(), Arc::new(Mutex::new(None)));
+        let (w_tx, w_rx) = mpsc::channel();
+        let handle = {
+            let (q, e) = (Arc::clone(&queue), Arc::clone(&last_err));
+            thread::spawn(move || {
+                writer_loop(q, e, move |p| {
+                    let _ = w_tx.send(p.to_vec());
+                    match p {
+                        b"bad-v" => Err("verified-write-err".to_string()),
+                        b"bad-orig" => Err("fallback-write-err".to_string()),
+                        _ => Ok(()),
+                    }
+                })
+            })
+        };
+
+        // 1) Sealed newer Verified serialization failure writes original fallback and keeps error.
+        let (orig1, orig1_rx, orig1_go) = pause_snapshot(1, Ok(b"orig1"));
+        queue.enqueue_immediate(orig1, &last_err).unwrap();
+        orig1_rx.recv_timeout(t).unwrap();
+        queue
+            .enqueue_immediate(
+                WriteInput::Verified(1, Box::new(|| Err("verified-ser-err".to_string()))),
+                &last_err,
+            )
+            .unwrap();
+        let b1 = queue.enqueue_barrier(false).unwrap();
+        orig1_go.send(()).unwrap();
+        assert_eq!(b1.recv_timeout(t).unwrap().unwrap_err(), "verified-ser-err");
+        assert_eq!(last_err.lock().unwrap().as_deref(), Some("verified-ser-err"));
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"orig1");
+        assert!(w_rx.try_recv().is_err());
+
+        // 2) Active newer Verified write failure writes original fallback and keeps error.
+        let (orig2, orig2_rx, orig2_go) = pause_snapshot(1, Ok(b"orig2"));
+        let (bad_v, bad_v_rx, bad_v_go) = pause_verified(1, Ok(b"bad-v"));
+        queue.enqueue_immediate(orig2, &last_err).unwrap();
+        orig2_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(bad_v, &last_err).unwrap();
+        orig2_go.send(()).unwrap();
+        bad_v_rx.recv_timeout(t).unwrap();
+        bad_v_go.send(()).unwrap();
+        let b2 = queue.enqueue_barrier(false).unwrap();
+        assert_eq!(b2.recv_timeout(t).unwrap().unwrap_err(), "verified-write-err");
+        assert_eq!(last_err.lock().unwrap().as_deref(), Some("verified-write-err"));
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"bad-v");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"orig2");
+        assert!(w_rx.try_recv().is_err());
+
+        // 3) Newer Verified failure plus fallback write failure preserves both errors.
+        let (orig3, orig3_rx, orig3_go) = pause_snapshot(1, Ok(b"bad-orig"));
+        queue.enqueue_immediate(orig3, &last_err).unwrap();
+        orig3_rx.recv_timeout(t).unwrap();
+        queue
+            .enqueue_immediate(
+                WriteInput::Verified(1, Box::new(|| Err("verified-ser-err-2".to_string()))),
+                &last_err,
+            )
+            .unwrap();
+        let b3 = queue.enqueue_barrier(false).unwrap();
+        orig3_go.send(()).unwrap();
+        let error = b3.recv_timeout(t).unwrap().unwrap_err();
+        assert!(error.contains("verified-ser-err-2") && error.contains("fallback-write-err"));
+        assert_eq!(last_err.lock().unwrap().as_ref(), Some(&error));
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"bad-orig");
+
+        // 4) Subsequent successful superseding Verified clears error and exits cleanly.
+        let (orig4, orig4_rx, orig4_go) = pause_snapshot(1, Ok(b"orig4"));
+        queue.enqueue_immediate(orig4, &last_err).unwrap();
+        orig4_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(verified(1, b"ok-v"), &last_err).unwrap();
+        let shut = queue.enqueue_barrier(true).unwrap();
+        orig4_go.send(()).unwrap();
+        shut.recv_timeout(t).unwrap().unwrap();
+        handle.join().unwrap();
+        assert_eq!(*last_err.lock().unwrap(), None);
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"ok-v");
         assert!(w_rx.try_recv().is_err());
     }
 

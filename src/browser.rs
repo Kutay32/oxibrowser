@@ -929,7 +929,7 @@ impl Drop for ProfileStore {
         if let Some(snapshot) = corrected {
             let _ = state
                 .writer
-                .enqueue_serialize(move || serialize_profile_snapshot(&snapshot));
+                .enqueue_verified(self.store_id, move || serialize_profile_snapshot(&snapshot));
         }
     }
 }
@@ -1009,7 +1009,7 @@ impl ProfileStore {
             .snapshot_for_store(&self.data, Some(self.store_id));
         state
             .writer
-            .enqueue_serialize(move || serialize_profile_snapshot(&snapshot))
+            .enqueue_verified(self.store_id, move || serialize_profile_snapshot(&snapshot))
     }
 
     fn save_session_background(
@@ -1083,7 +1083,7 @@ impl ProfileStore {
         if let Some(snapshot) = corrected {
             state
                 .writer
-                .enqueue_serialize(move || serialize_profile_snapshot(&snapshot))?;
+                .enqueue_verified(self.store_id, move || serialize_profile_snapshot(&snapshot))?;
         }
         #[cfg(test)]
         let start = std::time::Instant::now();

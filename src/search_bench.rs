@@ -212,6 +212,18 @@ fn benchmark_search_and_import() {
 #[test]
 #[ignore = "local overlapping profile write timing"]
 fn benchmark_overlapping_profile_writes() {
+    overlapping_writes(false);
+}
+
+/// Compare the previously untagged full save with the same verified save
+/// carrying its store ID. Both arrive while a session is being serialized.
+#[test]
+#[ignore = "local verified save timing"]
+fn benchmark_verified_profile_writes() {
+    overlapping_writes(true);
+}
+
+fn overlapping_writes(verified: bool) {
     use crate::flush_bench::{attach, Sample};
     use crate::hw_accel::AsyncProfileWriter;
     use std::sync::{mpsc, Arc, Mutex};
@@ -224,7 +236,7 @@ fn benchmark_overlapping_profile_writes() {
     attach(None);
     let payload = "x".repeat(918_240);
     for i in 0..1208 {
-        let same_store = matches!(i % 4, 1 | 2);
+        let coalesce = matches!(i % 4, 1 | 2);
         let first = json!({"revision": 2 * i, "data": payload});
         let latest = json!({"revision": 2 * i + 1, "data": payload});
         let expected = serde_json::to_vec(&latest).unwrap();
@@ -241,20 +253,24 @@ fn benchmark_overlapping_profile_writes() {
             })
             .unwrap();
         ready.recv().unwrap();
-        writer
-            .enqueue_snapshot(if same_store { 1 } else { 2 }, move || {
-                Ok(serde_json::to_vec(&latest).unwrap())
-            })
-            .unwrap();
+        let serialize = move || Ok(serde_json::to_vec(&latest).unwrap());
+        if !verified {
+            writer.enqueue_snapshot(if coalesce { 1 } else { 2 }, serialize)
+        } else if coalesce {
+            writer.enqueue_verified(1, serialize)
+        } else {
+            writer.enqueue_serialize(serialize)
+        }
+        .unwrap();
         resume.send(()).unwrap();
         writer.flush().unwrap();
         let total = start.elapsed();
         let sample = probe.lock().unwrap();
-        assert_eq!(sample.writes, if same_store { 1 } else { 2 });
+        assert_eq!(sample.writes, if coalesce { 1 } else { 2 });
         assert!(std::fs::read(&path).unwrap() == expected);
         if i >= 8 {
             println!(
-                "overlap,{},{same_store},{},{},{}",
+                "overlap,{},{coalesce},{},{},{}",
                 i - 8,
                 sample.writes,
                 sample.sync.as_nanos(),
