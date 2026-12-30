@@ -1494,7 +1494,7 @@ impl Browser {
     pub fn set_home_url(&mut self, raw: &str) -> Result<String, String> {
         let valid = Self::validate_home_url(raw)?;
         self.profile.data.settings.home_url = valid.clone();
-        let _ = self.profile.save();
+        self.save_ordinary_profile_change();
         self.status_message = if valid == "about:welcome" {
             "Ana sayfa OxiBrowser Giriş Sayfası olarak ayarlandı.".to_string()
         } else {
@@ -1538,7 +1538,7 @@ impl Browser {
         match dir {
             None => {
                 self.profile.data.settings.download_dir = None;
-                let _ = self.profile.save();
+                self.save_ordinary_profile_change();
                 let eff = self.effective_download_dir();
                 self.status_message = format!("İndirme klasörü varsayılana döndürüldü: {}", eff.display());
                 Ok(eff)
@@ -1546,7 +1546,7 @@ impl Browser {
             Some(path) => {
                 let valid = crate::win_focus::validate_download_dir(&path)?;
                 self.profile.data.settings.download_dir = Some(valid.clone());
-                let _ = self.profile.save();
+                self.save_ordinary_profile_change();
                 self.status_message = format!("İndirme klasörü güncellendi: {}", valid.display());
                 Ok(valid)
             }
@@ -2013,7 +2013,10 @@ impl Browser {
                 _ => return None,
             }
         }
-        let _ = self.profile.save();
+        // The UI session snapshot below already includes the updated settings.
+        if !self.ui_managed_fast_persist {
+            let _ = self.profile.save();
+        }
         self.current_url = "about:performance".to_string();
         self.url_bar_text = self.current_url.clone();
         self.url_bar_focused = false;
@@ -3603,7 +3606,7 @@ impl Browser {
         };
         self.profile.data.settings.default_search_url = url.to_string();
         self.status_message = format!("Arama motoru: {}", engine);
-        let _ = self.profile.save();
+        self.save_ordinary_profile_change();
     }
 
     pub fn is_secure_credential_origin(origin: &str) -> bool {
@@ -4349,7 +4352,7 @@ impl Browser {
                 }
             }
             self.bump_bookmarks_rev();
-            let _ = self.profile.save();
+            self.save_ordinary_profile_change();
         }
         (added, skipped)
     }
@@ -4380,7 +4383,7 @@ impl Browser {
             self.bump_history_rev();
         }
         if report.added > 0 || report.evicted_existing > 0 {
-            let _ = self.profile.save();
+            self.save_ordinary_profile_change();
         }
         Ok(report)
     }
@@ -4501,6 +4504,14 @@ impl Browser {
             self.persist_session_ui();
         } else {
             self.persist_session();
+        }
+    }
+
+    fn save_ordinary_profile_change(&mut self) {
+        if self.ui_managed_fast_persist {
+            self.profile.save_background();
+        } else {
+            let _ = self.profile.save();
         }
     }
 
@@ -11036,5 +11047,237 @@ mod tests {
             serde_json::to_vec_pretty(&browser.profile.data).unwrap()
         );
         assert_eq!(browser.profile.last_write_error(), None);
+    }
+
+    #[test]
+    #[ignore = "local interactive profile timing"]
+    fn benchmark_interactive_profile_saves() {
+        let sync = TempProfileGuard::new("sync_bench");
+        let ui = TempProfileGuard::new("ui_bench");
+        crate::flush_bench::interactive(sync.browser(), ui.browser());
+    }
+
+    fn import_and_download_dirs(g: &TempProfileGuard) -> (PathBuf, PathBuf) {
+        let prof_dir = g.dir.join("chrome-prof");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        let db_path = prof_dir.join("History");
+        let conn = rusqlite::Connection::open(&db_path).expect("sqlite create");
+        conn.execute_batch(
+            "CREATE TABLE urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url LONGVARCHAR,
+                title LONGVARCHAR,
+                visit_count INTEGER DEFAULT 0 NOT NULL,
+                typed_count INTEGER DEFAULT 0 NOT NULL,
+                last_visit_time INTEGER NOT NULL,
+                hidden INTEGER DEFAULT 0 NOT NULL
+            );",
+        )
+        .unwrap();
+        const CHROME_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+        let chrome_micros =
+            (now_secs().saturating_sub(100) as i64 + CHROME_EPOCH_OFFSET_SECS) * 1_000_000;
+        conn.execute(
+            "INSERT INTO urls (url, title, visit_count, typed_count, last_visit_time, hidden) VALUES (?1, ?2, 1, 0, ?3, 0)",
+            rusqlite::params!["https://ui-hist.example/", "UI Hist", chrome_micros],
+        )
+        .unwrap();
+        drop(conn);
+
+        let dl_dir = g.dir.join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        (prof_dir, dl_dir)
+    }
+
+    fn pause_writer(browser: &Browser) -> std::sync::mpsc::Sender<()> {
+        use std::sync::mpsc;
+        let (in_tx, in_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        browser
+            .profile
+            .writer_state()
+            .writer
+            .enqueue_serialize(move || {
+                let _ = in_tx.send(());
+                go_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Err("gate".to_string())
+            })
+            .unwrap();
+        in_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        go_tx
+    }
+
+    #[test]
+    fn ui_managed_ordinary_changes_defer_and_preserve_mixed_session_and_title() {
+        let g = TempProfileGuard::new("ui_ordinary_defer");
+        let (prof_dir, dl_dir) = import_and_download_dirs(&g);
+        let mut browser = g.browser();
+        browser.enable_ui_managed_fast_persist();
+        let tab_id = browser.new_tab("https://ui-ordinary.example/");
+        browser.persist_session_ui();
+        browser.profile.flush().unwrap();
+
+        let go_tx = pause_writer(&browser);
+        browser.persist_session_ui();
+        browser.update_tab_title(tab_id, "İlk Başlık");
+        browser.set_home_url("https://home.example/").unwrap();
+        browser.set_download_dir(Some(dl_dir)).unwrap();
+        browser.set_default_search_engine("bing");
+        assert_eq!(
+            browser.add_imported_bookmarks_with_stats(vec![(
+                "BM".to_string(),
+                "https://bm.example/".to_string(),
+            )]),
+            (1, 0)
+        );
+        let report = browser
+            .import_chrome_history_report_from_profile(&prof_dir)
+            .unwrap();
+        assert_eq!(report.added, 1);
+        assert_eq!(
+            browser.profile.writer_state().writer.pending_counts(),
+            (1, 0, 0)
+        );
+        assert!(
+            !browser
+                .profile
+                .writer_state()
+                .cache
+                .lock()
+                .unwrap()
+                .unverified_fast_save
+        );
+
+        let _ = browser.handle_performance_action("about:perf-hw-lowend");
+        assert_eq!(
+            browser.profile.writer_state().writer.pending_counts(),
+            (1, 0, 0)
+        );
+
+        go_tx.send(()).unwrap();
+        browser.profile.flush().unwrap();
+        assert_eq!(
+            std::fs::read(&g.path).unwrap(),
+            serde_json::to_vec_pretty(&browser.profile.data).unwrap()
+        );
+        assert_eq!(browser.profile.last_write_error(), None);
+
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.settings.home_url, "https://home.example/");
+        assert!(reloaded.data.settings.download_dir.is_some());
+        assert_eq!(
+            reloaded.data.settings.default_search_url,
+            "https://www.bing.com/search?q={query}"
+        );
+        assert_eq!(
+            reloaded.data.settings.hw_accel_profile,
+            crate::hw_accel::HwAccelProfile::LowEnd15Yr
+        );
+        assert_eq!(reloaded.data.bookmarks.len(), 1);
+        assert_eq!(reloaded.data.bookmarks[0].url, "https://bm.example/");
+        assert_eq!(reloaded.data.history.len(), 1);
+        assert_eq!(reloaded.data.history[0].url, "https://ui-hist.example/");
+        assert_eq!(reloaded.data.session_tabs[0].url, "about:performance");
+
+        // İkinci faz: set_download_dir(None) tam anlık görüntü kuyruğa alır;
+        // ardından gelen ertelenmiş başlık değişikliği yeni ayarlarla birlikte korunur.
+        let go_tx2 = pause_writer(&browser);
+        browser.set_download_dir(None).unwrap();
+        assert_eq!(
+            browser.profile.writer_state().writer.pending_counts(),
+            (1, 0, 0)
+        );
+        assert!(
+            !browser
+                .profile
+                .writer_state()
+                .cache
+                .lock()
+                .unwrap()
+                .unverified_fast_save
+        );
+        browser.update_tab_title(tab_id, "Son Başlık");
+        assert_eq!(
+            browser.profile.writer_state().writer.pending_counts(),
+            (1, 1, 0)
+        );
+
+        go_tx2.send(()).unwrap();
+        browser.profile.flush().unwrap();
+        assert_eq!(
+            std::fs::read(&g.path).unwrap(),
+            serde_json::to_vec_pretty(&browser.profile.data).unwrap()
+        );
+        assert_eq!(browser.profile.last_write_error(), None);
+
+        let reloaded2 = ProfileStore::load_from_path(g.path.clone());
+        assert!(reloaded2.data.settings.download_dir.is_none());
+        assert_eq!(reloaded2.data.settings.home_url, "https://home.example/");
+        assert_eq!(
+            reloaded2.data.settings.default_search_url,
+            "https://www.bing.com/search?q={query}"
+        );
+        assert_eq!(reloaded2.data.bookmarks.len(), 1);
+        assert_eq!(reloaded2.data.history.len(), 1);
+        assert_eq!(reloaded2.data.session_tabs[0].title, "Son Başlık");
+    }
+
+    #[test]
+    fn non_ui_ordinary_changes_write_immediately_to_disk() {
+        let g = TempProfileGuard::new("non_ui_ordinary_sync");
+        let (prof_dir, dl_dir) = import_and_download_dirs(&g);
+        let mut browser = g.browser();
+        assert!(!browser.ui_managed_fast_persist);
+        let _ = browser.new_tab("https://sync-ordinary.example/");
+        let assert_saved = |browser: &Browser| {
+            assert_eq!(
+                browser.profile.writer_state().writer.pending_counts(),
+                (0, 0, 0)
+            );
+            assert_eq!(
+                std::fs::read(&g.path).unwrap(),
+                serde_json::to_vec_pretty(&browser.profile.data).unwrap()
+            );
+        };
+
+        browser.set_home_url("https://sync-home.example/").unwrap();
+        assert_saved(&browser);
+
+        browser.set_download_dir(Some(dl_dir)).unwrap();
+        assert_saved(&browser);
+
+        browser.set_download_dir(None).unwrap();
+        assert_saved(&browser);
+
+        browser.set_default_search_engine("duckduckgo");
+        assert_saved(&browser);
+
+        assert_eq!(
+            browser.add_imported_bookmarks_with_stats(vec![(
+                "Sync BM".to_string(),
+                "https://sync-bm.example/".to_string(),
+            )]),
+            (1, 0)
+        );
+        assert_saved(&browser);
+
+        let report = browser
+            .import_chrome_history_report_from_profile(&prof_dir)
+            .unwrap();
+        assert_eq!(report.added, 1);
+        assert_saved(&browser);
+
+        let before_saver = browser.profile.data.settings.memory_saver_enabled;
+        let _ = browser.handle_performance_action("about:perf-memory-saver-toggle");
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.settings.memory_saver_enabled, !before_saver);
+        assert_eq!(reloaded.data.settings.home_url, "https://sync-home.example/");
+        assert!(reloaded.data.settings.download_dir.is_none());
+        assert_eq!(
+            reloaded.data.settings.default_search_url,
+            "https://duckduckgo.com/?q={query}"
+        );
+        assert_eq!(reloaded.data.bookmarks.len(), 1);
+        assert_eq!(reloaded.data.history.len(), 1);
     }
 }
