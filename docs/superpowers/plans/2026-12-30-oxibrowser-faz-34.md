@@ -28,4 +28,29 @@ Hazırlık, çağıran iş parçacığında kayıt isteğini kuyruğa alma süre
 
 Geliştirme derlemesinde tek oturum kaydının en uzun işçi aşaması JSON serileştirmesiydi (p95 47,055 ms). Release derlemesinde en uzun aşama disk eşzamanlaması oldu (p95 7,003 ms). Farklı derleme ve koşulardaki sonuçlar doğrudan bir hızlanma ölçüsü değildir.
 
-İki derlemede de oturum kaydının hemen ardından ertelenmiş başlık değişikliği geldiğinde 40 turun tamamında iki tam yazım görüldü. Tek başına oturum veya başlık kaydı bir yazım yaptı. Bu ölçüm, birleştirme fırsatının hangi olay sırasında oluştuğunu gösterir. İlk yazım başlamış olabilir. Gelecekteki birleştirme çalışmasında bariyer sırası, son durumun kalıcılığı ve yazma hatalarının iletimi korunmalı. Bu fazda yazıcı davranışı değiştirilmedi.
+İki derlemede de oturum kaydının hemen ardından ertelenmiş başlık değişikliği geldiğinde 40 turun tamamında iki tam yazım görüldü. Tek başına oturum veya başlık kaydı bir yazım yaptı. Bu ölçüm, birleştirme fırsatının hangi olay sırasında oluştuğunu gösterir. İlk yazım başlamış olabilir. Gelecekteki birleştirme çalışmasında bariyer sırası, son durumun kalıcılığı ve yazma hatalarının iletimi korunmalı. Faz 34B boyunca yazıcı davranışı sabit tutuldu.
+
+## Faz 34C — Oturum ve başlık yazımlarını birleştirme
+
+Arayüzden gelen tam oturum kaydını aynı profilin yeni başlığı izliyorsa yazıcı, bekleyen kaydı güncel tam içerikle değiştirir. Kayıt başlık zamanlayıcısını beklemez. İlk JSON hazırlanırken başlık geldiyse yazıcı diske geçmeden önce kuyruğu bir kez kontrol eder. Farklı bir profil kopyasına, araya giren başka bir acil kayda veya önceki bir `flush` isteğinin ötesine bakmaz. Devam eden fiziksel yazımı iptal etmez.
+
+### Aynı yükte önce ve sonra
+
+Faz 34B'nin test dosyalarıyla (`63aca55`) başlangıç ölçümünü yeniden aldık. Yukarıdaki yöntem ve değişmeyen benchmark ile her satır için önce ve sonra 40'ar örnek ölçtük. Süreler milisaniyedir. Tüm turlarda diskteki JSON beklenen içerikle birebir eşleşti.
+
+| Derleme | Senaryo | Önce p50 | Sonra p50 | Önce p95 | Sonra p95 | Tur başına yazım |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| release | Oturum | 7,763 | 7,765 | 9,052 | 8,795 | 1 → 1 |
+| release | Başlık | 7,815 | 7,840 | 9,687 | 8,931 | 1 → 1 |
+| release | Oturum → başlık | 15,144 | 7,755 | 17,456 | 9,633 | 2 → 1 |
+| dev | Oturum | 59,100 | 58,257 | 67,892 | 64,934 | 1 → 1 |
+| dev | Başlık | 59,876 | 58,637 | 75,546 | 64,867 | 1 → 1 |
+| dev | Oturum → başlık | 123,466 | 110,477 | 137,831 | 125,897 | 2 → 1 |
+
+Release derlemesinde ardışık oturum ve başlık kaydının `flush` p95'i bu koşuda %44,8 azaldı. Aynı senaryoda `sync_all` p95'i 7,329 ms'den 4,061 ms'ye düştü. Daha önce başlamış JSON serileştirmesi tamamlanır. Bu yüzden geliştirme derlemesinde tek fiziksel yazım olsa da serileştirme p95'i 119,267 ms kaldı. Başlık disk yazımı başladıktan sonra gelirse iki yazım hâlâ mümkündür.
+
+## Sonraki işler
+
+- **Profil boyutu.** İndirme geçmişinin büyümesini ölç. Sınır uygulanacaksa devam eden indirmeleri, bekleyen olayların kimlik eşleşmesini ve son kullanıcı kayıtlarını koru. Saklama kararı verilmeden mevcut kayıtları silme.
+- **Faz 35 — Arama ve içe aktarma.** Adres çubuğu ve komut paletinde ilk sorguyu, tekrarlanan sorguyu ve tek ziyaretten sonraki sorguyu ayrı ölç. Geçmiş revizyonu değişince yer imi dizininin gereksiz yere yeniden kurulmasını önle. Chrome yer imi aktarımındaki tekrarlı taramayı URL kümesiyle değiştir. Sıralamayı, Unicode eşleşmelerini, yinelenen kayıt sayılarını ve profiller arası ayrımı karşılaştır.
+- **Faz 36 — Arayüz ve boşta çalışma.** Sekme listesi ve grup kenar çubuğunda görünmeyen satırlara harcanan süreyi ölç. Bekleyen site simgesi isteklerinin olay döngüsüne etkisini ve medya ses denetiminin 1,5 saniyelik zamanlayıcısını ayrı incele. Boşta CPU ve uyanma sayısını, sekme değişimini ve ses göstergesinin doğruluğunu yeniden ölç.
