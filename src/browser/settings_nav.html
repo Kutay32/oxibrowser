@@ -1,0 +1,89 @@
+<style>
+.settings-layout { display: grid; max-width: 1120px; grid-template-columns: 222px minmax(0,1fr); gap: 0 28px; }
+.settings-layout > * { grid-column: 2; }
+#settings-nav { grid-column: 1; grid-row: 1 / span 5; align-self: start; position: sticky; top: 18px; max-height: calc(100vh - 36px); overflow: auto; }
+#settings-nav :is(input,select,button) { width: 100%; box-sizing: border-box; font: inherit; font-size: 14px; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; background: white; color: #1e293b; }
+#settings-nav button { text-align: left; cursor: pointer; border: 0; background: transparent; margin-top: 2px; }
+#settings-nav button:hover, #settings-nav button[aria-current] { color: #115e59; background: #ccfbf1; }
+#settings-nav input { margin-bottom: 12px; }
+#settings-category { display: none; }
+.settings-layout li { overflow-wrap: anywhere; scroll-margin-top: 24px; }
+.settings-layout input { max-width: 100%; box-sizing: border-box; }
+.settings-layout [hidden] { display: none !important; }
+@media (max-width: 760px) {
+  .settings-layout { display: block; padding: 16px; }
+  #settings-nav { position: static; margin-bottom: 18px; }
+  #settings-nav button { display: none; }
+  #settings-category { display: block; }
+}
+</style>
+<nav id="settings-nav" aria-label="Ayar kategorileri">
+  <input id="settings-search" type="search" aria-label="Ayarlarda ara" placeholder="Ayarlarda ara">
+  <select id="settings-category" aria-label="Kategoriye git">
+    <option value="" disabled selected>Kategoriye git</option>
+  </select>
+  <small role="status" id="settings-empty" hidden>Eşleşen ayar yok.</small>
+</nav>
+<script>
+(() => {
+  const main = document.querySelector('main');
+  const nav = document.getElementById('settings-nav');
+  const search = document.getElementById('settings-search');
+  const select = document.getElementById('settings-category');
+  const advanced = main.querySelector('details.adv-box');
+  const fold = s => s.toLowerCase().replace(/ı/g, 'i').normalize('NFD').replace(/\u0307/g, '');
+  main.classList.add('settings-layout');
+  main.prepend(nav);
+  const groups = [];
+  for (const row of main.querySelectorAll('ul > li')) {
+    if (row.matches('.section-hdr')) groups.push({header: row, rows: []});
+    else groups.at(-1).rows.push(row);
+  }
+  groups.push({header: advanced.querySelector('summary'), rows: [...advanced.querySelectorAll('a')]});
+  function jump(group) {
+    if (!group) return;
+    if (advanced.contains(group.header)) advanced.open = true;
+    for (const g of groups) g.button.removeAttribute('aria-current');
+    group.button.setAttribute('aria-current', 'location');
+    select.value = group.option.value;
+    const row = group.rows.find(r => !r.hidden);
+    const controls = [...row.querySelectorAll('input,button,a')];
+    const query = fold(search.value.trim());
+    const target = controls.find(c => fold(c.textContent).includes(query)) || controls[0] || row;
+    target.focus({preventScroll: true});
+    group.header.scrollIntoView({block: 'start'});
+    target.scrollIntoView({block: 'nearest'});
+  }
+  for (const [index, group] of groups.entries()) {
+    const label = group.header.textContent.trim().split(' (')[0];
+    group.option = new Option(label, String(index));
+    select.add(group.option);
+    group.button = document.createElement('button');
+    group.button.type = 'button';
+    group.button.textContent = label;
+    group.button.onclick = () => jump(group);
+    nav.append(group.button);
+  }
+  select.onchange = () => jump(groups[select.value]);
+  search.oninput = () => {
+    const query = fold(search.value.trim());
+    for (const g of groups) {
+      const all = fold(g.header.textContent).includes(query);
+      for (const r of g.rows) r.hidden = !all && !fold(r.textContent).includes(query);
+      const hide = g.rows.every(r => r.hidden);
+      g.header.hidden = g.option.hidden = g.button.hidden = hide;
+      g.option.disabled = hide;
+      g.button.removeAttribute('aria-current');
+    }
+    advanced.hidden = groups.at(-1).header.hidden;
+    advanced.open = !!query && !advanced.hidden;
+    const first = groups.find(g => !g.button.hidden);
+    document.getElementById('settings-empty').hidden = !!first;
+    select.hidden = !first;
+    select.value = '';
+  };
+  search.onkeydown = e => {
+    if (e.key === 'Enter') jump(groups.find(g => !g.button.hidden));
+  };
+})();
+</script>

@@ -81,20 +81,31 @@ pub struct HistoryEntry {
     pub visited_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum DownloadState {
     InProgress,
     Completed,
     Failed,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct DownloadItem {
     pub url: String,
     pub path: Option<PathBuf>,
     pub state: DownloadState,
     pub started_at: u64,
     pub finished_at: Option<u64>,
+}
+
+impl DownloadItem {
+    // A stale page must not operate on a different record after the list shifts.
+    // This key detects changes only. The UI independently verifies the IPC source.
+    fn action_key(&self, idx: usize) -> String {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        format!("{idx}-{:016x}", hash.finish())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2565,16 +2576,19 @@ impl Browser {
             return self.finish_internal_action("about:history");
         }
 
+        if url == "about:refresh-downloads" {
+            return self.finish_internal_action("about:downloads");
+        }
         if url == "about:clear-completed-downloads" {
             self.clear_completed_downloads();
             return self.finish_internal_action("about:downloads");
         }
 
-        if let Some(idx_str) = url.strip_prefix("about:delete-download-") {
-            if let Ok(idx) = idx_str.trim().parse::<usize>() {
+        if let Some(key) = url.strip_prefix("about:delete-download-") {
+            if let Some(idx) = self.current_download_index(key) {
                 self.delete_download_at(idx);
             } else {
-                self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
+                self.status_message = "İndirme listesi değişti. Kaydı tekrar seçin.".into();
             }
             return self.finish_internal_action("about:downloads");
         }
@@ -2685,11 +2699,11 @@ impl Browser {
             return self.finish_internal_action("about:permissions");
         }
 
-        if let Some(idx_str) = url.strip_prefix("about:show-download-") {
-            if let Ok(idx) = idx_str.trim().parse::<usize>() {
+        if let Some(key) = url.strip_prefix("about:show-download-") {
+            if let Some(idx) = self.current_download_index(key) {
                 self.reveal_download_in_folder(idx);
             } else {
-                self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
+                self.status_message = "İndirme listesi değişti. Kaydı tekrar seçin.".into();
             }
             return self.finish_internal_action("about:downloads");
         }
@@ -3677,8 +3691,17 @@ impl Browser {
         removed
     }
 
+    fn current_download_index(&self, key: &str) -> Option<usize> {
+        let idx = key.split_once('-')?.0.parse::<usize>().ok()?;
+        let item = self.profile.data.downloads.get(idx)?;
+        (item.action_key(idx) == key).then_some(idx)
+    }
+
     pub fn download_path_for_reveal(&self, idx: usize) -> Option<PathBuf> {
         let item = self.profile.data.downloads.get(idx)?;
+        if item.state != DownloadState::Completed {
+            return None;
+        }
         let path = item.path.as_ref()?;
         crate::win_focus::validate_existing_file_path(path)
     }
@@ -3688,6 +3711,10 @@ impl Browser {
             self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
             return false;
         };
+        if item.state != DownloadState::Completed {
+            self.status_message = "Yalnızca tamamlanan indirmeler klasörde gösterilebilir.".into();
+            return false;
+        }
         let Some(path) = item.path.as_deref() else {
             self.status_message = "Bu indirme için dosya yolu kayıtlı değil".to_string();
             return false;
@@ -5690,7 +5717,12 @@ document.addEventListener('click', function (e) {
 
     fn downloads_html(&self) -> String {
         let mut items = String::new();
-        for (idx, item) in self.profile.data.downloads.iter().enumerate().rev().take(200) {
+        for (idx, item) in self.profile.data.downloads.iter().enumerate().rev() {
+            let filter = match item.state {
+                DownloadState::InProgress => "active",
+                DownloadState::Completed => "complete",
+                DownloadState::Failed => "failed",
+            };
             let (badge_cls, state) = match item.state {
                 DownloadState::InProgress => ("badge-warn", "İndiriliyor"),
                 DownloadState::Completed => ("badge-ok", "Tamamlandı"),
@@ -5711,13 +5743,14 @@ document.addEventListener('click', function (e) {
             } else {
                 String::new()
             };
-            let show_link = if item.path.is_some() {
-                format!(r#"<a href="about:show-download-{idx}">Klasörde göster</a>"#)
+            let key = item.action_key(idx);
+            let show_link = if item.state == DownloadState::Completed && item.path.is_some() {
+                format!(r#"<a href="about:show-download-{key}">Klasörde göster</a>"#)
             } else {
                 String::new()
             };
             items.push_str(&format!(
-                r#"<li><strong>{file_name} <span class="{badge_cls}">{state}</span> {risk_badge}</strong><small>Klasör: {folder}</small>{risk_note}<small><a href="{url}">{url}</a></small><div class="item-actions">{show_link}<a href="about:delete-download-{idx}">Kayıttan kaldır</a></div></li>"#,
+                r#"<li data-download="{filter}"><strong>{file_name} <span class="{badge_cls}">{state}</span> {risk_badge}</strong><small>Klasör: {folder}</small>{risk_note}<small><a href="{url}">{url}</a></small><div class="item-actions">{show_link}<a href="about:delete-download-{idx}">Kayıttan kaldır</a></div></li>"#,
                 file_name = Self::escape_html(&file_name),
                 badge_cls = badge_cls,
                 state = state,
@@ -5726,22 +5759,34 @@ document.addEventListener('click', function (e) {
                 risk_note = risk_note,
                 url = Self::escape_html(&item.url),
                 show_link = show_link,
-                idx = idx
+                idx = key
             ));
         }
         if items.is_empty() {
             items.push_str("<li>Henüz indirme yok.</li>");
         }
         let controls = format!(
-            r#"<div class="toolbar-row"><a href="about:clear-completed-downloads">Tamamlananları temizle</a><small style="margin:0;">{status}</small></div>"#,
-            status = Self::escape_html(&self.status_message)
+            r#"<div class="toolbar-row">
+                <input type="search" id="download-search" placeholder="Dosya, klasör veya adres ara" aria-label="İndirmelerde ara">
+                <select id="download-state" aria-label="İndirme durumu">
+                    <option value="">Tüm durumlar</option><option value="active">İndiriliyor</option>
+                    <option value="complete">Tamamlandı</option><option value="failed">Başarısız</option>
+                </select>
+                <a href="about:clear-completed-downloads">Tamamlananları listeden kaldır</a>
+            </div><p role="status">{status}</p><p id="download-empty" hidden role="status">Eşleşen indirme yok.</p>
+            <p id="download-update" hidden role="status">İndirmeler değişti. <a href="about:refresh-downloads">Listeyi yenile</a></p>"#,
+            status = if self.status_message.starts_with("Gizli indirme") {
+                String::new()
+            } else {
+                Self::escape_html(&self.status_message)
+            }
         );
         self.list_page_html_with_extra(
             "İndirilenler",
-            "İndirme kayıtları (dosyalar asla doğrudan çalıştırılmaz)",
+            "Listeden kaldırmak diskteki dosyayı silmez ve devam eden indirmeyi durdurmaz.",
             &controls,
             &items,
-            "",
+            include_str!("browser/download_filter.html"),
         )
     }
 
@@ -6107,7 +6152,7 @@ document.addEventListener('click', function (e) {
             "Başlangıç, reklam engelleyici, güvenli DNS ve indirme tercihleri",
             &status_banner,
             &advanced_html,
-            settings_script,
+            &format!("{settings_script}{}", include_str!("browser/settings_nav.html")),
         )
     }
 
@@ -9419,6 +9464,36 @@ mod tests {
     }
 
     #[test]
+    fn download_actions_reject_shifted_rows_and_private_status() {
+        let guard = TempProfileGuard::new("download_actions");
+        let mut browser = guard.browser();
+        browser.new_tab("about:downloads");
+        assert!(browser.downloads_html().contains("Henüz indirme yok"));
+        let path = guard.dir.join("report.pdf");
+        std::fs::write(&path, b"test").unwrap();
+        for started_at in 1..=2 {
+            browser.profile.data.downloads.push(DownloadItem {
+                url: "https://example.org/report.pdf".into(),
+                path: Some(path.clone()),
+                state: DownloadState::Failed,
+                started_at,
+                finished_at: Some(started_at + 1),
+            });
+        }
+        assert!(browser.download_path_for_reveal(0).is_none());
+        assert!(!browser.reveal_download_in_folder(0));
+        let old = browser.profile.data.downloads[0].action_key(0);
+        assert_eq!(browser.current_download_index(&old), Some(0));
+        browser.delete_download_at(0);
+        browser.plan_navigation(&format!("about:delete-download-{old}"));
+        assert_eq!(browser.profile.data.downloads.len(), 1);
+        assert!(browser.current_download_index("0").is_none());
+        assert!(path.exists());
+        browser.status_message = "Gizli indirme başladı".into();
+        assert!(!browser.downloads_html().contains("Gizli indirme"));
+    }
+
+    #[test]
     fn downloads_badges_delete_clear_completed_and_reveal_validation() {
         let guard = TempProfileGuard::new("downloads_faz6a");
         let existing_file = guard.dir.join("rapor.pdf");
@@ -9456,6 +9531,11 @@ mod tests {
                 assert!(html.contains("Başarısız"));
                 assert!(html.contains("rapor.pdf"));
                 assert!(html.contains("about:show-download-0"));
+                assert!(!html.contains("about:show-download-2"));
+                for state in ["active", "complete", "failed"] {
+                    assert!(html.contains(&format!("data-download=\"{state}\"")));
+                }
+                assert!(html.contains("id=\"download-search\""));
                 assert!(html.contains("about:delete-download-0"));
                 assert!(html.contains("about:clear-completed-downloads"));
             }
@@ -9941,6 +10021,8 @@ mod tests {
         };
         assert!(browser.profile.data.settings.toolbar_pins.history);
         assert!(html.contains("Araç çubuğu kısayolları"));
+        assert!(html.contains("id=\"settings-search\""));
+        assert!(html.contains("id=\"settings-category\""));
         assert!(html.contains("about:action/toggle-toolbar-pin/tab_search"));
         assert!(html.contains("about:action/toggle-toolbar-pin/downloads"));
         assert!(html.contains("about:action/toggle-toolbar-pin/settings"));
