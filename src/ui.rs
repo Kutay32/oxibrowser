@@ -154,6 +154,15 @@ struct WebViewMeta {
     env_generation: u64,
     browser_process_id: Option<u32>,
     incognito: bool,
+    #[cfg(windows)]
+    process_failed_token: Option<i64>,
+}
+
+impl WebViewMeta {
+    #[cfg(windows)]
+    fn take_process_failed_token(&mut self) -> Option<i64> {
+        self.process_failed_token.take()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +177,7 @@ enum WebViewRecoveryPhase {
 enum RecoveryDecision {
     Scheduled(std::time::Duration),
     Exhausted,
+    Suppressed,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +185,7 @@ struct WebViewRecoveryState {
     phase: WebViewRecoveryPhase,
     attempt_timestamps: Vec<Instant>,
     awaiting_recovery_ids: HashSet<u32>,
+    shutting_down: bool,
 }
 
 impl Default for WebViewRecoveryState {
@@ -183,6 +194,7 @@ impl Default for WebViewRecoveryState {
             phase: WebViewRecoveryPhase::Idle,
             attempt_timestamps: Vec::new(),
             awaiting_recovery_ids: HashSet::new(),
+            shutting_down: false,
         }
     }
 }
@@ -194,6 +206,9 @@ impl WebViewRecoveryState {
     }
 
     fn schedule_attempt(&mut self, now: Instant) -> RecoveryDecision {
+        if self.shutting_down {
+            return RecoveryDecision::Suppressed;
+        }
         self.prune_window(now);
         let used = self.attempt_timestamps.len();
         if used >= WEBVIEW_RECOVERY_DELAYS_MS.len() {
@@ -208,37 +223,48 @@ impl WebViewRecoveryState {
     }
 
     fn on_browser_process_exited(&mut self, now: Instant, affected_ids: &[u32]) -> RecoveryDecision {
+        if self.shutting_down {
+            return RecoveryDecision::Suppressed;
+        }
         self.awaiting_recovery_ids.extend(affected_ids.iter().copied());
         self.schedule_attempt(now)
     }
 
     fn on_recovery_create_failed(&mut self, now: Instant) -> RecoveryDecision {
+        if self.shutting_down {
+            return RecoveryDecision::Suppressed;
+        }
         self.schedule_attempt(now)
     }
 
     fn can_create_webviews(&self) -> bool {
-        matches!(
-            self.phase,
-            WebViewRecoveryPhase::Idle | WebViewRecoveryPhase::Recovering
-        )
+        !self.shutting_down
+            && matches!(
+                self.phase,
+                WebViewRecoveryPhase::Idle | WebViewRecoveryPhase::Recovering
+            )
     }
 
     fn is_recovering(&self) -> bool {
-        self.phase == WebViewRecoveryPhase::Recovering
+        !self.shutting_down && self.phase == WebViewRecoveryPhase::Recovering
     }
 
     fn is_exhausted(&self) -> bool {
-        self.phase == WebViewRecoveryPhase::Exhausted
+        !self.shutting_down && self.phase == WebViewRecoveryPhase::Exhausted
     }
 
     fn is_paused_or_exhausted(&self) -> bool {
-        matches!(
-            self.phase,
-            WebViewRecoveryPhase::PausedUntil(_) | WebViewRecoveryPhase::Exhausted
-        )
+        !self.shutting_down
+            && matches!(
+                self.phase,
+                WebViewRecoveryPhase::PausedUntil(_) | WebViewRecoveryPhase::Exhausted
+            )
     }
 
     fn next_wait(&self, now: Instant) -> Option<std::time::Duration> {
+        if self.shutting_down {
+            return None;
+        }
         match self.phase {
             WebViewRecoveryPhase::PausedUntil(due) => Some(due.saturating_duration_since(now)),
             WebViewRecoveryPhase::Idle
@@ -248,6 +274,9 @@ impl WebViewRecoveryState {
     }
 
     fn poll_due(&mut self, now: Instant) -> bool {
+        if self.shutting_down {
+            return false;
+        }
         match self.phase {
             WebViewRecoveryPhase::PausedUntil(due) if now >= due => {
                 self.phase = WebViewRecoveryPhase::Recovering;
@@ -269,6 +298,9 @@ impl WebViewRecoveryState {
     }
 
     fn request_manual_retry(&mut self) -> bool {
+        if self.shutting_down {
+            return false;
+        }
         match self.phase {
             WebViewRecoveryPhase::Exhausted => {
                 self.attempt_timestamps.clear();
@@ -295,6 +327,53 @@ impl WebViewRecoveryState {
         self.phase = WebViewRecoveryPhase::Idle;
         self.awaiting_recovery_ids.clear();
     }
+
+    fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+        self.cancel();
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostExtensionSyncAction {
+    Continue,
+    StopCreating,
+    AbortShutdown,
+}
+
+#[cfg(any(windows, test))]
+fn evaluate_post_extension_sync(
+    shutting_down: bool,
+    can_create_webviews: bool,
+    view_still_present: bool,
+    webview_meta: &HashMap<u32, WebViewMeta>,
+    tab_id: u32,
+    instance_id: u64,
+    env_generation: u64,
+) -> PostExtensionSyncAction {
+    if shutting_down {
+        return PostExtensionSyncAction::AbortShutdown;
+    }
+    let same_live_identity = view_still_present
+        && webview_meta.get(&tab_id).is_some_and(|meta| {
+            meta.instance_id == instance_id && meta.env_generation == env_generation
+        });
+    if !same_live_identity || !can_create_webviews {
+        return PostExtensionSyncAction::StopCreating;
+    }
+    PostExtensionSyncAction::Continue
+}
+
+#[cfg(any(windows, test))]
+fn should_reset_extension_ui_after_exit(
+    extension_ui_initialized: bool,
+    affected_non_incognito: bool,
+    remaining_webview_meta: &HashMap<u32, WebViewMeta>,
+) -> bool {
+    affected_non_incognito
+        || (extension_ui_initialized
+            && !remaining_webview_meta.values().any(|meta| !meta.incognito))
 }
 
 fn validate_browser_process_exit_event(
@@ -1140,7 +1219,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.shutting_down || self.window.is_some() {
             return;
         }
 
@@ -2613,6 +2692,10 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.shutting_down {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            return;
+        }
         #[cfg(windows)]
         if let Some(max) = crate::win_focus::take_native_max_hover() {
             if max && self.hovered_toolbar_btn != Some(ChromeHit::WinMaximize) {
@@ -2681,8 +2764,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
             }
         };
         if exit_without_saving {
-            self.shutting_down = true;
-            self.webview_recovery.cancel();
+            self.begin_shutdown();
             event_loop.exit();
             return;
         }
@@ -2881,8 +2963,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        self.shutting_down = true;
-        self.webview_recovery.cancel();
+        self.begin_shutdown();
         self.stop_instance_watcher();
     }
 }
@@ -3200,7 +3281,7 @@ fn install_process_failed_handler(
     env_generation: u64,
     browser_process_id: Option<u32>,
     proxy: winit::event_loop::EventLoopProxy<AppEvent>,
-) -> bool {
+) -> Option<i64> {
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
     use webview2_com::ProcessFailedEventHandler;
     use wry::WebViewExtWindows;
@@ -3223,7 +3304,16 @@ fn install_process_failed_handler(
         Ok(())
     }));
     let mut token = 0_i64;
-    unsafe { webview.webview().add_ProcessFailed(&handler, &mut token) }.is_ok()
+    unsafe { webview.webview().add_ProcessFailed(&handler, &mut token) }
+        .ok()
+        .map(|()| token)
+}
+
+#[cfg(windows)]
+fn remove_process_failed_handler(webview: &WebView, token: i64) -> bool {
+    use wry::WebViewExtWindows;
+
+    unsafe { webview.webview().remove_ProcessFailed(token) }.is_ok()
 }
 
 #[cfg(windows)]
@@ -3601,15 +3691,56 @@ impl BrowserApp {
         self.needs_redraw = true;
     }
 
+    fn unregister_all_process_failed_handlers(&mut self) {
+        #[cfg(windows)]
+        {
+            for (&tab_id, view) in &self.webviews {
+                if let Some(token) = self
+                    .webview_meta
+                    .get_mut(&tab_id)
+                    .and_then(WebViewMeta::take_process_failed_token)
+                {
+                    let _ = remove_process_failed_handler(view, token);
+                }
+            }
+            for meta in self.webview_meta.values_mut() {
+                let _ = meta.take_process_failed_token();
+            }
+        }
+    }
+
+    fn remove_and_unregister_webview(&mut self, tab_id: u32) -> Option<WebView> {
+        let webview = self.webviews.remove(&tab_id);
+        let mut meta = self.webview_meta.remove(&tab_id);
+        #[cfg(windows)]
+        if let (Some(ref view), Some(ref mut meta)) = (&webview, &mut meta) {
+            if let Some(token) = meta.take_process_failed_token() {
+                let _ = remove_process_failed_handler(view, token);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = &mut meta;
+        webview
+    }
+
+    fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+        self.webview_recovery.begin_shutdown();
+        self.unregister_all_process_failed_handlers();
+    }
+
     fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
+        if self.shutting_down {
+            event_loop.exit();
+            return;
+        }
         let result = {
             let mut browser = self.lock_browser();
             browser.persist_session_ui();
             browser.profile.flush()
         };
         if result.is_ok() {
-            self.shutting_down = true;
-            self.webview_recovery.cancel();
+            self.begin_shutdown();
             event_loop.exit();
         } else {
             self.show_profile_error();
@@ -3617,6 +3748,9 @@ impl BrowserApp {
     }
 
     fn show_profile_error(&mut self) {
+        if self.shutting_down {
+            return;
+        }
         self.profile_error_shown = true;
         self.close_menu_popup(false);
         self.close_omnibox_popup();
@@ -5537,6 +5671,9 @@ impl BrowserApp {
     }
 
     fn sync_webviews(&mut self) {
+        if self.shutting_down {
+            return;
+        }
         let Some(window) = self.window.clone() else {
             let groups = self.lock_browser().tab_groups.clone();
             self.tab_groups = groups;
@@ -5545,7 +5682,6 @@ impl BrowserApp {
 
         let prev_split_active = self.split_view.active;
         let prev_split_focused = self.split_view.focused;
-        let prev_webview_count = self.webviews.len();
         let mut created_any = false;
         let mut visibility_changed = false;
 
@@ -5565,8 +5701,16 @@ impl BrowserApp {
         };
         self.tab_groups = groups;
 
-        self.webviews.retain(|id, _| open_ids.contains(id));
-        let tab_removed = self.webviews.len() < prev_webview_count;
+        let orphan_ids: Vec<u32> = self
+            .webviews
+            .keys()
+            .copied()
+            .filter(|id| !open_ids.contains(id))
+            .collect();
+        let tab_removed = !orphan_ids.is_empty();
+        for orphan_id in orphan_ids {
+            let _ = self.remove_and_unregister_webview(orphan_id);
+        }
         self.webview_meta.retain(|id, _| open_ids.contains(id));
         self.webview_states.retain(|id, _| open_ids.contains(id));
         self.tab_last_active.retain(|id, _| open_ids.contains(id));
@@ -5595,12 +5739,33 @@ impl BrowserApp {
         let now = Instant::now();
         let is_recovering = self.webview_recovery.is_recovering();
         let mut recovery_create_error: Option<String> = None;
-        if self.webview_recovery.can_create_webviews() {
+        let mut stopped_by_reentrancy = false;
+        if !self.shutting_down && self.webview_recovery.can_create_webviews() {
             for id in needed_ids {
+                if self.shutting_down {
+                    return;
+                }
+                if !self.webview_recovery.can_create_webviews() {
+                    stopped_by_reentrancy = true;
+                    break;
+                }
                 if !self.webviews.contains_key(&id) {
                     self.webview_states.remove(&id);
                     match self.create_webview_for_tab(&window, id) {
                         Ok(created) => {
+                            if self.shutting_down {
+                                #[cfg(windows)]
+                                {
+                                    let mut meta = created.meta;
+                                    if let Some(token) = meta.take_process_failed_token() {
+                                        let _ = remove_process_failed_handler(&created.webview, token);
+                                    }
+                                }
+                                return;
+                            }
+                            let created_instance_id = created.meta.instance_id;
+                            let created_env_generation = created.meta.env_generation;
+                            let created_incognito = created.meta.incognito;
                             self.lock_browser().startup_metrics.record_first_webview();
                             self.webviews.insert(id, created.webview);
                             self.webview_meta.insert(id, created.meta);
@@ -5617,8 +5782,40 @@ impl BrowserApp {
                             self.webview_states.insert(id, state);
                             self.tab_last_active.insert(id, now);
                             created_any = true;
+                            #[cfg(windows)]
+                            if !created_incognito && !self.extension_ui.initialized {
+                                if let Some(view) = self.webviews.get(&id) {
+                                    self.extension_ui
+                                        .sync(view, self.active_extensions_dir.as_deref());
+                                }
+                                match evaluate_post_extension_sync(
+                                    self.shutting_down,
+                                    self.webview_recovery.can_create_webviews(),
+                                    self.webviews.contains_key(&id),
+                                    &self.webview_meta,
+                                    id,
+                                    created_instance_id,
+                                    created_env_generation,
+                                ) {
+                                    PostExtensionSyncAction::Continue => {}
+                                    PostExtensionSyncAction::StopCreating => {
+                                        stopped_by_reentrancy = true;
+                                        break;
+                                    }
+                                    PostExtensionSyncAction::AbortShutdown => return,
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            let _ = (
+                                created_instance_id,
+                                created_env_generation,
+                                created_incognito,
+                            );
                         }
                         Err(err) => {
+                            if self.shutting_down {
+                                return;
+                            }
                             if is_recovering {
                                 log::warn!(
                                     "recovery_create_error tab={id} env_gen={} err={err:?}",
@@ -5637,10 +5834,11 @@ impl BrowserApp {
                     }
                 }
             }
-            if is_recovering {
+            if is_recovering && !stopped_by_reentrancy && !self.shutting_down {
                 if let Some(err) = recovery_create_error {
                     let decision = self.webview_recovery.on_recovery_create_failed(now);
                     match decision {
+                        RecoveryDecision::Suppressed => return,
                         RecoveryDecision::Exhausted => {
                             log::warn!(
                                 "recovery_exhausted env_gen={} err={err:?}",
@@ -5657,6 +5855,7 @@ impl BrowserApp {
                     }
                     let mut browser = self.lock_browser();
                     browser.status_message = match decision {
+                        RecoveryDecision::Suppressed => return,
                         RecoveryDecision::Exhausted => WEBVIEW_RECOVERY_EXHAUSTED_MSG.to_string(),
                         RecoveryDecision::Scheduled(_) => {
                             format!("WebView oluşturulamadı: {}", err)
@@ -5867,9 +6066,8 @@ impl BrowserApp {
         let mut slept_ids: HashSet<u32> = HashSet::new();
         for tab_id in to_sleep {
             let incognito = incognito_ids.contains(&tab_id);
-            if let Some(webview) = self.webviews.remove(&tab_id) {
+            if let Some(webview) = self.remove_and_unregister_webview(tab_id) {
                 log::debug!(target: "oxibrowser_bench", "view-slept id={tab_id}");
-                self.webview_meta.remove(&tab_id);
                 self.webview_states.remove(&tab_id);
                 self.tab_last_active.remove(&tab_id);
                 self.last_autofill_keys.remove(&tab_id);
@@ -5933,10 +6131,9 @@ impl BrowserApp {
             .any(|id| self.webview_meta.get(id).is_some_and(|m| !m.incognito));
         let affected_set: HashSet<u32> = affected.iter().copied().collect();
         for id in &affected {
-            if let Some(webview) = self.webviews.remove(id) {
+            if let Some(webview) = self.remove_and_unregister_webview(*id) {
                 drop(webview);
             }
-            self.webview_meta.remove(id);
             self.webview_states.remove(id);
             self.tab_last_active.remove(id);
             self.last_autofill_keys.remove(id);
@@ -5948,10 +6145,11 @@ impl BrowserApp {
             q.retain(|id| !affected_set.contains(id));
         }
         #[cfg(windows)]
-        if affected_non_incognito
-            || (self.extension_ui.initialized
-                && !self.webview_meta.values().any(|meta| !meta.incognito))
-        {
+        if should_reset_extension_ui_after_exit(
+            self.extension_ui.initialized,
+            affected_non_incognito,
+            &self.webview_meta,
+        ) {
             self.extension_ui.reset_after_browser_process_exit();
         }
         #[cfg(not(windows))]
@@ -5961,11 +6159,15 @@ impl BrowserApp {
         let decision = self
             .webview_recovery
             .on_browser_process_exited(Instant::now(), &affected);
-        if decision == RecoveryDecision::Exhausted {
-            log::warn!(
-                "recovery_exhausted tab={tab_id} env_gen={} affected={affected:?}",
-                self.env_generation
-            );
+        match decision {
+            RecoveryDecision::Suppressed => return,
+            RecoveryDecision::Exhausted => {
+                log::warn!(
+                    "recovery_exhausted tab={tab_id} env_gen={} affected={affected:?}",
+                    self.env_generation
+                );
+            }
+            RecoveryDecision::Scheduled(_) => {}
         }
         let live_count = self.webviews.len();
         {
@@ -5973,6 +6175,7 @@ impl BrowserApp {
             browser.live_webview_count = live_count;
             browser.sleeping_tab_count = browser.tabs.len().saturating_sub(live_count);
             browser.status_message = match decision {
+                RecoveryDecision::Suppressed => return,
                 RecoveryDecision::Exhausted => WEBVIEW_RECOVERY_EXHAUSTED_MSG.to_string(),
                 RecoveryDecision::Scheduled(_) => {
                     "WebView2 tarayıcı işlemi kapandı; yeniden başlatılıyor...".to_string()
@@ -5987,6 +6190,9 @@ impl BrowserApp {
         window: &Arc<Window>,
         tab_id: u32,
     ) -> Result<CreatedWebView, String> {
+        if self.shutting_down {
+            return Err("Uygulama kapanıyor.".to_string());
+        }
         let (target, incognito, initial_muted, adblock_enabled, cookie_policy) = {
             let browser = self.lock_browser();
             let tab = browser.tab(tab_id);
@@ -6406,29 +6612,15 @@ impl BrowserApp {
                 return Err(err.to_string());
             }
         };
+        if self.shutting_down {
+            return Err("Uygulama kapanıyor.".to_string());
+        }
         let instance_id = self.allocate_webview_instance_id();
         let env_generation = self.env_generation;
         #[cfg(windows)]
         let browser_process_id = query_webview_browser_process_id(&view);
         #[cfg(not(windows))]
         let browser_process_id = None;
-        #[cfg(windows)]
-        if !install_process_failed_handler(
-            &view,
-            tab_id,
-            instance_id,
-            env_generation,
-            browser_process_id,
-            self.a11y_proxy.clone(),
-        ) {
-            log::warn!(
-                "install_process_failed_handler failed tab={tab_id} inst={instance_id} env_gen={env_generation}"
-            );
-        }
-        #[cfg(windows)]
-        if !incognito && !self.extension_ui.initialized {
-            self.extension_ui.sync(&view, self.active_extensions_dir.as_deref());
-        }
         #[cfg(windows)]
         if let Err(err) =
             crate::site_security::install_permission_handler(&view, Arc::downgrade(&self.ui), incognito)
@@ -6437,6 +6629,28 @@ impl BrowserApp {
                 "install_permission_handler failed tab={tab_id} inst={instance_id} env_gen={env_generation} err={err:?}"
             );
             return Err(format!("WebView2 izin işleyicisi kurulamadı: {err}"));
+        }
+        #[cfg(windows)]
+        let process_failed_token = install_process_failed_handler(
+            &view,
+            tab_id,
+            instance_id,
+            env_generation,
+            browser_process_id,
+            self.a11y_proxy.clone(),
+        );
+        #[cfg(windows)]
+        if process_failed_token.is_none() {
+            log::warn!(
+                "install_process_failed_handler failed tab={tab_id} inst={instance_id} env_gen={env_generation}"
+            );
+        }
+        #[cfg(windows)]
+        if self.shutting_down {
+            if let Some(token) = process_failed_token {
+                let _ = remove_process_failed_handler(&view, token);
+            }
+            return Err("Uygulama kapanıyor.".to_string());
         }
         #[cfg(windows)]
         let (native_audio_supported, native_mute_supported) = install_native_audio_and_mute(
@@ -6465,6 +6679,8 @@ impl BrowserApp {
                 env_generation,
                 browser_process_id,
                 incognito,
+                #[cfg(windows)]
+                process_failed_token,
             },
             #[cfg(windows)]
             native_audio_supported,
@@ -6770,11 +6986,11 @@ impl BrowserApp {
             self.request_redraw();
             return;
         }
-        if let Some(webview) = self.webviews.remove(&tab_id) {
-            self.webview_meta.remove(&tab_id);
+        if let Some(webview) = self.remove_and_unregister_webview(tab_id) {
             if was_incognito {
                 let _ = webview.clear_all_browsing_data();
             }
+            drop(webview);
         }
         clear_tab_runtime_state(
             tab_id,
@@ -13334,6 +13550,8 @@ mod tests {
                 env_generation: 2,
                 browser_process_id: Some(4200),
                 incognito: false,
+                #[cfg(windows)]
+                process_failed_token: Some(101),
             },
         );
         meta.insert(
@@ -13343,6 +13561,8 @@ mod tests {
                 env_generation: 2,
                 browser_process_id: Some(4200),
                 incognito: true,
+                #[cfg(windows)]
+                process_failed_token: Some(102),
             },
         );
         meta.insert(
@@ -13352,6 +13572,8 @@ mod tests {
                 env_generation: 2,
                 browser_process_id: None,
                 incognito: false,
+                #[cfg(windows)]
+                process_failed_token: Some(103),
             },
         );
         meta.insert(
@@ -13361,6 +13583,8 @@ mod tests {
                 env_generation: 2,
                 browser_process_id: Some(9900),
                 incognito: false,
+                #[cfg(windows)]
+                process_failed_token: Some(104),
             },
         );
         meta.insert(
@@ -13370,6 +13594,8 @@ mod tests {
                 env_generation: 3,
                 browser_process_id: None,
                 incognito: false,
+                #[cfg(windows)]
+                process_failed_token: Some(105),
             },
         );
         meta.insert(
@@ -13379,6 +13605,8 @@ mod tests {
                 env_generation: 3,
                 browser_process_id: Some(4200),
                 incognito: false,
+                #[cfg(windows)]
+                process_failed_token: Some(106),
             },
         );
 
@@ -13558,5 +13786,211 @@ mod tests {
         assert_eq!(before_tabs, after_tabs);
         assert_eq!(browser.profile.data.history.len(), before_history_len);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_meta(
+        instance_id: u64,
+        env_generation: u64,
+        browser_process_id: Option<u32>,
+        incognito: bool,
+        #[cfg_attr(not(windows), allow(unused_variables))] token: Option<i64>,
+    ) -> WebViewMeta {
+        WebViewMeta {
+            instance_id,
+            env_generation,
+            browser_process_id,
+            incognito,
+            #[cfg(windows)]
+            process_failed_token: token,
+        }
+    }
+
+    #[test]
+    fn shutdown_gates_block_recovery_scheduling_poll_due_manual_retry_and_creation() {
+        let t0 = Instant::now();
+
+        // Paused state -> begin_shutdown permanently closes creation and retry gates.
+        let mut paused = WebViewRecoveryState::default();
+        assert_eq!(
+            paused.on_browser_process_exited(t0, &[1, 2]),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(250))
+        );
+        paused.begin_shutdown();
+        assert!(!paused.can_create_webviews());
+        assert!(!paused.is_recovering());
+        assert!(!paused.is_exhausted());
+        assert!(!paused.is_paused_or_exhausted());
+        assert_eq!(paused.next_wait(t0), None);
+        assert!(!paused.poll_due(t0 + std::time::Duration::from_secs(10)));
+        assert!(!paused.request_manual_retry());
+        assert!(!paused.mark_tab_recovered(1));
+        assert_eq!(
+            paused.on_browser_process_exited(t0 + std::time::Duration::from_secs(1), &[3]),
+            RecoveryDecision::Suppressed
+        );
+        assert_eq!(
+            paused.on_recovery_create_failed(t0 + std::time::Duration::from_secs(2)),
+            RecoveryDecision::Suppressed
+        );
+        assert!(!paused.can_create_webviews());
+
+        // Exhausted state -> begin_shutdown blocks manual retry and fresh crash scheduling.
+        let mut exhausted = WebViewRecoveryState::default();
+        let _ = exhausted.on_browser_process_exited(t0, &[1]);
+        let _ = exhausted.on_browser_process_exited(t0 + std::time::Duration::from_secs(1), &[1]);
+        let _ = exhausted.on_browser_process_exited(t0 + std::time::Duration::from_secs(2), &[1]);
+        assert_eq!(
+            exhausted.on_browser_process_exited(t0 + std::time::Duration::from_secs(3), &[1]),
+            RecoveryDecision::Exhausted
+        );
+        exhausted.begin_shutdown();
+        assert!(!exhausted.is_exhausted());
+        assert!(!exhausted.can_create_webviews());
+        assert!(!exhausted.request_manual_retry());
+        assert_eq!(
+            exhausted.on_browser_process_exited(
+                t0 + WEBVIEW_RECOVERY_WINDOW + std::time::Duration::from_secs(5),
+                &[1],
+            ),
+            RecoveryDecision::Suppressed
+        );
+
+        // validate_browser_process_exit_event rejects valid views once shutting_down is true.
+        let mut meta = HashMap::new();
+        meta.insert(1, make_meta(10, 0, Some(4200), false, Some(1)));
+        assert!(validate_browser_process_exit_event(false, &meta, 1, 10, 0));
+        assert!(!validate_browser_process_exit_event(true, &meta, 1, 10, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_failed_token_take_is_idempotent_and_preserves_zero_token() {
+        let mut zero_token = make_meta(1, 0, Some(4200), false, Some(0));
+        assert_eq!(zero_token.take_process_failed_token(), Some(0));
+        assert_eq!(zero_token.take_process_failed_token(), None);
+
+        let mut nonzero_token = make_meta(2, 0, Some(4200), false, Some(77));
+        assert_eq!(nonzero_token.take_process_failed_token(), Some(77));
+        assert_eq!(nonzero_token.take_process_failed_token(), None);
+
+        let mut missing_token = make_meta(3, 0, None, false, None);
+        assert_eq!(missing_token.take_process_failed_token(), None);
+    }
+
+    #[test]
+    fn post_extension_sync_checks_identity_recovery_and_shutdown() {
+        let mut meta = HashMap::new();
+        meta.insert(1, make_meta(10, 2, Some(5000), false, Some(11)));
+
+        assert_eq!(
+            evaluate_post_extension_sync(false, true, true, &meta, 1, 10, 2),
+            PostExtensionSyncAction::Continue
+        );
+        // Shutdown during wait_with_pump always aborts even with matching identity.
+        assert_eq!(
+            evaluate_post_extension_sync(true, true, true, &meta, 1, 10, 2),
+            PostExtensionSyncAction::AbortShutdown
+        );
+        // View removed from self.webviews while meta still present.
+        assert_eq!(
+            evaluate_post_extension_sync(false, true, false, &meta, 1, 10, 2),
+            PostExtensionSyncAction::StopCreating
+        );
+        // View crashed/replaced with new instance_id or env_generation.
+        assert_eq!(
+            evaluate_post_extension_sync(false, true, true, &meta, 1, 9, 2),
+            PostExtensionSyncAction::StopCreating
+        );
+        assert_eq!(
+            evaluate_post_extension_sync(false, true, true, &meta, 1, 10, 1),
+            PostExtensionSyncAction::StopCreating
+        );
+        // Unrelated PID crashed and paused recovery while view 1 survived.
+        assert_eq!(
+            evaluate_post_extension_sync(false, false, true, &meta, 1, 10, 2),
+            PostExtensionSyncAction::StopCreating
+        );
+        // Missing meta entry (view crashed/closed/slept during wait_with_pump).
+        meta.remove(&1);
+        assert_eq!(
+            evaluate_post_extension_sync(false, true, true, &meta, 1, 10, 2),
+            PostExtensionSyncAction::StopCreating
+        );
+    }
+
+    #[test]
+    fn browser_process_exit_dedup_none_pid_split_view_and_extension_reset() {
+        let t0 = Instant::now();
+        let mut recovery = WebViewRecoveryState::default();
+        let mut meta = HashMap::new();
+        // Split-view tabs 1 & 2 share dead PID 4200 in env_gen 0; tab 3 has None PID in env_gen 0;
+        // tab 4 is an unaffected incognito view on PID 9900 in env_gen 0.
+        meta.insert(1, make_meta(1, 0, Some(4200), false, Some(1)));
+        meta.insert(2, make_meta(2, 0, Some(4200), false, Some(2)));
+        meta.insert(3, make_meta(3, 0, None, false, Some(3)));
+        meta.insert(4, make_meta(4, 0, Some(9900), true, Some(4)));
+
+        // First event for tab 1 removes [1, 2, 3] and leaves tab 4 alive.
+        assert!(validate_browser_process_exit_event(false, &meta, 1, 1, 0));
+        let affected = select_affected_webviews(&meta, 0, Some(4200));
+        assert_eq!(affected, vec![1, 2, 3]);
+        let affected_non_incognito = affected
+            .iter()
+            .any(|id| meta.get(id).is_some_and(|m| !m.incognito));
+        for id in &affected {
+            meta.remove(id);
+        }
+        assert!(should_reset_extension_ui_after_exit(
+            true,
+            affected_non_incognito,
+            &meta
+        ));
+        assert_eq!(
+            recovery.on_browser_process_exited(t0, &affected),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(250))
+        );
+
+        // Duplicate events for tab 2 (same dead PID) and tab 3 (None PID) are rejected
+        // and must NOT consume another retry attempt.
+        assert!(!validate_browser_process_exit_event(false, &meta, 2, 2, 0));
+        assert!(!validate_browser_process_exit_event(false, &meta, 3, 3, 0));
+        assert_eq!(recovery.attempt_timestamps.len(), 1);
+
+        // Recreate tab 1 in env_gen 1 reusing OS PID 4200; stale callback from old inst/gen is ignored.
+        meta.insert(1, make_meta(10, 1, Some(4200), false, Some(10)));
+        assert!(!validate_browser_process_exit_event(false, &meta, 1, 1, 0));
+        assert!(meta.contains_key(&1));
+
+        // Incognito crash on tab 4 while normal tab 1 remains alive must NOT reset extension_ui.
+        assert!(validate_browser_process_exit_event(false, &meta, 4, 4, 0));
+        let affected_incog = select_affected_webviews(&meta, 0, Some(9900));
+        assert_eq!(affected_incog, vec![4]);
+        let incog_non_private = affected_incog
+            .iter()
+            .any(|id| meta.get(id).is_some_and(|m| !m.incognito));
+        for id in &affected_incog {
+            meta.remove(id);
+        }
+        assert!(!incog_non_private);
+        assert!(!should_reset_extension_ui_after_exit(true, false, &meta));
+        assert!(meta.contains_key(&1));
+        assert_eq!(
+            recovery.on_browser_process_exited(t0 + std::time::Duration::from_secs(1), &affected_incog),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(600))
+        );
+
+        // Unknown-PID crash removes only matching generation and resets extension_ui once no normal tab remains.
+        meta.insert(5, make_meta(11, 2, Some(7700), false, Some(11)));
+        meta.insert(6, make_meta(12, 1, None, true, Some(12)));
+        assert_eq!(select_affected_webviews(&meta, 1, None), vec![1, 6]);
+        meta.remove(&1);
+        meta.remove(&6);
+        // If only tab 6 (incognito) had crashed and no normal tabs existed, extension_ui still resets.
+        let mut only_none = HashMap::new();
+        only_none.insert(6, make_meta(12, 1, None, true, Some(12)));
+        only_none.remove(&6);
+        assert!(should_reset_extension_ui_after_exit(true, false, &only_none));
+        // Tab 5 in newer env_gen 2 stays intact.
+        assert!(meta.contains_key(&5));
     }
 }

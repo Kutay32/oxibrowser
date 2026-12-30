@@ -54,6 +54,7 @@ pub(super) struct ExtensionUi {
     // WebView2 assigns unpacked extensions a runtime ID different from the store ID.
     loaded: HashMap<String, (String, ICoreWebView2BrowserExtension)>,
     errors: HashMap<String, String>,
+    generation: u64,
     pub initialized: bool,
     pub popup: Option<(WebView, Window)>,
 }
@@ -116,12 +117,19 @@ impl ExtensionUi {
     }
 
     pub(super) fn reset_after_browser_process_exit(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.loaded.clear();
         self.popup = None;
         self.initialized = false;
     }
 
+    fn sync_still_valid(&self, sync_gen: u64) -> bool {
+        self.initialized && self.generation == sync_gen
+    }
+
     pub fn sync(&mut self, view: &WebView, root: Option<&Path>) {
+        self.generation = self.generation.wrapping_add(1);
+        let sync_gen = self.generation;
         self.initialized = true;
         self.popup = None;
         self.loaded.retain(|name, (_, ext)| {
@@ -140,15 +148,24 @@ impl ExtensionUi {
             return;
         };
         for entry in entries.flatten() {
+            if !self.sync_still_valid(sync_gen) {
+                return;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             if self.loaded.contains_key(&name) || !entry.path().join("manifest.json").is_file() {
                 continue;
             }
             match register(view, &entry.path()) {
                 Ok(runtime) => {
+                    if !self.sync_still_valid(sync_gen) {
+                        return;
+                    }
                     self.loaded.insert(name, runtime);
                 }
                 Err(err) => {
+                    if !self.sync_still_valid(sync_gen) {
+                        return;
+                    }
                     log::warn!("WebView2 uzantı yükleme hatası ({name}): {err}");
                     self.errors.insert(name, err);
                 }
@@ -174,6 +191,9 @@ impl BrowserApp {
     }
 
     pub(super) fn sync_runtime_extensions(&mut self) {
+        if self.shutting_down {
+            return;
+        }
         let normal = {
             let b = self.lock_browser();
             self.webviews
@@ -181,9 +201,31 @@ impl BrowserApp {
                 .copied()
                 .find(|&id| b.tab(id).is_some_and(|t| !t.incognito))
         };
-        if let Some(view) = normal.and_then(|id| self.webviews.get(&id)) {
-            self.extension_ui
-                .sync(view, self.active_extensions_dir.as_deref());
+        if let Some(id) = normal {
+            let identity = self
+                .webview_meta
+                .get(&id)
+                .map(|meta| (meta.instance_id, meta.env_generation));
+            if let Some(view) = self.webviews.get(&id) {
+                self.extension_ui
+                    .sync(view, self.active_extensions_dir.as_deref());
+            }
+            if let Some((instance_id, env_generation)) = identity {
+                if evaluate_post_extension_sync(
+                    self.shutting_down,
+                    self.webview_recovery.can_create_webviews(),
+                    self.webviews.contains_key(&id),
+                    &self.webview_meta,
+                    id,
+                    instance_id,
+                    env_generation,
+                ) != PostExtensionSyncAction::Continue
+                {
+                    return;
+                }
+            } else if self.shutting_down {
+                return;
+            }
             let items = self.lock_browser().profile.data.extensions.clone();
             for item in items.iter().filter(|item| item.enabled) {
                 let Some(key) = active_folder_name_for_item(&item.path) else {
@@ -357,6 +399,9 @@ impl BrowserApp {
         settings: bool,
         request: Option<(&str, bool)>,
     ) {
+        if self.shutting_down {
+            return;
+        }
         let (item, active_url, private) = {
             let b = self.lock_browser();
             let Some(item) = b
@@ -508,4 +553,25 @@ fn popup_accepts_only_bounded_messages_from_its_extension() {
     assert!(popup_message_allowed(origin, "chrome-extension://abc/page", "ok"));
     assert!(!popup_message_allowed(origin, "https://abc/page", "ok"));
     assert!(!popup_message_allowed(origin, origin, &"a".repeat(513)));
+}
+
+#[cfg(test)]
+#[test]
+fn extension_ui_reset_invalidates_inflight_sync_generation() {
+    let mut ui = ExtensionUi::default();
+    ui.generation = ui.generation.wrapping_add(1);
+    ui.initialized = true;
+    let sync_gen = ui.generation;
+    assert!(ui.sync_still_valid(sync_gen));
+
+    ui.reset_after_browser_process_exit();
+    assert!(!ui.initialized);
+    assert!(!ui.sync_still_valid(sync_gen));
+
+    ui.generation = ui.generation.wrapping_add(1);
+    ui.initialized = true;
+    let next_gen = ui.generation;
+    assert_ne!(next_gen, sync_gen);
+    assert!(!ui.sync_still_valid(sync_gen));
+    assert!(ui.sync_still_valid(next_gen));
 }
