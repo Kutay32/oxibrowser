@@ -714,16 +714,21 @@ enum Supersede {
     None,
     SkipForFrontBarrier,
     TakeActive(WriteInput),
+    TakeImmediate(WriteInput),
 }
 
-fn next_superseding_title(state: &mut WriterQueueState, store_id: u64) -> Supersede {
-    // Even an empty barrier separates two flushes. Leave sealed work with
-    // its waiters so they receive the result of their own write.
-    if let Some(front) = state.barriers.front() {
+fn next_superseding_snapshot(state: &mut WriterQueueState, store_id: u64) -> Supersede {
+    // Even an empty barrier separates two flushes. Leave sealed deferred work with
+    // its waiters; a matching front-barrier immediate leaves waiters and shutdown intact.
+    if let Some(front) = state.barriers.front_mut() {
         return if front.immediate.is_none()
             && front.deferred.as_ref().and_then(WriteInput::snapshot_store) == Some(store_id)
         {
             Supersede::SkipForFrontBarrier
+        } else if front.deferred.is_none()
+            && front.immediate.as_ref().and_then(WriteInput::snapshot_store) == Some(store_id)
+        {
+            Supersede::TakeImmediate(front.immediate.take().unwrap())
         } else {
             Supersede::None
         };
@@ -732,6 +737,10 @@ fn next_superseding_title(state: &mut WriterQueueState, store_id: u64) -> Supers
         && state.active.deferred.as_ref().and_then(|p| p.input.snapshot_store()) == Some(store_id)
     {
         Supersede::TakeActive(state.active.deferred.take().unwrap().input)
+    } else if state.active.deferred.is_none()
+        && state.active.immediate.as_ref().and_then(WriteInput::snapshot_store) == Some(store_id)
+    {
+        Supersede::TakeImmediate(state.active.immediate.take().unwrap())
     } else {
         Supersede::None
     }
@@ -796,10 +805,10 @@ fn writer_loop(
             NextWork::Immediate(input) => {
                 let store_id = input.snapshot_store();
                 let bytes = serialize_input(input);
-                if let (Some(store_id), Ok(_)) = (store_id, &bytes) {
+                if let (Some(store_id), Ok(original)) = (store_id, &bytes) {
                     let action = {
                         let mut state = queue.state.lock().unwrap_or_else(|p| p.into_inner());
-                        next_superseding_title(&mut state, store_id)
+                        next_superseding_snapshot(&mut state, store_id)
                     };
                     match action {
                         Supersede::SkipForFrontBarrier => continue,
@@ -807,6 +816,22 @@ fn writer_loop(
                             // Check just once so continuous updates cannot starve the write.
                             drop(bytes);
                             let _ = commit_write(title, &last_error, &mut write);
+                            continue;
+                        }
+                        Supersede::TakeImmediate(newer) => {
+                            // Retain the previous bytes until the latest snapshot is durable.
+                            // Fallback success must not clear the latest snapshot's error.
+                            if let Err(err) = commit_write(newer, &last_error, &mut write) {
+                                if let Err(fallback) = write(original) {
+                                    let message = format!(
+                                        "{err} (önceki kayıt da başarısız: {fallback})"
+                                    );
+                                    log::warn!("{message}");
+                                    if let Ok(mut slot) = last_error.lock() {
+                                        *slot = Some(message);
+                                    }
+                                }
+                            }
                             continue;
                         }
                         Supersede::None => {}
@@ -1855,6 +1880,195 @@ mod tests {
         queue.enqueue_barrier(true).unwrap().recv_timeout(t).unwrap().unwrap();
         assert_eq!(w_rx.recv_timeout(t).unwrap(), b"d2");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn snapshot_in_flight_coalesces_immediate_active_and_sealed_without_starvation() {
+        let (t, long) = (std::time::Duration::from_secs(5), std::time::Duration::from_secs(60));
+        let (queue, last_err) = (WriterQueue::new(), Arc::new(Mutex::new(None)));
+        let (w_tx, w_rx) = mpsc::channel();
+        let handle = spawn_test_writer(&queue, &last_err, w_tx, None);
+
+        // Active immediate: skips s1 write, runs s2 immediately, and s3 cannot starve s2.
+        let (s1, s1_rx, s1_go) = pause_snapshot(1, Ok(b"s1"));
+        let (s2, s2_rx, s2_go) = pause_snapshot(1, Ok(b"s2"));
+        queue.enqueue_immediate(s1, &last_err).unwrap();
+        s1_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(s2, &last_err).unwrap();
+        s1_go.send(()).unwrap();
+        s2_rx.recv_timeout(t).unwrap();
+        assert!(w_rx.try_recv().is_err());
+        queue.enqueue_immediate(snap(1, b"s3"), &last_err).unwrap();
+        s2_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s2");
+        queue.enqueue_barrier(false).unwrap().recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s3");
+
+        // Deferred beside active immediate prevents skipping s4.
+        let (s4, s4_rx, s4_go) = pause_snapshot(1, Ok(b"s4"));
+        queue.enqueue_immediate(s4, &last_err).unwrap();
+        s4_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(snap(1, b"s5"), &last_err).unwrap();
+        queue.enqueue_deferred(snap(2, b"d1"), long, long, &last_err).unwrap();
+        assert_eq!(queue.pending_counts(), (1, 1, 0));
+        s4_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s4");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s5");
+        queue.enqueue_barrier(false).unwrap().recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"d1");
+
+        // Sealed front barrier immediate: skips s6 write and keeps waiters + shutdown intact.
+        let (s6, s6_rx, s6_go) = pause_snapshot(1, Ok(b"s6"));
+        queue.enqueue_immediate(s6, &last_err).unwrap();
+        s6_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(snap(1, b"s7"), &last_err).unwrap();
+        let b1 = queue.enqueue_barrier(false).unwrap();
+        let shut = queue.enqueue_barrier(true).unwrap();
+        assert_eq!(queue.pending_counts(), (0, 0, 1));
+        s6_go.send(()).unwrap();
+        b1.recv_timeout(t).unwrap().unwrap();
+        shut.recv_timeout(t).unwrap().unwrap();
+        handle.join().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s7");
+        assert!(w_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn snapshot_in_flight_immediate_guards_other_store_empty_barrier_and_deferred_beside() {
+        let (t, long) = (std::time::Duration::from_secs(5), std::time::Duration::from_secs(60));
+        let (queue, last_err) = (WriterQueue::new(), Arc::new(Mutex::new(None)));
+        let (w_tx, w_rx) = mpsc::channel();
+        let handle = spawn_test_writer(&queue, &last_err, w_tx, Some(b"s3-bad"));
+
+        // Other store (active): must not supersede.
+        let (s1, s1_rx, s1_go) = pause_snapshot(1, Ok(b"s1"));
+        queue.enqueue_immediate(s1, &last_err).unwrap();
+        s1_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(snap(2, b"other-a"), &last_err).unwrap();
+        s1_go.send(()).unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s1");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"other-a");
+
+        // Other store (sealed): must not supersede.
+        let (s2, s2_rx, s2_go) = pause_snapshot(1, Ok(b"s2"));
+        queue.enqueue_immediate(s2, &last_err).unwrap();
+        s2_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(snap(2, b"other-s"), &last_err).unwrap();
+        let b1 = queue.enqueue_barrier(false).unwrap();
+        s2_go.send(()).unwrap();
+        b1.recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s2");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"other-s");
+
+        // Empty front barrier blocks crossing and reports last_error.
+        let (s3, s3_rx, s3_go) = pause_snapshot(1, Ok(b"s3-bad"));
+        queue.enqueue_immediate(s3, &last_err).unwrap();
+        s3_rx.recv_timeout(t).unwrap();
+        let empty = queue.enqueue_barrier(false).unwrap();
+        queue.enqueue_immediate(snap(1, b"after"), &last_err).unwrap();
+        let b2 = queue.enqueue_barrier(false).unwrap();
+        s3_go.send(()).unwrap();
+        assert_eq!(empty.recv_timeout(t).unwrap().unwrap_err(), "write-err");
+        b2.recv_timeout(t).unwrap().unwrap();
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"s3-bad");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"after");
+
+        // Deferred beside immediate in front barrier prevents skipping s4.
+        let (s4, s4_rx, s4_go) = pause_snapshot(1, Ok(b"s4"));
+        queue.enqueue_immediate(s4, &last_err).unwrap();
+        s4_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(snap(1, b"s5"), &last_err).unwrap();
+        queue.enqueue_deferred(snap(2, b"d1"), long, long, &last_err).unwrap();
+        let shut = queue.enqueue_barrier(true).unwrap();
+        s4_go.send(()).unwrap();
+        shut.recv_timeout(t).unwrap().unwrap();
+        handle.join().unwrap();
+        let got: Vec<_> = (0..3).map(|_| w_rx.recv_timeout(t).unwrap()).collect();
+        assert_eq!(got, vec![b"s4".to_vec(), b"s5".to_vec(), b"d1".to_vec()]);
+        assert!(w_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn snapshot_in_flight_immediate_failure_propagates_with_original_fallback() {
+        let t = std::time::Duration::from_secs(5);
+        let (queue, last_err) = (WriterQueue::new(), Arc::new(Mutex::new(None)));
+        let (w_tx, w_rx) = mpsc::channel();
+        let handle = {
+            let (q, e) = (Arc::clone(&queue), Arc::clone(&last_err));
+            thread::spawn(move || {
+                writer_loop(q, e, move |p| {
+                    let _ = w_tx.send(p.to_vec());
+                    match p {
+                        b"bad-new" => Err("newer-write-err".to_string()),
+                        b"bad-orig" => Err("fallback-write-err".to_string()),
+                        _ => Ok(()),
+                    }
+                })
+            })
+        };
+
+        // 1) Sealed newer serialization failure writes durable original fallback and keeps error.
+        let (orig1, orig1_rx, orig1_go) = pause_snapshot(1, Ok(b"orig1"));
+        queue.enqueue_immediate(orig1, &last_err).unwrap();
+        orig1_rx.recv_timeout(t).unwrap();
+        queue
+            .enqueue_immediate(
+                WriteInput::Snapshot(1, Box::new(|| Err("newer-ser-err".to_string()))),
+                &last_err,
+            )
+            .unwrap();
+        let b1 = queue.enqueue_barrier(false).unwrap();
+        orig1_go.send(()).unwrap();
+        assert_eq!(b1.recv_timeout(t).unwrap().unwrap_err(), "newer-ser-err");
+        assert_eq!(last_err.lock().unwrap().as_deref(), Some("newer-ser-err"));
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"orig1");
+        assert!(w_rx.try_recv().is_err());
+
+        // 2) Active newer write failure writes durable original fallback and keeps error.
+        let (orig2, orig2_rx, orig2_go) = pause_snapshot(1, Ok(b"orig2"));
+        let (bad_new, bad_new_rx, bad_new_go) = pause_snapshot(1, Ok(b"bad-new"));
+        queue.enqueue_immediate(orig2, &last_err).unwrap();
+        orig2_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(bad_new, &last_err).unwrap();
+        orig2_go.send(()).unwrap();
+        bad_new_rx.recv_timeout(t).unwrap();
+        bad_new_go.send(()).unwrap();
+        let b2 = queue.enqueue_barrier(false).unwrap();
+        assert_eq!(b2.recv_timeout(t).unwrap().unwrap_err(), "newer-write-err");
+        assert_eq!(last_err.lock().unwrap().as_deref(), Some("newer-write-err"));
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"bad-new");
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"orig2");
+        assert!(w_rx.try_recv().is_err());
+
+        // 3) Newer failure plus fallback write failure preserves the latest failure.
+        let (orig3, orig3_rx, orig3_go) = pause_snapshot(1, Ok(b"bad-orig"));
+        queue.enqueue_immediate(orig3, &last_err).unwrap();
+        orig3_rx.recv_timeout(t).unwrap();
+        queue
+            .enqueue_immediate(
+                WriteInput::Snapshot(1, Box::new(|| Err("newer-ser-err-2".to_string()))),
+                &last_err,
+            )
+            .unwrap();
+        let b3 = queue.enqueue_barrier(false).unwrap();
+        orig3_go.send(()).unwrap();
+        let error = b3.recv_timeout(t).unwrap().unwrap_err();
+        assert!(error.contains("newer-ser-err-2") && error.contains("fallback-write-err"));
+        assert_eq!(last_err.lock().unwrap().as_ref(), Some(&error));
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"bad-orig");
+
+        // 4) Subsequent successful superseding immediate clears error and exits cleanly.
+        let (orig4, orig4_rx, orig4_go) = pause_snapshot(1, Ok(b"orig4"));
+        queue.enqueue_immediate(orig4, &last_err).unwrap();
+        orig4_rx.recv_timeout(t).unwrap();
+        queue.enqueue_immediate(snap(1, b"ok-new"), &last_err).unwrap();
+        let shut = queue.enqueue_barrier(true).unwrap();
+        orig4_go.send(()).unwrap();
+        shut.recv_timeout(t).unwrap().unwrap();
+        handle.join().unwrap();
+        assert_eq!(*last_err.lock().unwrap(), None);
+        assert_eq!(w_rx.recv_timeout(t).unwrap(), b"ok-new");
+        assert!(w_rx.try_recv().is_err());
     }
 
     #[test]
