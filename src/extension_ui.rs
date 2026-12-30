@@ -115,6 +115,12 @@ impl ExtensionUi {
         }
     }
 
+    pub(super) fn reset_after_browser_process_exit(&mut self) {
+        self.loaded.clear();
+        self.popup = None;
+        self.initialized = false;
+    }
+
     pub fn sync(&mut self, view: &WebView, root: Option<&Path>) {
         self.initialized = true;
         self.popup = None;

@@ -273,6 +273,19 @@ struct SyncPreview {
     summary: String,
 }
 
+enum HistoryMergePlan {
+    Append(Vec<usize>),
+    Replace(Vec<(bool, usize)>),
+}
+
+struct LibraryMergePlan {
+    bookmark_indices: Vec<usize>,
+    history: HistoryMergePlan,
+    bookmarks_added: usize,
+    history_added: usize,
+    history_evicted: usize,
+}
+
 // Eski yedekler verinin boşluksuz JSON özetiyle yazıldı. Alan sırasını
 // ve dizgileri koruyarak doğrula, sonra eksik alanlara varsayılanları uygula.
 fn compact_snapshot_json(raw: &str) -> String {
@@ -316,6 +329,37 @@ fn empty_shared_slice<T>() -> Shared<[T]> {
     Shared(Arc::from(Vec::<T>::new()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SliceStamp {
+    rev: u64,
+    len: usize,
+    ptr: usize,
+}
+
+impl SliceStamp {
+    fn from_slice<T>(rev: u64, slice: &[T]) -> Self {
+        Self {
+            rev,
+            len: slice.len(),
+            ptr: slice.as_ptr() as usize,
+        }
+    }
+}
+
+struct TrackedSlice<T> {
+    shared: Shared<[T]>,
+    stamp: Option<SliceStamp>,
+}
+
+impl<T> Default for TrackedSlice<T> {
+    fn default() -> Self {
+        Self {
+            shared: empty_shared_slice(),
+            stamp: None,
+        }
+    }
+}
+
 fn refresh_shared_slice<T: Clone + PartialEq>(
     slot: &mut Shared<[T]>,
     current: &[T],
@@ -324,6 +368,57 @@ fn refresh_shared_slice<T: Clone + PartialEq>(
         slot.0 = Arc::from(current);
     }
     slot.clone()
+}
+
+fn refresh_tracked_slice_full<T: Clone + PartialEq>(
+    slot: &mut TrackedSlice<T>,
+    current: &[T],
+    keep_rev: bool,
+) -> Shared<[T]> {
+    if slot.shared.0.as_ref() != current {
+        slot.shared.0 = Arc::from(current);
+    }
+    slot.stamp = if keep_rev {
+        slot.stamp.map(|s| SliceStamp::from_slice(s.rev, current))
+    } else {
+        None
+    };
+    slot.shared.clone()
+}
+
+fn refresh_tracked_slice_fast<T: Clone + PartialEq>(
+    slot: &mut TrackedSlice<T>,
+    current: &[T],
+    rev: u64,
+    skipped_non_empty: &mut bool,
+) -> Shared<[T]> {
+    let stamp = SliceStamp::from_slice(rev, current);
+    if slot.stamp == Some(stamp) {
+        if !current.is_empty() {
+            *skipped_non_empty = true;
+        }
+        return slot.shared.clone();
+    }
+    if slot.shared.0.as_ref() != current {
+        slot.shared.0 = Arc::from(current);
+    }
+    slot.stamp = Some(stamp);
+    slot.shared.clone()
+}
+
+fn verify_tracked_slice<T: Clone + PartialEq>(
+    slot: &mut TrackedSlice<T>,
+    current: &[T],
+) -> bool {
+    let changed = slot.shared.0.as_ref() != current;
+    if changed {
+        slot.shared.0 = Arc::from(current);
+    }
+    if let Some(stamp) = &mut slot.stamp {
+        stamp.len = current.len();
+        stamp.ptr = current.as_ptr() as usize;
+    }
+    changed
 }
 
 #[derive(Clone, Serialize)]
@@ -354,14 +449,16 @@ struct ProfileSnapshot {
 }
 
 struct CachedProfileSnapshot {
+    last_store_id: Option<u64>,
+    unverified_fast_save: bool,
     tab_groups: Shared<[crate::tab_groups::TabGroup]>,
     settings: Option<Shared<BrowserSettings>>,
-    bookmarks: Shared<[Bookmark]>,
-    history: Shared<[HistoryEntry]>,
-    downloads: Shared<[DownloadItem]>,
-    passwords: Shared<[PasswordCredential]>,
-    cookies: Shared<[CookieItem]>,
-    extensions: Shared<[ExtensionItem]>,
+    bookmarks: TrackedSlice<Bookmark>,
+    history: TrackedSlice<HistoryEntry>,
+    downloads: TrackedSlice<DownloadItem>,
+    passwords: TrackedSlice<PasswordCredential>,
+    cookies: TrackedSlice<CookieItem>,
+    extensions: TrackedSlice<ExtensionItem>,
     session_tabs: Shared<[TabSnapshot]>,
     active_tab: usize,
 }
@@ -369,14 +466,16 @@ struct CachedProfileSnapshot {
 impl Default for CachedProfileSnapshot {
     fn default() -> Self {
         Self {
+            last_store_id: None,
+            unverified_fast_save: false,
             tab_groups: empty_shared_slice(),
             settings: None,
-            bookmarks: empty_shared_slice(),
-            history: empty_shared_slice(),
-            downloads: empty_shared_slice(),
-            passwords: empty_shared_slice(),
-            cookies: empty_shared_slice(),
-            extensions: empty_shared_slice(),
+            bookmarks: TrackedSlice::default(),
+            history: TrackedSlice::default(),
+            downloads: TrackedSlice::default(),
+            passwords: TrackedSlice::default(),
+            cookies: TrackedSlice::default(),
+            extensions: TrackedSlice::default(),
             session_tabs: empty_shared_slice(),
             active_tab: 0,
         }
@@ -438,10 +537,10 @@ fn build_tab_snapshot(tab: &Tab, prev: Option<&TabSnapshot>) -> TabSnapshot {
     }
 }
 
-fn refresh_session_tabs(
+fn refresh_session_tabs_checked(
     slot: &mut Shared<[TabSnapshot]>,
     current: &[Tab],
-) -> Shared<[TabSnapshot]> {
+) -> (Shared<[TabSnapshot]>, bool) {
     let rebuilt = {
         let prev_tabs = slot.0.as_ref();
         let ids_match = prev_tabs.len() == current.len()
@@ -472,14 +571,28 @@ fn refresh_session_tabs(
             )
         }
     };
+    let changed = rebuilt.is_some();
     if let Some(rebuilt) = rebuilt {
         slot.0 = Arc::from(rebuilt);
     }
-    slot.clone()
+    (slot.clone(), changed)
+}
+
+fn refresh_session_tabs(
+    slot: &mut Shared<[TabSnapshot]>,
+    current: &[Tab],
+) -> Shared<[TabSnapshot]> {
+    refresh_session_tabs_checked(slot, current).0
 }
 
 impl CachedProfileSnapshot {
+    #[cfg(test)]
     fn snapshot(&mut self, data: &ProfileData) -> ProfileSnapshot {
+        self.snapshot_for_store(data, None)
+    }
+
+    fn snapshot_for_store(&mut self, data: &ProfileData, store_id: Option<u64>) -> ProfileSnapshot {
+        let keep_rev = store_id.is_some() && self.last_store_id == store_id;
         let settings = match &self.settings {
             Some(prev) if prev.0.as_ref() == &data.settings => prev.clone(),
             _ => {
@@ -491,23 +604,141 @@ impl CachedProfileSnapshot {
         let snapshot = ProfileSnapshot {
             tab_groups: refresh_shared_slice(&mut self.tab_groups, &data.tab_groups),
             settings,
-            bookmarks: refresh_shared_slice(&mut self.bookmarks, &data.bookmarks),
-            history: refresh_shared_slice(&mut self.history, &data.history),
-            downloads: refresh_shared_slice(&mut self.downloads, &data.downloads),
-            passwords: refresh_shared_slice(&mut self.passwords, &data.passwords),
-            cookies: refresh_shared_slice(&mut self.cookies, &data.cookies),
-            extensions: refresh_shared_slice(&mut self.extensions, &data.extensions),
+            bookmarks: refresh_tracked_slice_full(&mut self.bookmarks, &data.bookmarks, keep_rev),
+            history: refresh_tracked_slice_full(&mut self.history, &data.history, keep_rev),
+            downloads: refresh_tracked_slice_full(&mut self.downloads, &data.downloads, keep_rev),
+            passwords: refresh_tracked_slice_full(&mut self.passwords, &data.passwords, keep_rev),
+            cookies: refresh_tracked_slice_full(&mut self.cookies, &data.cookies, keep_rev),
+            extensions: refresh_tracked_slice_full(&mut self.extensions, &data.extensions, keep_rev),
             session_tabs: refresh_session_tabs(&mut self.session_tabs, &data.session_tabs),
             active_tab: data.active_tab,
         };
         self.active_tab = data.active_tab;
+        self.last_store_id = store_id;
+        self.unverified_fast_save = false;
         snapshot
     }
 
+    fn record_fast_stamps(
+        &mut self,
+        data: &ProfileData,
+        bookmarks_rev: u64,
+        history_rev: u64,
+        cookies_rev: u64,
+    ) {
+        self.bookmarks.stamp = Some(SliceStamp::from_slice(bookmarks_rev, &data.bookmarks));
+        self.history.stamp = Some(SliceStamp::from_slice(history_rev, &data.history));
+        self.downloads.stamp = Some(SliceStamp::from_slice(0, &data.downloads));
+        self.passwords.stamp = Some(SliceStamp::from_slice(0, &data.passwords));
+        self.cookies.stamp = Some(SliceStamp::from_slice(cookies_rev, &data.cookies));
+        self.extensions.stamp = Some(SliceStamp::from_slice(0, &data.extensions));
+    }
+
+    fn snapshot_session_fast(
+        &mut self,
+        data: &ProfileData,
+        store_id: u64,
+        bookmarks_rev: u64,
+        history_rev: u64,
+        cookies_rev: u64,
+    ) -> ProfileSnapshot {
+        if self.last_store_id != Some(store_id) || self.settings.is_none() {
+            let snap = self.snapshot_for_store(data, Some(store_id));
+            self.record_fast_stamps(data, bookmarks_rev, history_rev, cookies_rev);
+            return snap;
+        }
+        let settings = match &self.settings {
+            Some(prev) if prev.0.as_ref() == &data.settings => prev.clone(),
+            _ => {
+                let next = Shared(Arc::new(data.settings.clone()));
+                self.settings = Some(next.clone());
+                next
+            }
+        };
+        let mut skipped_non_empty = false;
+        let snapshot = ProfileSnapshot {
+            tab_groups: refresh_shared_slice(&mut self.tab_groups, &data.tab_groups),
+            settings,
+            bookmarks: refresh_tracked_slice_fast(
+                &mut self.bookmarks,
+                &data.bookmarks,
+                bookmarks_rev,
+                &mut skipped_non_empty,
+            ),
+            history: refresh_tracked_slice_fast(
+                &mut self.history,
+                &data.history,
+                history_rev,
+                &mut skipped_non_empty,
+            ),
+            downloads: refresh_tracked_slice_fast(
+                &mut self.downloads,
+                &data.downloads,
+                0,
+                &mut skipped_non_empty,
+            ),
+            passwords: refresh_tracked_slice_fast(
+                &mut self.passwords,
+                &data.passwords,
+                0,
+                &mut skipped_non_empty,
+            ),
+            cookies: refresh_tracked_slice_fast(
+                &mut self.cookies,
+                &data.cookies,
+                cookies_rev,
+                &mut skipped_non_empty,
+            ),
+            extensions: refresh_tracked_slice_fast(
+                &mut self.extensions,
+                &data.extensions,
+                0,
+                &mut skipped_non_empty,
+            ),
+            session_tabs: refresh_session_tabs(&mut self.session_tabs, &data.session_tabs),
+            active_tab: data.active_tab,
+        };
+        self.active_tab = data.active_tab;
+        self.unverified_fast_save |= skipped_non_empty;
+        snapshot
+    }
+
+    fn verify_and_refresh(&mut self, data: &ProfileData) -> Option<ProfileSnapshot> {
+        let mut changed = false;
+        match &self.settings {
+            Some(prev) if prev.0.as_ref() == &data.settings => {}
+            _ => {
+                self.settings = Some(Shared(Arc::new(data.settings.clone())));
+                changed = true;
+            }
+        }
+        if self.tab_groups.0.as_ref() != data.tab_groups.as_slice() {
+            self.tab_groups.0 = Arc::from(data.tab_groups.as_slice());
+            changed = true;
+        }
+        changed |= verify_tracked_slice(&mut self.bookmarks, &data.bookmarks);
+        changed |= verify_tracked_slice(&mut self.history, &data.history);
+        changed |= verify_tracked_slice(&mut self.downloads, &data.downloads);
+        changed |= verify_tracked_slice(&mut self.passwords, &data.passwords);
+        changed |= verify_tracked_slice(&mut self.cookies, &data.cookies);
+        changed |= verify_tracked_slice(&mut self.extensions, &data.extensions);
+        let (_, tabs_changed) = refresh_session_tabs_checked(&mut self.session_tabs, &data.session_tabs);
+        changed |= tabs_changed;
+        if self.active_tab != data.active_tab {
+            self.active_tab = data.active_tab;
+            changed = true;
+        }
+        self.unverified_fast_save = false;
+        changed.then(|| self.current_snapshot())
+    }
+
     // A title event leaves the session structure and all history slices intact.
-    fn with_title(&mut self, data: &ProfileData, id: u32, title: &str) -> ProfileSnapshot {
+    fn with_title(&mut self, data: &ProfileData, store_id: u64, id: u32, title: &str) -> ProfileSnapshot {
+        if self.last_store_id != Some(store_id) || self.settings.is_none() {
+            return self.snapshot_for_store(data, Some(store_id));
+        }
         let Some(index) = self.session_tabs.0.iter().position(|t| t.id == id) else {
-            return self.snapshot(data);
+            return self.snapshot_for_store(data, Some(store_id));
         };
         Arc::make_mut(&mut self.session_tabs.0)[index].title = Shared(Arc::from(title));
         self.current_snapshot()
@@ -520,12 +751,12 @@ impl CachedProfileSnapshot {
                 .settings
                 .clone()
                 .unwrap_or_else(|| Shared(Arc::new(BrowserSettings::default()))),
-            bookmarks: self.bookmarks.clone(),
-            history: self.history.clone(),
-            downloads: self.downloads.clone(),
-            passwords: self.passwords.clone(),
-            cookies: self.cookies.clone(),
-            extensions: self.extensions.clone(),
+            bookmarks: self.bookmarks.shared.clone(),
+            history: self.history.shared.clone(),
+            downloads: self.downloads.shared.clone(),
+            passwords: self.passwords.shared.clone(),
+            cookies: self.cookies.shared.clone(),
+            extensions: self.extensions.shared.clone(),
             session_tabs: self.session_tabs.clone(),
             active_tab: self.active_tab,
         }
@@ -533,17 +764,58 @@ impl CachedProfileSnapshot {
 
 }
 
+static NEXT_PROFILE_STORE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_profile_store_id() -> u64 {
+    NEXT_PROFILE_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct ProfileWriterState {
     writer: crate::hw_accel::AsyncProfileWriter,
     cache: std::sync::Mutex<CachedProfileSnapshot>,
 }
 
-#[derive(Clone)]
 pub struct ProfileStore {
     pub path: PathBuf,
     pub data: ProfileData,
     pub vault: VaultCipher,
+    store_id: u64,
     bg_writer: Arc<OnceLock<ProfileWriterState>>,
+}
+
+impl Clone for ProfileStore {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            data: self.data.clone(),
+            vault: self.vault.clone(),
+            store_id: next_profile_store_id(),
+            bg_writer: Arc::clone(&self.bg_writer),
+        }
+    }
+}
+
+impl Drop for ProfileStore {
+    fn drop(&mut self) {
+        let Some(state) = self.bg_writer.get() else {
+            return;
+        };
+        let corrected = {
+            let mut cache = state.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.last_store_id == Some(self.store_id) && cache.unverified_fast_save {
+                cache.verify_and_refresh(&self.data)
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = corrected {
+            let _ = state.writer.enqueue_serialize(move || {
+                serde_json::to_vec_pretty(&snapshot)
+                    .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
+            });
+        }
+    }
 }
 
 impl std::fmt::Debug for ProfileStore {
@@ -585,6 +857,7 @@ impl ProfileStore {
             path,
             data,
             vault,
+            store_id: next_profile_store_id(),
             bg_writer: Arc::default(),
         };
         // Eski düz metin parolaları otomatik olarak AES-256-GCM biçimine yükselt.
@@ -613,17 +886,48 @@ impl ProfileStore {
 
     fn queue_save(&self) -> Result<(), String> {
         let state = self.writer_state();
-        let snapshot = state.cache.lock().unwrap_or_else(|p| p.into_inner()).snapshot(&self.data);
+        let snapshot = state
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .snapshot_for_store(&self.data, Some(self.store_id));
         state.writer.enqueue_serialize(move || {
             serde_json::to_vec_pretty(&snapshot)
                 .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
         })
     }
 
+    fn save_session_background(
+        &mut self,
+        bookmarks_rev: u64,
+        history_rev: u64,
+        cookies_rev: u64,
+    ) {
+        let state = self.writer_state();
+        let snapshot = state
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .snapshot_session_fast(
+                &self.data,
+                self.store_id,
+                bookmarks_rev,
+                history_rev,
+                cookies_rev,
+            );
+        let _ = state.writer.enqueue_serialize(move || {
+            serde_json::to_vec_pretty(&snapshot)
+                .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
+        });
+    }
+
     fn save_title_deferred(&self, tab_id: u32, title: &str) -> Result<(), String> {
         let state = self.writer_state();
-        let snapshot = state.cache.lock().unwrap_or_else(|p| p.into_inner())
-            .with_title(&self.data, tab_id, title);
+        let snapshot = state
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .with_title(&self.data, self.store_id, tab_id, title);
         // Snapshot ownership is independent from the writer. Otherwise the
         // worker can drop its last owner while trying to join its own thread.
         state.writer.enqueue_deferred_serialize(
@@ -644,10 +948,24 @@ impl ProfileStore {
     }
 
     pub fn flush(&self) -> Result<(), String> {
-        match self.bg_writer.get() {
-            Some(state) => state.writer.flush(),
-            None => Ok(()),
+        let Some(state) = self.bg_writer.get() else {
+            return Ok(());
+        };
+        let corrected = {
+            let mut cache = state.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.last_store_id == Some(self.store_id) && cache.unverified_fast_save {
+                cache.verify_and_refresh(&self.data)
+            } else {
+                None
+            }
+        };
+        if let Some(snapshot) = corrected {
+            state.writer.enqueue_serialize(move || {
+                serde_json::to_vec_pretty(&snapshot)
+                    .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
+            })?;
         }
+        state.writer.flush()
     }
 
     pub fn last_write_error(&self) -> Option<String> {
@@ -819,8 +1137,15 @@ pub enum CookiePurgeScope {
     Incognito(u32),
 }
 
+static NEXT_SEARCH_OWNER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Browser ana durumu
 pub struct Browser {
+    search_owner_id: u64,
+    bookmarks_rev: u64,
+    history_rev: u64,
+    cookies_rev: u64,
+    ui_managed_fast_persist: bool,
     private_permissions: HashMap<String, crate::site_security::SitePermissions>,
     pub(crate) private_cookies: Vec<CookieItem>,
     pub tab_groups: crate::tab_groups::TabGroupRegistry,
@@ -916,6 +1241,11 @@ impl Browser {
             .unwrap_or(profile.data.settings.adblock_ubol_enabled);
         shield.https_only = profile.data.settings.shield_https_only;
         Self {
+            search_owner_id: NEXT_SEARCH_OWNER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            bookmarks_rev: 0,
+            history_rev: 0,
+            cookies_rev: 0,
+            ui_managed_fast_persist: false,
             tabs: Vec::new(),
             tab_groups: Default::default(),
             private_permissions: HashMap::new(),
@@ -976,6 +1306,30 @@ impl Browser {
             .parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn bookmarks_revision(&self) -> u64 {
+        self.bookmarks_rev
+    }
+
+    pub fn history_revision(&self) -> u64 {
+        self.history_rev
+    }
+
+    pub fn search_data_revision(&self) -> (u64, u64) {
+        (self.bookmarks_rev, self.history_rev)
+    }
+
+    pub(crate) fn search_data_owner_id(&self) -> u64 {
+        self.search_owner_id
+    }
+
+    fn bump_bookmarks_rev(&mut self) {
+        self.bookmarks_rev = self.bookmarks_rev.wrapping_add(1);
+    }
+
+    fn bump_history_rev(&mut self) {
+        self.history_rev = self.history_rev.wrapping_add(1);
     }
 
     pub fn set_dns_provider(&mut self, provider: crate::dns::DnsProvider) {
@@ -1238,6 +1592,18 @@ impl Browser {
         if self.profile.data.settings.restore_session && !self.profile.data.session_tabs.is_empty()
         {
             self.tabs = self.profile.data.session_tabs.clone();
+            for tab in &mut self.tabs {
+                if tab.url.trim().is_empty() {
+                    if let Some(recovered) = tab
+                        .history
+                        .get(tab.history_pos)
+                        .filter(|url| !url.trim().is_empty())
+                        .cloned()
+                    {
+                        tab.url = recovered;
+                    }
+                }
+            }
             self.tabs.retain(|t| !t.incognito && t.url != "about:profile-save");
             self.tab_groups = crate::tab_groups::TabGroupRegistry::restore(
                 &self.profile.data.tab_groups, &mut self.tabs,
@@ -1331,7 +1697,7 @@ impl Browser {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
         self.sync_active_tab_to_globals();
-        self.persist_session();
+        self.persist_session_internal();
         true
     }
 
@@ -1352,7 +1718,7 @@ impl Browser {
             }
         }
         self.sync_active_tab_to_globals();
-        self.persist_session();
+        self.persist_session_internal();
         Some(id)
     }
 
@@ -1370,7 +1736,7 @@ impl Browser {
             }
         }
         self.sync_active_tab_to_globals();
-        self.persist_session();
+        self.persist_session_internal();
         now_pinned
     }
 
@@ -1403,7 +1769,7 @@ impl Browser {
             }
         }
         self.sync_active_tab_to_globals();
-        self.persist_session();
+        self.persist_session_internal();
         true
     }
 
@@ -1631,7 +1997,7 @@ impl Browser {
             tab.url = "about:performance".to_string();
             tab.title = title_for_url("about:performance");
         }
-        self.persist_session();
+        self.persist_session_internal();
         Some(NavigationTarget::Html {
             html: self.about_page_html("about:performance"),
             url: "about:performance".to_string(),
@@ -1767,7 +2133,7 @@ impl Browser {
                 tab.url = "about:passwords".to_string();
                 tab.title = title_for_url("about:passwords");
             }
-            self.persist_session();
+            self.persist_session_internal();
             return NavigationTarget::Html {
                 html: self.about_page_html("about:passwords"),
                 url: "about:passwords".to_string(),
@@ -1791,7 +2157,7 @@ impl Browser {
                 tab.url = "about:passwords".to_string();
                 tab.title = title_for_url("about:passwords");
             }
-            self.persist_session();
+            self.persist_session_internal();
             return NavigationTarget::Html {
                 html: self.about_page_html("about:passwords"),
                 url: "about:passwords".to_string(),
@@ -1815,7 +2181,7 @@ impl Browser {
                 tab.url = "about:cookies".to_string();
                 tab.title = title_for_url("about:cookies");
             }
-            self.persist_session();
+            self.persist_session_internal();
             return NavigationTarget::Html {
                 html: self.about_page_html("about:cookies"),
                 url: "about:cookies".to_string(),
@@ -1835,7 +2201,7 @@ impl Browser {
                 tab.url = "about:cookies".to_string();
                 tab.title = title_for_url("about:cookies");
             }
-            self.persist_session();
+            self.persist_session_internal();
             return NavigationTarget::Html {
                 html: self.about_page_html("about:cookies"),
                 url: "about:cookies".to_string(),
@@ -1890,6 +2256,7 @@ impl Browser {
                         self.record_private_purge(purged);
                         self.status_message = format!("{purged} gizli izleyici çerez temizlendi.");
                     } else {
+                        self.cookies_rev = self.cookies_rev.wrapping_add(1);
                         self.record_tracker_cookies_purged(purged);
                     }
                 } else {
@@ -2138,7 +2505,7 @@ impl Browser {
                 tab.url = "about:import".to_string();
                 tab.title = title_for_url("about:import");
             }
-            self.persist_session();
+            self.persist_session_internal();
             return NavigationTarget::Html {
                 html: self.about_page_html("about:import"),
                 url: "about:import".to_string(),
@@ -2161,7 +2528,7 @@ impl Browser {
                 tab.url = "about:import-bookmarks".to_string();
                 tab.title = title_for_url("about:import-bookmarks");
             }
-            self.persist_session();
+            self.persist_session_internal();
             return NavigationTarget::Html {
                 html: self.about_page_html("about:import-bookmarks"),
                 url: "about:import-bookmarks".to_string(),
@@ -2205,7 +2572,7 @@ impl Browser {
                 tab.history_pos = tab.history.len().saturating_sub(1);
             }
         }
-        self.persist_session();
+        self.persist_session_internal();
 
         if is_about {
             NavigationTarget::Html {
@@ -2260,36 +2627,56 @@ impl Browser {
     }
 
     pub fn mark_tab_loading(&mut self, tab_id: u32, url: &str) {
+        let has_url = !url.trim().is_empty();
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-            if !url.trim().is_empty() && !Self::is_fragment_only_navigation(&tab.url, url) {
-                tab.audible = false;
-            }
             tab.loading = true;
-            tab.url = url.to_string();
-            let already_current = tab
-                .history
-                .get(tab.history_pos)
-                .map(|current| current == url)
-                .unwrap_or(false);
-            if !already_current && !url.trim().is_empty() {
-                tab.history.truncate(tab.history_pos + 1);
-                tab.history.push(url.to_string());
-                tab.history_pos = tab.history.len().saturating_sub(1);
+            if has_url {
+                if !Self::is_fragment_only_navigation(&tab.url, url) {
+                    tab.audible = false;
+                }
+                tab.url = url.to_string();
+                let already_current = tab
+                    .history
+                    .get(tab.history_pos)
+                    .map(|current| current == url)
+                    .unwrap_or(false);
+                if !already_current {
+                    tab.history.truncate(tab.history_pos + 1);
+                    tab.history.push(url.to_string());
+                    tab.history_pos = tab.history.len().saturating_sub(1);
+                }
             }
         }
         if self.active_tab_id() == Some(tab_id) {
-            self.current_url = url.to_string();
-            self.url_bar_text = url.to_string();
+            if has_url {
+                self.current_url = url.to_string();
+                self.url_bar_text = url.to_string();
+                self.status_message = format!("{} yükleniyor...", url);
+            } else {
+                let status_url = if !self.current_url.trim().is_empty() {
+                    Some(self.current_url.as_str())
+                } else {
+                    self.tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .map(|tab| tab.url.as_str())
+                        .filter(|existing| !existing.trim().is_empty())
+                };
+                self.status_message = match status_url {
+                    Some(existing) => format!("{} yükleniyor...", existing),
+                    None => "Yükleniyor...".to_string(),
+                };
+            }
             self.loading = true;
-            self.status_message = format!("{} yükleniyor...", url);
         }
     }
 
     pub fn finish_tab_load(&mut self, tab_id: u32, url: &str) {
+        let has_url = !url.trim().is_empty();
         let mut title_for_history = String::new();
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
             tab.loading = false;
-            if !url.trim().is_empty() {
+            if has_url {
                 if !Self::is_same_document_url(&tab.url, url) {
                     tab.audible = false;
                 }
@@ -2302,16 +2689,18 @@ impl Browser {
         }
 
         if self.active_tab_id() == Some(tab_id) {
-            self.current_url = url.to_string();
-            self.url_bar_text = url.to_string();
+            if has_url {
+                self.current_url = url.to_string();
+                self.url_bar_text = url.to_string();
+            }
             self.loading = false;
             self.status_message = "Hazır".to_string();
         }
 
-        if !url.starts_with("about:") && !url.trim().is_empty() {
+        if has_url && !url.starts_with("about:") {
             self.push_history_entry_for_tab(tab_id, title_for_history, url.to_string());
         }
-        self.persist_session();
+        self.persist_session_internal();
     }
 
     pub fn update_tab_title(&mut self, tab_id: u32, title: &str) {
@@ -2349,7 +2738,7 @@ impl Browser {
                 let _ = self.profile.save_title_deferred(tab_id, clean);
             }
         } else {
-            self.persist_session();
+            self.persist_session_internal();
         }
     }
 
@@ -2377,7 +2766,7 @@ impl Browser {
             self.new_tab_with_options(&request.url, request.incognito);
         }
         if count > 0 {
-            self.persist_session();
+            self.persist_session_internal();
         }
         count
     }
@@ -2394,6 +2783,7 @@ impl Browser {
 
     pub fn sync_cookies_from_webview(&mut self, cookies: Vec<CookieItem>) {
         self.profile.data.cookies = crate::cookies::sanitize_cookies(cookies);
+        self.cookies_rev = self.cookies_rev.wrapping_add(1);
         self.status_message = format!(
             "{} cookie WebView deposundan yenilendi",
             self.profile.data.cookies.len()
@@ -2437,7 +2827,7 @@ impl Browser {
             tab.zoom_percent = zoom_percent;
         }
         self.status_message = format!("Yakınlaştırma: {}%", zoom_percent);
-        self.persist_session();
+        self.persist_session_internal();
         zoom_percent
     }
 
@@ -2466,6 +2856,7 @@ impl Browser {
             });
             true
         };
+        self.bump_bookmarks_rev();
         self.status_message = match self.profile.queue_save() {
             Ok(()) => {
                 if added {
@@ -2854,7 +3245,10 @@ impl Browser {
     }
 
     pub fn clear_browsing_data(&mut self) {
-        self.profile.data.history.clear();
+        if !self.profile.data.history.is_empty() {
+            self.profile.data.history.clear();
+            self.bump_history_rev();
+        }
         self.profile.data.downloads.clear();
         self.pending_downloads.clear();
         self.ambiguous_download_failures.clear();
@@ -2984,6 +3378,7 @@ impl Browser {
             return false;
         }
         self.profile.data.history.remove(idx);
+        self.bump_history_rev();
         self.status_message = "Geçmiş kaydı silindi".to_string();
         let _ = self.profile.save();
         true
@@ -3015,6 +3410,9 @@ impl Browser {
             }
         }
         let removed = before.saturating_sub(self.profile.data.history.len());
+        if removed > 0 {
+            self.bump_history_rev();
+        }
         self.status_message = match range {
             HistoryClearRange::LastHour => format!("Son 1 saatteki {removed} geçmiş kaydı silindi"),
             HistoryClearRange::Today => format!("Bugünkü {removed} geçmiş kaydı silindi"),
@@ -3114,7 +3512,7 @@ impl Browser {
             tab.url = page_url.to_string();
             tab.title = title_for_url(page_url);
         }
-        self.persist_session();
+        self.persist_session_internal();
         NavigationTarget::Html {
             html: self.about_page_html(page_url),
             url: page_url.to_string(),
@@ -3566,12 +3964,12 @@ impl Browser {
     }
 
     fn snapshot_summary(&self, data: &ProfileData) -> String {
-        let mut merged = self.profile.data.clone();
-        let added = Self::merge_library(&mut merged, data);
+        let plan = Self::plan_library_merge(&self.profile.data, data);
+        let added = plan.bookmarks_added + plan.history_added;
         let tabs = self.snapshot_tabs(data).iter().filter(|(_, existing)| existing.is_none()).count();
-        let skipped = data.bookmarks.len() + data.history.len() + data.session_tabs.len()
-            + data.extensions.len() + data.downloads.len() + data.cookies.len() + data.passwords.len()
-            - added - tabs;
+        let total = data.bookmarks.len() + data.history.len() + data.session_tabs.len()
+            + data.extensions.len() + data.downloads.len() + data.cookies.len() + data.passwords.len();
+        let skipped = total.saturating_sub(added + tabs);
         format!("{added} yer imi ve geçmiş kaydı, {tabs} sekme eklenebilir. {skipped} kayıt atlanacak.")
     }
 
@@ -3595,28 +3993,133 @@ impl Browser {
             | "about:downloads" | "about:version" | "about:security" | "about:shield")
     }
 
-    fn merge_library(target: &mut ProfileData, source: &ProfileData) -> usize {
-        let before = target.bookmarks.len() + target.history.len();
-        for bookmark in &source.bookmarks {
+    fn plan_library_merge(target: &ProfileData, source: &ProfileData) -> LibraryMergePlan {
+        let mut seen_bookmarks: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(target.bookmarks.len());
+        for bookmark in &target.bookmarks {
+            seen_bookmarks.insert(bookmark.url.as_str());
+        }
+        let mut bookmark_indices = Vec::new();
+        for (idx, bookmark) in source.bookmarks.iter().enumerate() {
             if Self::can_restore_url(&bookmark.url)
-                && !target.bookmarks.iter().any(|b| b.url == bookmark.url)
+                && seen_bookmarks.insert(bookmark.url.as_str())
             {
-                target.bookmarks.push(bookmark.clone());
+                bookmark_indices.push(idx);
             }
         }
-        for entry in &source.history {
+        let bookmarks_added = bookmark_indices.len();
+
+        let mut seen_history: std::collections::HashSet<(&str, u64)> =
+            std::collections::HashSet::with_capacity(target.history.len());
+        for entry in &target.history {
+            seen_history.insert((entry.url.as_str(), entry.visited_at));
+        }
+        let mut source_history_indices = Vec::new();
+        for (idx, entry) in source.history.iter().enumerate() {
             if Self::origin_for_url(&entry.url).is_some()
-                && !target.history.iter().any(|h| h.url == entry.url && h.visited_at == entry.visited_at)
+                && seen_history.insert((entry.url.as_str(), entry.visited_at))
             {
-                target.history.push(entry.clone());
+                source_history_indices.push(idx);
             }
         }
-        target.bookmarks.len() + target.history.len() - before
+
+        let total = target.history.len() + source_history_indices.len();
+        if total <= MAX_HISTORY_ENTRIES {
+            let history_added = source_history_indices.len();
+            return LibraryMergePlan {
+                bookmark_indices,
+                history: HistoryMergePlan::Append(source_history_indices),
+                bookmarks_added,
+                history_added,
+                history_evicted: 0,
+            };
+        }
+
+        let mut candidates: Vec<(u64, bool, usize)> = Vec::with_capacity(total);
+        for (idx, entry) in target.history.iter().enumerate() {
+            candidates.push((entry.visited_at, false, idx));
+        }
+        for idx in source_history_indices {
+            candidates.push((source.history[idx].visited_at, true, idx));
+        }
+        // Kronolojik artan sıra: en eski önde (elenir), en yeni sonda (korunur).
+        // Eşit visited_at durumunda kaynak (!true = false) hedeften (!false = true)
+        // önce sıralanır; böylece mevcut hedef kayıtları deterministik olarak korunur.
+        candidates.sort_unstable_by_key(|&(visited_at, is_source, idx)| (visited_at, !is_source, idx));
+        let drop_count = total - MAX_HISTORY_ENTRIES;
+        let kept: Vec<(bool, usize)> = candidates[drop_count..]
+            .iter()
+            .map(|&(_, is_source, idx)| (is_source, idx))
+            .collect();
+        let history_added = kept.iter().filter(|&&(is_source, _)| is_source).count();
+        let kept_target = kept.len() - history_added;
+        let history_evicted = target.history.len() - kept_target;
+        let history = if history_added == 0 && history_evicted == 0 {
+            HistoryMergePlan::Append(Vec::new())
+        } else {
+            HistoryMergePlan::Replace(kept)
+        };
+
+        LibraryMergePlan {
+            bookmark_indices,
+            history,
+            bookmarks_added,
+            history_added,
+            history_evicted,
+        }
+    }
+
+    fn apply_library_merge(
+        target: &mut ProfileData,
+        source: &ProfileData,
+        plan: LibraryMergePlan,
+    ) {
+        target.bookmarks.reserve(plan.bookmark_indices.len());
+        for idx in plan.bookmark_indices {
+            target.bookmarks.push(source.bookmarks[idx].clone());
+        }
+        match plan.history {
+            HistoryMergePlan::Append(indices) => {
+                target.history.reserve(indices.len());
+                for idx in indices {
+                    target.history.push(source.history[idx].clone());
+                }
+            }
+            HistoryMergePlan::Replace(kept) => {
+                let mut old_slots: Vec<Option<HistoryEntry>> = std::mem::take(&mut target.history)
+                    .into_iter()
+                    .map(Some)
+                    .collect();
+                let mut merged = Vec::with_capacity(kept.len());
+                for (is_source, idx) in kept {
+                    if is_source {
+                        merged.push(source.history[idx].clone());
+                    } else if let Some(entry) = old_slots[idx].take() {
+                        merged.push(entry);
+                    }
+                }
+                target.history = merged;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn merge_library(target: &mut ProfileData, source: &ProfileData) -> usize {
+        let plan = Self::plan_library_merge(target, source);
+        let added = plan.bookmarks_added + plan.history_added;
+        Self::apply_library_merge(target, source, plan);
+        added
     }
 
     fn apply_snapshot(&mut self, source: ProfileData, open_tabs: bool) -> Result<String, String> {
         let mut staged = self.profile.clone();
-        let added = Self::merge_library(&mut staged.data, &source);
+        let plan = Self::plan_library_merge(&staged.data, &source);
+        let bookmarks_added = plan.bookmarks_added;
+        let history_added = plan.history_added;
+        let history_evicted = plan.history_evicted;
+        Self::apply_library_merge(&mut staged.data, &source, plan);
+        let added = bookmarks_added + history_added;
         let mut tabs = self.tabs.clone();
         let mut next_id = self.next_tab_id;
         let mut active = self.active_tab;
@@ -3656,7 +4159,15 @@ impl Browser {
             Self::store_session(&mut staged.data, &tabs, active, &groups);
         }
         staged.save()?;
-        self.profile.data = staged.data;
+        let bm_len_changed = self.profile.data.bookmarks.len() != staged.data.bookmarks.len();
+        let hist_len_changed = self.profile.data.history.len() != staged.data.history.len();
+        self.profile.data = std::mem::take(&mut staged.data);
+        if bookmarks_added > 0 || bm_len_changed {
+            self.bump_bookmarks_rev();
+        }
+        if history_added > 0 || history_evicted > 0 || hist_len_changed {
+            self.bump_history_rev();
+        }
         self.tab_groups = crate::tab_groups::TabGroupRegistry::restore(groups.groups(), &mut tabs);
         self.tabs = tabs;
         self.active_tab = active;
@@ -3790,6 +4301,7 @@ impl Browser {
             }
         }
         if added > 0 {
+            self.bump_bookmarks_rev();
             let _ = self.profile.save();
         }
         (added, skipped)
@@ -3817,6 +4329,9 @@ impl Browser {
             &history_path,
             &mut self.profile.data.history,
         )?;
+        if report.added > 0 || report.evicted_existing > 0 || report.skipped_over_limit > 0 {
+            self.bump_history_rev();
+        }
         if report.added > 0 || report.evicted_existing > 0 {
             let _ = self.profile.save();
         }
@@ -3914,10 +4429,32 @@ impl Browser {
         self.last_find_query = query;
     }
 
+    pub(crate) fn enable_ui_managed_fast_persist(&mut self) {
+        self.ui_managed_fast_persist = true;
+    }
+
     pub fn persist_session(&mut self) {
         self.tab_groups.sync_with_tabs(&mut self.tabs);
         Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab, &self.tab_groups);
         self.profile.save_background();
+    }
+
+    pub(crate) fn persist_session_ui(&mut self) {
+        self.tab_groups.sync_with_tabs(&mut self.tabs);
+        Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab, &self.tab_groups);
+        self.profile.save_session_background(
+            self.bookmarks_rev,
+            self.history_rev,
+            self.cookies_rev,
+        );
+    }
+
+    fn persist_session_internal(&mut self) {
+        if self.ui_managed_fast_persist {
+            self.persist_session_ui();
+        } else {
+            self.persist_session();
+        }
     }
 
     fn sync_string_vec_in_place(dst: &mut Vec<String>, src: &[String]) {
@@ -4061,6 +4598,7 @@ impl Browser {
             visited_at: now_secs(),
         });
         Self::enforce_history_retention(&mut self.profile.data.history);
+        self.bump_history_rev();
     }
 
     fn profile_save_html(&self) -> String {
@@ -6862,6 +7400,7 @@ mod tests {
                 ..ProfileData::default()
             },
             vault: VaultCipher::load_or_create_for_profile(&g.path).unwrap(),
+            store_id: next_profile_store_id(),
             bg_writer: Arc::default(),
         };
         store.save().unwrap();
@@ -9256,5 +9795,902 @@ mod tests {
         browser.finish_tab_load(tab_id, "https://c.example/redirected");
         assert!(!browser.tab(tab_id).unwrap().audible);
         assert!(browser.tab(tab_id).unwrap().muted);
+    }
+
+    #[test]
+    fn search_data_revisions_and_caches_track_all_browser_mutations() {
+        use crate::command_palette::{CommandAction, PaletteCache, PALETTE_MAX_ITEMS};
+        use crate::omnibox::{OmniboxCache, OMNIBOX_MAX_ITEMS};
+        use rusqlite::Connection;
+
+        let g = TempProfileGuard::new("search_rev_all_mutations");
+        let mut browser = g.browser();
+        let mut omni = OmniboxCache::new();
+        let mut pal = PaletteCache::new();
+
+        // ProfileData JSON biçimi yeni revizyon alanları içermemeli.
+        let encoded = serde_json::to_string(&browser.profile.data).unwrap();
+        assert!(!encoded.contains("bookmarks_rev"));
+        assert!(!encoded.contains("history_rev"));
+        assert!(!encoded.contains("search_owner_id"));
+        assert_eq!(browser.search_data_revision(), (0, 0));
+
+        let tab_id = browser.new_tab("https://alpha-bm.example/page");
+        browser.tab_mut(tab_id).unwrap().title = "Alpha Yer İmi".to_string();
+
+        // İlk sorgu indeks kurar, veri değişmezse aynı indeks yeniden kullanılır.
+        assert!(omni.suggest_for_browser("alpha", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert_eq!(omni.build_count(), 1);
+        assert!(omni.suggest_for_browser("alpha", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert_eq!(omni.build_count(), 1);
+
+        assert!(pal.filter_for_browser("alpha-bm", &browser, PALETTE_MAX_ITEMS).iter().any(|i| matches!(i.action, CommandAction::SwitchTab(_))));
+        assert_eq!(pal.build_count(), 1);
+        let _ = pal.filter_for_browser("alpha-bm", &browser, PALETTE_MAX_ITEMS);
+        assert_eq!(pal.build_count(), 1);
+
+        // 1) Yer imi ekleme
+        assert!(browser.toggle_bookmark_active());
+        assert_eq!(browser.bookmarks_revision(), 1);
+        let bm_omni = omni.suggest_for_browser("alpha", &browser, OMNIBOX_MAX_ITEMS);
+        assert!(bm_omni.iter().any(|s| s.url == "https://alpha-bm.example/page"));
+        assert_eq!(omni.build_count(), 2);
+        let bm_pal = pal.filter_for_browser("Alpha Yer İmi", &browser, PALETTE_MAX_ITEMS);
+        assert!(bm_pal.iter().any(|i| i.badge == "Yer İmi"));
+        assert_eq!(pal.build_count(), 2);
+
+        // 2) Eşit uzunlukta yer imi sil + farklı yer imi ekle (len == 1 -> 0 -> 1)
+        assert!(!browser.toggle_bookmark_active());
+        assert_eq!(browser.bookmarks_revision(), 2);
+        browser.tab_mut(tab_id).unwrap().url = "https://beta-bm.example/page".to_string();
+        browser.tab_mut(tab_id).unwrap().title = "Beta Yer İmi".to_string();
+        assert!(browser.toggle_bookmark_active());
+        assert_eq!(browser.bookmarks_revision(), 3);
+        assert_eq!(browser.profile.data.bookmarks.len(), 1);
+        assert!(omni.suggest_for_browser("alpha-bm", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert!(omni.suggest_for_browser("beta-bm", &browser, OMNIBOX_MAX_ITEMS).iter().any(|s| s.url == "https://beta-bm.example/page"));
+        assert!(pal.filter_for_browser("beta-bm", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Yer İmi"));
+        assert!(!pal.filter_for_browser("alpha-bm", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Yer İmi"));
+
+        // 3) Geçmiş ekleme (push_history_entry_for_tab)
+        let hrev0 = browser.history_revision();
+        browser.push_history_entry_for_tab(tab_id, "İlk Geçmiş".to_string(), "https://hist-one.example/".to_string());
+        assert_eq!(browser.history_revision(), hrev0.wrapping_add(1));
+        assert!(omni.suggest_for_browser("hist-one", &browser, OMNIBOX_MAX_ITEMS).iter().any(|s| s.url == "https://hist-one.example/"));
+        assert!(pal.filter_for_browser("hist-one", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Geçmiş"));
+
+        // 4) Tekil geçmiş silme
+        let hrev1 = browser.history_revision();
+        assert!(browser.delete_history_at(0));
+        assert_eq!(browser.history_revision(), hrev1.wrapping_add(1));
+        assert!(omni.suggest_for_browser("hist-one", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert!(pal.filter_for_browser("hist-one", &browser, PALETTE_MAX_ITEMS).is_empty());
+
+        // 5) Aralıklı geçmiş temizleme
+        let now = 1_800_000_000u64;
+        browser.profile.data.history = vec![
+            HistoryEntry { title: "Eski".to_string(), url: "https://old-h.example/".to_string(), visited_at: now - 90_000 },
+            HistoryEntry { title: "Bugün".to_string(), url: "https://today-h.example/".to_string(), visited_at: now - 60 },
+        ];
+        browser.bump_history_rev();
+        assert_eq!(browser.clear_history_range_at(HistoryClearRange::LastHour, now), 1);
+        assert!(omni.suggest_for_browser("today-h", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert!(omni.suggest_for_browser("old-h", &browser, OMNIBOX_MAX_ITEMS).iter().any(|s| s.url == "https://old-h.example/"));
+        assert!(!pal.filter_for_browser("today-h", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Geçmiş"));
+        assert!(pal.filter_for_browser("old-h", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Geçmiş"));
+
+        // 6) clear_browsing_data
+        let hrev_clear = browser.history_revision();
+        browser.clear_browsing_data();
+        assert_eq!(browser.history_revision(), hrev_clear.wrapping_add(1));
+        assert!(omni.suggest_for_browser("old-h", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert!(pal.filter_for_browser("old-h", &browser, PALETTE_MAX_ITEMS).is_empty());
+
+        // 7) 10k sınırında ekleme + budama (uzunluk 10_000 sabit kalır)
+        browser.profile.data.history = (0..MAX_HISTORY_ENTRIES)
+            .map(|i| HistoryEntry {
+                title: format!("Kayıt {i}"),
+                url: format!("https://cap-{i}.example/"),
+                visited_at: 1_700_000_000 + i as u64,
+            })
+            .collect();
+        browser.bump_history_rev();
+        let hrev_cap = browser.history_revision();
+        browser.push_history_entry_for_tab(
+            tab_id,
+            "On Bin Birinci".to_string(),
+            "https://cap-new-10000.example/".to_string(),
+        );
+        assert_eq!(browser.profile.data.history.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(browser.history_revision(), hrev_cap.wrapping_add(1));
+        assert!(omni.suggest_for_browser("cap-0.example", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert!(omni.suggest_for_browser("cap-new-10000", &browser, OMNIBOX_MAX_ITEMS).iter().any(|s| s.url == "https://cap-new-10000.example/"));
+        assert!(pal.filter_for_browser("cap-new-10000", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Geçmiş"));
+
+        // 8) Chrome yer imi ve geçmiş içe aktarma
+        let import_dir = g.dir.join("chrome-prof");
+        std::fs::create_dir_all(&import_dir).unwrap();
+        let bm_json = r#"{
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "children": [
+                        { "type": "url", "name": "Chrome Şifre Rehberi", "url": "https://chrome-bm.example/sifre" }
+                    ]
+                }
+            }
+        }"#;
+        std::fs::write(import_dir.join("Bookmarks"), bm_json).unwrap();
+        let conn = Connection::open(import_dir.join("History")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url LONGVARCHAR,
+                title LONGVARCHAR,
+                visit_count INTEGER DEFAULT 0 NOT NULL,
+                typed_count INTEGER DEFAULT 0 NOT NULL,
+                last_visit_time INTEGER NOT NULL,
+                hidden INTEGER DEFAULT 0 NOT NULL
+            );
+            INSERT INTO urls (url, title, visit_count, typed_count, last_visit_time, hidden)
+            VALUES ('https://chrome-hist.example/', 'Chrome Geçmiş', 1, 0, 14000000000000000, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let brev_imp = browser.bookmarks_revision();
+        let (ba, _) = browser.import_chrome_bookmarks_from_profile(&import_dir).unwrap();
+        assert_eq!(ba, 1);
+        assert_eq!(browser.bookmarks_revision(), brev_imp.wrapping_add(1));
+        assert!(omni.suggest_for_browser("chrome-bm", &browser, OMNIBOX_MAX_ITEMS).iter().any(|s| s.url == "https://chrome-bm.example/sifre"));
+        assert!(pal.filter_for_browser("chrome-bm", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Yer İmi"));
+
+        let hrev_imp = browser.history_revision();
+        let report = browser.import_chrome_history_report_from_profile(&import_dir).unwrap();
+        assert_eq!(report.added, 1);
+        assert_eq!(report.evicted_existing, 1);
+        assert_eq!(browser.profile.data.history.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(browser.history_revision(), hrev_imp.wrapping_add(1));
+        assert!(omni.suggest_for_browser("chrome-hist", &browser, OMNIBOX_MAX_ITEMS).iter().any(|s| s.url == "https://chrome-hist.example/"));
+        assert!(pal.filter_for_browser("chrome-hist", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Geçmiş"));
+
+        // 9) Sync snapshot uygulama (apply_snapshot)
+        let mut snapshot = ProfileData::default();
+        snapshot.bookmarks.push(Bookmark {
+            title: "Yedek Yer İmi".to_string(),
+            url: "https://sync-bm.example/".to_string(),
+            created_at: 1,
+        });
+        snapshot.history.push(HistoryEntry {
+            title: "Yedek Geçmiş".to_string(),
+            url: "https://sync-hist.example/".to_string(),
+            visited_at: 1_900_000_000,
+        });
+        let brev_sync = browser.bookmarks_revision();
+        let hrev_sync = browser.history_revision();
+        let _ = browser.apply_snapshot(snapshot, false).unwrap();
+        assert_eq!(browser.bookmarks_revision(), brev_sync.wrapping_add(1));
+        assert_eq!(browser.history_revision(), hrev_sync.wrapping_add(1));
+        assert!(omni.suggest_for_browser("sync-bm", &browser, OMNIBOX_MAX_ITEMS).iter().any(|s| s.url == "https://sync-bm.example/"));
+        assert!(omni.suggest_for_browser("sync-hist", &browser, OMNIBOX_MAX_ITEMS).iter().any(|s| s.url == "https://sync-hist.example/"));
+        assert!(pal.filter_for_browser("sync-bm", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Yer İmi"));
+        assert!(pal.filter_for_browser("sync-hist", &browser, PALETTE_MAX_ITEMS).iter().any(|i| i.badge == "Geçmiş"));
+
+        // Veri değişmeden arka arkaya sorgularda yeniden indeks kurulmamalı.
+        let omni_builds = omni.build_count();
+        let pal_builds = pal.build_count();
+        for q in ["sync-bm", "sync-hist", "chrome-bm", "yok-boyle-bir-sey"] {
+            let _ = omni.suggest_for_browser(q, &browser, OMNIBOX_MAX_ITEMS);
+            let _ = pal.filter_for_browser(q, &browser, PALETTE_MAX_ITEMS);
+        }
+        assert_eq!(omni.build_count(), omni_builds);
+        assert_eq!(pal.build_count(), pal_builds);
+    }
+
+    #[test]
+    fn persist_session_fast_path_reuses_arcs_and_catches_direct_edits_on_flush_and_drop() {
+        let g = TempProfileGuard::new("fast_path_verify");
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("https://fast.example/");
+        browser.profile.data.bookmarks = (0..200)
+            .map(|i| Bookmark {
+                title: format!("BM {i}"),
+                url: format!("https://bm-{i}.example/"),
+                created_at: i as u64,
+            })
+            .collect();
+        browser.profile.data.history = (0..1000)
+            .map(|i| HistoryEntry {
+                title: format!("Hist {i}"),
+                url: format!("https://hist-{i}.example/"),
+                visited_at: 1_000 + i as u64,
+            })
+            .collect();
+        browser.profile.data.downloads.push(DownloadItem {
+            url: "https://dl.example/file.bin".to_string(),
+            path: None,
+            state: DownloadState::Completed,
+            started_at: 10,
+            finished_at: Some(20),
+        });
+        browser.profile.data.passwords.push(PasswordCredential {
+            origin: "https://pw.example".to_string(),
+            username: "u".to_string(),
+            password: "enc".to_string(),
+            updated_at: 30,
+        });
+        browser.profile.data.cookies.push(CookieItem {
+            name: "sid".to_string(),
+            value: String::new(),
+            domain: "ck.example".to_string(),
+            path: "/".to_string(),
+            created_at: 40,
+            expires_at: None,
+        });
+        browser.profile.data.extensions.push(ExtensionItem {
+            name: "Ext".to_string(),
+            path: PathBuf::from("ext"),
+            enabled: true,
+            installed_at: 50,
+        });
+
+        // İlk persist_session_ui damgaları kurar (tam tarama), ikinci persist_session_ui hızlı yolu kullanır.
+        browser.enable_ui_managed_fast_persist();
+        browser.persist_session_ui();
+        let (bm0, hist0, dl0, pw0, ck0, ext0) = {
+            let cache = browser.profile.writer_state().cache.lock().unwrap();
+            assert!(!cache.unverified_fast_save);
+            (
+                cache.bookmarks.shared.0.clone(),
+                cache.history.shared.0.clone(),
+                cache.downloads.shared.0.clone(),
+                cache.passwords.shared.0.clone(),
+                cache.cookies.shared.0.clone(),
+                cache.extensions.shared.0.clone(),
+            )
+        };
+
+        browser.update_tab_title(tab_id, "Yeni Başlık");
+        browser.persist_session_ui();
+        {
+            let cache = browser.profile.writer_state().cache.lock().unwrap();
+            assert!(cache.unverified_fast_save);
+            assert!(Arc::ptr_eq(&bm0, &cache.bookmarks.shared.0));
+            assert!(Arc::ptr_eq(&hist0, &cache.history.shared.0));
+            assert!(Arc::ptr_eq(&dl0, &cache.downloads.shared.0));
+            assert!(Arc::ptr_eq(&pw0, &cache.passwords.shared.0));
+            assert!(Arc::ptr_eq(&ck0, &cache.cookies.shared.0));
+            assert!(Arc::ptr_eq(&ext0, &cache.extensions.shared.0));
+        }
+
+        // UI-sahipli hızlı yol üzerinden cookies_rev, history_rev ve bookmarks_rev değişimleri hemen yansır.
+        browser.sync_cookies_from_webview(vec![CookieItem {
+            name: "fresh".to_string(),
+            value: String::new(),
+            domain: "fresh.example".to_string(),
+            path: "/".to_string(),
+            created_at: 99,
+            expires_at: None,
+        }]);
+        browser.persist_session_ui();
+        {
+            let cache = browser.profile.writer_state().cache.lock().unwrap();
+            assert!(!Arc::ptr_eq(&ck0, &cache.cookies.shared.0));
+            assert_eq!(cache.cookies.shared.0[0].name, "fresh");
+            assert!(Arc::ptr_eq(&bm0, &cache.bookmarks.shared.0));
+            assert!(Arc::ptr_eq(&hist0, &cache.history.shared.0));
+        }
+        let ck1 = browser.profile.writer_state().cache.lock().unwrap().cookies.shared.0.clone();
+
+        // Eşit uzunlukta history_rev ve bookmarks_rev değişimleri de hızlı yolda hemen güncellenir.
+        browser.profile.data.history[0].title = "Rev History".to_string();
+        browser.bump_history_rev();
+        browser.profile.data.bookmarks[0].title = "Rev Bookmark".to_string();
+        browser.bump_bookmarks_rev();
+        browser.persist_session_internal();
+        {
+            let cache = browser.profile.writer_state().cache.lock().unwrap();
+            assert!(!Arc::ptr_eq(&hist0, &cache.history.shared.0));
+            assert_eq!(cache.history.shared.0[0].title, "Rev History");
+            assert!(!Arc::ptr_eq(&bm0, &cache.bookmarks.shared.0));
+            assert_eq!(cache.bookmarks.shared.0[0].title, "Rev Bookmark");
+            assert!(Arc::ptr_eq(&ck1, &cache.cookies.shared.0));
+            assert!(Arc::ptr_eq(&dl0, &cache.downloads.shared.0));
+            assert!(Arc::ptr_eq(&pw0, &cache.passwords.shared.0));
+            assert!(Arc::ptr_eq(&ext0, &cache.extensions.shared.0));
+        }
+
+        // Doğrudan pub data eklemesi (uzunluk değişimi) persist_session_ui tarafından hemen görülür.
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Eklenen".to_string(),
+            url: "https://bm-added.example/".to_string(),
+            created_at: 999,
+        });
+        browser.persist_session_ui();
+        browser.profile.flush().unwrap();
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.bookmarks.len(), 201);
+        assert_eq!(reloaded.data.bookmarks.last().unwrap().url, "https://bm-added.example/");
+
+        // Savunma derinliği: eşit uzunlukta doğrudan yerinde düzenleme flush() ile korunur.
+        browser.persist_session_ui();
+        browser.profile.data.bookmarks[0].title = "Yerinde Flush Düzenlemesi".to_string();
+        browser.profile.data.downloads[0].state = DownloadState::Failed;
+        browser.persist_session_ui();
+        browser.profile.flush().unwrap();
+        let disk_after_flush = std::fs::read_to_string(&g.path).unwrap();
+        assert_eq!(
+            disk_after_flush,
+            serde_json::to_string_pretty(&browser.profile.data).unwrap()
+        );
+        assert_eq!(
+            ProfileStore::load_from_path(g.path.clone()).data.bookmarks[0].title,
+            "Yerinde Flush Düzenlemesi"
+        );
+        assert_eq!(
+            ProfileStore::load_from_path(g.path.clone()).data.downloads[0].state,
+            DownloadState::Failed
+        );
+
+        // Savunma derinliği: eşit uzunlukta doğrudan yerinde düzenleme yalnız Drop ile korunur.
+        browser.profile.data.history[0].title = "Yerinde Drop Düzenlemesi".to_string();
+        browser.profile.data.passwords[0].username = "drop_user".to_string();
+        browser.profile.data.extensions[0].enabled = false;
+        browser.persist_session_ui();
+        browser.update_tab_title(tab_id, "Drop Başlığı");
+        let expected_pretty = serde_json::to_string_pretty(&browser.profile.data).unwrap();
+        drop(browser);
+
+        let disk_after_drop = std::fs::read_to_string(&g.path).unwrap();
+        assert_eq!(disk_after_drop, expected_pretty);
+        let after_drop = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(after_drop.data.history[0].title, "Yerinde Drop Düzenlemesi");
+        assert_eq!(after_drop.data.passwords[0].username, "drop_user");
+        assert!(!after_drop.data.extensions[0].enabled);
+        assert_eq!(after_drop.data.session_tabs[0].title, "Drop Başlığı");
+    }
+
+    #[test]
+    fn profile_store_clone_and_failed_staged_save_do_not_poison_main_store() {
+        let g = TempProfileGuard::new("clone_poison");
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("https://main.example/");
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Ana Kayıt".to_string(),
+            url: "https://main-bm.example/".to_string(),
+            created_at: 1,
+        });
+        browser.persist_session();
+        browser.profile.flush().unwrap();
+
+        // Başarısız staged.save() ana önbelleği zehirlememeli.
+        let _ = std::fs::remove_file(&g.path);
+        std::fs::create_dir_all(&g.path).unwrap();
+        let mut staged = browser.profile.clone();
+        assert_ne!(staged.store_id, browser.profile.store_id);
+        staged.data.bookmarks.push(Bookmark {
+            title: "Zehirli Staged".to_string(),
+            url: "https://poison.example/".to_string(),
+            created_at: 2,
+        });
+        assert!(staged.save().is_err());
+        drop(staged);
+
+        // Engel kaldırıldıktan sonra önce save_title_deferred, sonra persist_session ana veriyi yazmalı.
+        std::fs::remove_dir_all(&g.path).unwrap();
+        browser.update_tab_title(tab_id, "Ana Başlık Sonra");
+        browser.profile.flush().unwrap();
+        let after_title = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(after_title.data.bookmarks.len(), 1);
+        assert_eq!(after_title.data.bookmarks[0].url, "https://main-bm.example/");
+        assert_eq!(after_title.data.session_tabs[0].title, "Ana Başlık Sonra");
+
+        // Aynı senaryoyu persist_session ile de doğrula.
+        let _ = std::fs::remove_file(&g.path);
+        std::fs::create_dir_all(&g.path).unwrap();
+        let mut staged2 = browser.profile.clone();
+        staged2.data.bookmarks.push(Bookmark {
+            title: "Zehirli Staged 2".to_string(),
+            url: "https://poison-2.example/".to_string(),
+            created_at: 3,
+        });
+        assert!(staged2.save().is_err());
+        drop(staged2);
+
+        std::fs::remove_dir_all(&g.path).unwrap();
+        browser.persist_session();
+        browser.profile.flush().unwrap();
+        let final_store = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(final_store.data.bookmarks.len(), 1);
+        assert_eq!(final_store.data.bookmarks[0].url, "https://main-bm.example/");
+        assert!(final_store.last_write_error().is_none());
+    }
+
+    #[test]
+    fn sync_preview_and_apply_use_hashset_newest_10k_and_invalidate_search_caches() {
+        use crate::command_palette::{PaletteCache, PALETTE_MAX_ITEMS};
+        use crate::omnibox::{OmniboxCache, OMNIBOX_MAX_ITEMS};
+
+        let g = TempProfileGuard::new("sync_10k_hashset");
+        let mut browser = g.browser();
+        let mut omni = OmniboxCache::new();
+        let mut pal = PaletteCache::new();
+
+        // Hedef: sırasız 10.000 geçmiş kaydı (visited_at 1000..11000).
+        // En eski 5 kayıt çıkarılacak; sınırda eşit visited_at=1005 kaydı korunacak.
+        let mut target_history: Vec<HistoryEntry> = (0..MAX_HISTORY_ENTRIES)
+            .map(|i| HistoryEntry {
+                title: format!("Hedef Kayıt {i}"),
+                url: format!("https://target-{i}.example/"),
+                visited_at: 1_000 + i as u64,
+            })
+            .collect();
+        target_history.reverse();
+        browser.profile.data.history = target_history;
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Mevcut Yer İmi".to_string(),
+            url: "https://existing-bm.example/".to_string(),
+            created_at: 1,
+        });
+        browser.bump_history_rev();
+        browser.bump_bookmarks_rev();
+
+        // Arama önbelleklerini ısıt ve çıkarılacak kaydın şu an eşleştiğini doğrula.
+        assert!(omni
+            .suggest_for_browser("target-0.example", &browser, OMNIBOX_MAX_ITEMS)
+            .iter()
+            .any(|s| s.url == "https://target-0.example/"));
+        assert!(pal
+            .filter_for_browser("target-0.example", &browser, PALETTE_MAX_ITEMS)
+            .iter()
+            .any(|i| i.badge == "Geçmiş"));
+
+        // Kaynak: geçersiz URL, hedefle ve kaynak-içi yinelenenler, 4 eski kayıt,
+        // eşit visited_at (1006) sınır kaydı, 5 daha yeni kayıt + aynı URL farklı visited_at (sırasız).
+        let mut source = ProfileData::default();
+        source.bookmarks.push(Bookmark {
+            title: "Dup Mevcut".to_string(),
+            url: "https://existing-bm.example/".to_string(),
+            created_at: 2,
+        });
+        source.bookmarks.push(Bookmark {
+            title: "Yeni BM".to_string(),
+            url: "https://new-bm.example/".to_string(),
+            created_at: 3,
+        });
+        source.bookmarks.push(Bookmark {
+            title: "Dup Yeni BM".to_string(),
+            url: "https://new-bm.example/".to_string(),
+            created_at: 4,
+        });
+        source.bookmarks.push(Bookmark {
+            title: "Geçersiz".to_string(),
+            url: "javascript:alert(1)".to_string(),
+            created_at: 5,
+        });
+        source.history = vec![
+            // En yeni 5 kayıt (sırasız) -> eklenmeli (5)
+            HistoryEntry { title: "Yeni 3".to_string(), url: "https://new-3.example/".to_string(), visited_at: 20_003 },
+            HistoryEntry { title: "Yeni 0".to_string(), url: "https://new-0.example/".to_string(), visited_at: 20_000 },
+            // Kaynak içi yineleme -> atlanmalı (1)
+            HistoryEntry { title: "Yeni 0 Dup".to_string(), url: "https://new-0.example/".to_string(), visited_at: 20_000 },
+            // Hedefle aynı URL + aynı visited_at -> atlanmalı (1)
+            HistoryEntry { title: "Target Dup".to_string(), url: "https://target-500.example/".to_string(), visited_at: 1_500 },
+            // Aynı URL ama FARKLI visited_at (daha yeni) -> eklenmeli (1); toplam 6 yeni,
+            // en eski 6 kayıt (target-0..=5) çıkarılacak.
+            HistoryEntry { title: "Target 500 Tekrar".to_string(), url: "https://target-500.example/".to_string(), visited_at: 20_010 },
+            // Geçersiz URL -> atlanmalı (1)
+            HistoryEntry { title: "Bad".to_string(), url: "about:blank".to_string(), visited_at: 30_000 },
+            // Eski 4 kayıt (10k sınırı nedeniyle elenmeli) -> atlanmalı (4)
+            HistoryEntry { title: "Eski 1".to_string(), url: "https://old-1.example/".to_string(), visited_at: 10 },
+            HistoryEntry { title: "Eski 2".to_string(), url: "https://old-2.example/".to_string(), visited_at: 20 },
+            HistoryEntry { title: "Eski 3".to_string(), url: "https://old-3.example/".to_string(), visited_at: 30 },
+            HistoryEntry { title: "Eski 4".to_string(), url: "https://old-4.example/".to_string(), visited_at: 40 },
+            // Sınırda eşit visited_at=1006 (target-6 ile aynı) -> hedef deterministik korunur, bu atlanır (1)
+            HistoryEntry { title: "Tie Source".to_string(), url: "https://tie-source.example/".to_string(), visited_at: 1_006 },
+            HistoryEntry { title: "Yeni 4".to_string(), url: "https://new-4.example/".to_string(), visited_at: 20_004 },
+            HistoryEntry { title: "Yeni 1".to_string(), url: "https://new-1.example/".to_string(), visited_at: 20_001 },
+            HistoryEntry { title: "Yeni 2".to_string(), url: "https://new-2.example/".to_string(), visited_at: 20_002 },
+        ];
+        // Toplam kaynak: 4 bm + 14 hist = 18.
+        // Eklenen: 1 bm + 6 hist = 7. Atlanan: 18 - 7 = 11.
+        let summary = browser.snapshot_summary(&source);
+        assert_eq!(
+            summary,
+            "7 yer imi ve geçmiş kaydı, 0 sekme eklenebilir. 11 kayıt atlanacak."
+        );
+
+        let brev_before = browser.bookmarks_revision();
+        let hrev_before = browser.history_revision();
+        let applied = browser.apply_snapshot(source, false).unwrap();
+        assert_eq!(applied, "7 yer imi ve geçmiş kaydı, 0 sekme eklendi.");
+        assert_eq!(browser.bookmarks_revision(), brev_before.wrapping_add(1));
+        assert_eq!(browser.history_revision(), hrev_before.wrapping_add(1));
+        assert_eq!(browser.profile.data.bookmarks.len(), 2);
+        assert_eq!(browser.profile.data.history.len(), MAX_HISTORY_ENTRIES);
+
+        // Kronolojik artan sıra: en eski önde (target-6, ts=1006), en yeni sonda (target-500 tekrar, ts=20010).
+        assert_eq!(browser.profile.data.history.first().unwrap().url, "https://target-6.example/");
+        assert_eq!(browser.profile.data.history.first().unwrap().visited_at, 1_006);
+        assert_eq!(browser.profile.data.history.last().unwrap().url, "https://target-500.example/");
+        assert_eq!(browser.profile.data.history.last().unwrap().visited_at, 20_010);
+        assert!(browser
+            .profile
+            .data
+            .history
+            .windows(2)
+            .all(|w| w[0].visited_at <= w[1].visited_at));
+        assert!(!browser
+            .profile
+            .data
+            .history
+            .iter()
+            .any(|h| h.url == "https://tie-source.example/" || h.url == "https://old-1.example/"));
+
+        // İkinci kez aynı 10k -> 10k yedeğinde eşit visited_at=1006 için yalnız hedef kayıtlar korunur,
+        // yalnızca yeni bookmark olmadığı ve yeni history olmadığı için revizyonlar değişmez.
+        let mut tie_only = ProfileData::default();
+        tie_only.history.push(HistoryEntry {
+            title: "Tie Again".to_string(),
+            url: "https://tie-again.example/".to_string(),
+            visited_at: 1_006,
+        });
+        assert_eq!(
+            browser.snapshot_summary(&tie_only),
+            "0 yer imi ve geçmiş kaydı, 0 sekme eklenebilir. 1 kayıt atlanacak."
+        );
+        let brev_same = browser.bookmarks_revision();
+        let hrev_same = browser.history_revision();
+        assert_eq!(
+            browser.apply_snapshot(tie_only, false).unwrap(),
+            "0 yer imi ve geçmiş kaydı, 0 sekme eklendi."
+        );
+        assert_eq!(browser.bookmarks_revision(), brev_same);
+        assert_eq!(browser.history_revision(), hrev_same);
+
+        // Tam 10k -> 10k (yer imi eklemeden!) değişikliği bookmarks_rev artırmadan history_rev artırır
+        // ve OmniboxCache + PaletteCache üzerinde eski çıkarılan kaydı düşürüp yeniyi eşler.
+        let mut replace_one = ProfileData::default();
+        replace_one.history.push(HistoryEntry {
+            title: "En Yeni Yer Değiştiren".to_string(),
+            url: "https://replace-10k.example/".to_string(),
+            visited_at: 25_000,
+        });
+        assert_eq!(
+            browser.snapshot_summary(&replace_one),
+            "1 yer imi ve geçmiş kaydı, 0 sekme eklenebilir. 0 kayıt atlanacak."
+        );
+        let brev_r = browser.bookmarks_revision();
+        let hrev_r = browser.history_revision();
+        assert_eq!(
+            browser.apply_snapshot(replace_one, false).unwrap(),
+            "1 yer imi ve geçmiş kaydı, 0 sekme eklendi."
+        );
+        assert_eq!(browser.bookmarks_revision(), brev_r);
+        assert_eq!(browser.history_revision(), hrev_r.wrapping_add(1));
+        assert_eq!(browser.profile.data.history.len(), MAX_HISTORY_ENTRIES);
+
+        // Çıkarılan kayıtlar (target-0 ve target-6) artık eşleşmemeli; yeni kayıtlar eşleşmeli.
+        assert!(omni.suggest_for_browser("target-0.example", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert!(omni.suggest_for_browser("target-6.example", &browser, OMNIBOX_MAX_ITEMS).is_empty());
+        assert!(omni
+            .suggest_for_browser("replace-10k.example", &browser, OMNIBOX_MAX_ITEMS)
+            .iter()
+            .any(|s| s.url == "https://replace-10k.example/"));
+        assert!(pal.filter_for_browser("target-0.example", &browser, PALETTE_MAX_ITEMS).is_empty());
+        assert!(pal.filter_for_browser("target-6.example", &browser, PALETTE_MAX_ITEMS).is_empty());
+        assert!(pal
+            .filter_for_browser("replace-10k.example", &browser, PALETTE_MAX_ITEMS)
+            .iter()
+            .any(|i| i.badge == "Geçmiş"));
+
+        // merge_library yardımcısının doğrudan çağrısında da yinelenenler elenir.
+        let mut t = ProfileData::default();
+        let mut s = ProfileData::default();
+        s.bookmarks.push(Bookmark { title: "A".into(), url: "https://a.example/".into(), created_at: 1 });
+        s.bookmarks.push(Bookmark { title: "A2".into(), url: "https://a.example/".into(), created_at: 2 });
+        s.history.push(HistoryEntry { title: "H".into(), url: "https://h.example/".into(), visited_at: 10 });
+        s.history.push(HistoryEntry { title: "Hdup".into(), url: "https://h.example/".into(), visited_at: 10 });
+        s.history.push(HistoryEntry { title: "Hdiff".into(), url: "https://h.example/".into(), visited_at: 11 });
+        assert_eq!(Browser::merge_library(&mut t, &s), 3);
+        assert_eq!(t.bookmarks.len(), 1);
+        assert_eq!(t.history.len(), 2);
+    }
+
+    #[test]
+    fn public_persist_session_writes_same_length_direct_edit_without_flush_or_drop() {
+        let g = TempProfileGuard::new("public_persist_no_flush");
+        let mut browser = g.browser();
+        assert!(!browser.ui_managed_fast_persist);
+        browser.new_tab("https://public.example/");
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Eski".to_string(),
+            url: "https://bm.example/".to_string(),
+            created_at: 1,
+        });
+        browser.persist_session();
+        browser.profile.flush().unwrap();
+
+        // Eşit uzunlukta doğrudan düzenleme sonrası YALNIZ public persist_session() çağrılır.
+        browser.profile.data.bookmarks[0].title = "Yeni".to_string();
+        browser.persist_session();
+        assert!(!browser.profile.writer_state().cache.lock().unwrap().unverified_fast_save);
+
+        let expected = serde_json::to_string_pretty(&browser.profile.data).unwrap();
+        let started = std::time::Instant::now();
+        let mut matched = false;
+        while started.elapsed() < std::time::Duration::from_secs(5) {
+            if std::fs::read_to_string(&g.path).ok().as_deref() == Some(expected.as_str()) {
+                matched = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            matched,
+            "public persist_session() flush/drop olmadan eşit uzunlukta değişikliği diske yazmalı"
+        );
+    }
+
+    #[test]
+    fn sync_save_overrides_pending_deferred_title_without_stale_overwrite() {
+        let g = TempProfileGuard::new("save_overrides_deferred");
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("https://prio.example/");
+        browser.persist_session();
+        browser.profile.flush().unwrap();
+
+        // Uzun debounce'lu ertelenmiş başlık kuyruğa alınır.
+        browser.update_tab_title(tab_id, "Eski Ertelenmiş Başlık");
+        // Ardından senkron save() hem yeni veri hem güncel başlık yazar; eski ertelenmiş iş ezilmelidir.
+        browser.profile.data.bookmarks.push(Bookmark {
+            title: "Senkron BM".to_string(),
+            url: "https://sync-bm.example/".to_string(),
+            created_at: 42,
+        });
+        browser.tab_mut(tab_id).unwrap().title = "Güncel Senkron Başlık".to_string();
+        browser.profile.data.session_tabs[0].title = "Güncel Senkron Başlık".to_string();
+        browser.profile.save().unwrap();
+
+        assert_eq!(browser.profile.writer_state().writer.pending_counts(), (0, 0, 0));
+        let disk_now = std::fs::read_to_string(&g.path).unwrap();
+        assert_eq!(disk_now, serde_json::to_string_pretty(&browser.profile.data).unwrap());
+        assert!(disk_now.contains("Güncel Senkron Başlık"));
+        assert!(!disk_now.contains("Eski Ertelenmiş Başlık"));
+
+        // Ek flush() ve drop() sonrası da eski ertelenmiş başlık geri dönmemeli.
+        browser.profile.flush().unwrap();
+        drop(browser);
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.bookmarks.len(), 1);
+        assert_eq!(reloaded.data.bookmarks[0].url, "https://sync-bm.example/");
+        assert_eq!(reloaded.data.session_tabs[0].title, "Güncel Senkron Başlık");
+    }
+
+    #[test]
+    fn sync_merge_unordered_10k_noop_preserves_order_and_newer_sorts_chronologically() {
+        let g = TempProfileGuard::new("sync_unordered_10k_noop");
+        let mut browser = g.browser();
+        let original_history: Vec<HistoryEntry> = (0..MAX_HISTORY_ENTRIES)
+            .rev()
+            .map(|i| HistoryEntry {
+                title: format!("Hedef {i}"),
+                url: format!("https://u-{i}.example/"),
+                visited_at: 1_000 + i as u64,
+            })
+            .collect();
+        browser.profile.data.history = original_history.clone();
+        browser.bump_history_rev();
+
+        // 0 ekleme / 0 çıkarma: yalnızca daha eski ve eşit sınır kayıtları gelir.
+        let mut older_source = ProfileData::default();
+        older_source.history = vec![
+            HistoryEntry { title: "Eski A".into(), url: "https://old-a.example/".into(), visited_at: 10 },
+            HistoryEntry { title: "Eski B".into(), url: "https://old-b.example/".into(), visited_at: 20 },
+            HistoryEntry { title: "Sınır Eşit".into(), url: "https://tie.example/".into(), visited_at: 1_000 },
+        ];
+        assert_eq!(
+            browser.snapshot_summary(&older_source),
+            "0 yer imi ve geçmiş kaydı, 0 sekme eklenebilir. 3 kayıt atlanacak."
+        );
+        let hrev0 = browser.history_revision();
+        assert_eq!(
+            browser.apply_snapshot(older_source, false).unwrap(),
+            "0 yer imi ve geçmiş kaydı, 0 sekme eklendi."
+        );
+        assert_eq!(browser.history_revision(), hrev0);
+        assert_eq!(browser.profile.data.history, original_history);
+
+        // Daha yeni sırasız kayıtlar geldiğinde en yeni 10k kronolojik artan sırada korunur.
+        let mut newer_source = ProfileData::default();
+        newer_source.history = vec![
+            HistoryEntry { title: "Eski C".into(), url: "https://old-c.example/".into(), visited_at: 50 },
+            HistoryEntry { title: "Yeni 5".into(), url: "https://n-5.example/".into(), visited_at: 20_005 },
+            HistoryEntry { title: "Yeni 1".into(), url: "https://n-1.example/".into(), visited_at: 20_001 },
+            HistoryEntry { title: "Yeni 3".into(), url: "https://n-3.example/".into(), visited_at: 20_003 },
+        ];
+        assert_eq!(
+            browser.snapshot_summary(&newer_source),
+            "3 yer imi ve geçmiş kaydı, 0 sekme eklenebilir. 1 kayıt atlanacak."
+        );
+        assert_eq!(
+            browser.apply_snapshot(newer_source, false).unwrap(),
+            "3 yer imi ve geçmiş kaydı, 0 sekme eklendi."
+        );
+        assert_eq!(browser.history_revision(), hrev0.wrapping_add(1));
+        assert_eq!(browser.profile.data.history.len(), MAX_HISTORY_ENTRIES);
+        assert!(browser
+            .profile
+            .data
+            .history
+            .windows(2)
+            .all(|w| w[0].visited_at <= w[1].visited_at));
+        assert_eq!(browser.profile.data.history.first().unwrap().url, "https://u-3.example/");
+        assert_eq!(browser.profile.data.history.last().unwrap().url, "https://n-5.example/");
+    }
+
+    #[test]
+    fn empty_and_whitespace_load_callbacks_preserve_tab_globals_and_history() {
+        let g = TempProfileGuard::new("empty_load_callbacks");
+        let mut browser = g.browser();
+        let https_url = "https://active.example/page";
+        let data_url = "data:text/html,<title>Data</title><p>ok</p>";
+        let next_url = "https://next.example/article";
+
+        let https_id = browser.new_tab(https_url);
+        let data_id = browser.new_tab(data_url);
+        browser.finish_tab_load(https_id, https_url);
+        browser.finish_tab_load(data_id, data_url);
+        browser.tab_mut(https_id).unwrap().audible = true;
+        browser.tab_mut(data_id).unwrap().audible = true;
+
+        let history_before = browser.profile.data.history.clone();
+        let https_history_before = browser.tab(https_id).unwrap().history.clone();
+        let data_history_before = browser.tab(data_id).unwrap().history.clone();
+        assert_eq!(browser.profile.data.session_tabs.len(), 2);
+
+        // Aktif sekme https, arka plan sekme data:text/html iken; sonra tersi.
+        for (active_id, active_url, bg_id, bg_url, active_idx, bg_idx, active_hist, bg_hist) in [
+            (
+                https_id,
+                https_url,
+                data_id,
+                data_url,
+                0usize,
+                1usize,
+                &https_history_before,
+                &data_history_before,
+            ),
+            (
+                data_id,
+                data_url,
+                https_id,
+                https_url,
+                1usize,
+                0usize,
+                &data_history_before,
+                &https_history_before,
+            ),
+        ] {
+            browser.switch_to_tab_id(active_id);
+            for bad_url in ["", "   \t\n"] {
+                browser.mark_tab_loading(active_id, bad_url);
+                let active_tab = browser.tab(active_id).unwrap();
+                assert!(active_tab.loading);
+                assert_eq!(active_tab.url, active_url);
+                assert_eq!(&active_tab.history, active_hist);
+                assert_eq!(active_tab.history[active_tab.history_pos], active_url);
+                assert!(active_tab.audible);
+                assert_eq!(browser.current_url, active_url);
+                assert_eq!(browser.url_bar_text, active_url);
+                assert!(browser.loading);
+                assert_eq!(browser.status_message, format!("{} yükleniyor...", active_url));
+                assert_eq!(browser.profile.data.session_tabs[active_idx].url, active_url);
+                assert_eq!(browser.profile.data.history, history_before);
+
+                browser.mark_tab_loading(bg_id, bad_url);
+                let bg_tab = browser.tab(bg_id).unwrap();
+                assert!(bg_tab.loading);
+                assert_eq!(bg_tab.url, bg_url);
+                assert_eq!(&bg_tab.history, bg_hist);
+                assert_eq!(bg_tab.history[bg_tab.history_pos], bg_url);
+                assert!(bg_tab.audible);
+                assert_eq!(browser.current_url, active_url);
+                assert_eq!(browser.url_bar_text, active_url);
+                assert_eq!(browser.profile.data.session_tabs[bg_idx].url, bg_url);
+                assert_eq!(browser.profile.data.history, history_before);
+            }
+
+            for bad_url in ["", "  "] {
+                browser.finish_tab_load(active_id, bad_url);
+                let active_tab = browser.tab(active_id).unwrap();
+                assert!(!active_tab.loading);
+                assert_eq!(active_tab.url, active_url);
+                assert_eq!(&active_tab.history, active_hist);
+                assert_eq!(active_tab.history[active_tab.history_pos], active_url);
+                assert!(active_tab.audible);
+                assert_eq!(browser.current_url, active_url);
+                assert_eq!(browser.url_bar_text, active_url);
+                assert!(!browser.loading);
+                assert_eq!(browser.status_message, "Hazır");
+                assert_eq!(browser.profile.data.session_tabs[active_idx].url, active_url);
+                assert_eq!(browser.profile.data.history, history_before);
+
+                browser.finish_tab_load(bg_id, bad_url);
+                let bg_tab = browser.tab(bg_id).unwrap();
+                assert!(!bg_tab.loading);
+                assert_eq!(bg_tab.url, bg_url);
+                assert_eq!(&bg_tab.history, bg_hist);
+                assert_eq!(bg_tab.history[bg_tab.history_pos], bg_url);
+                assert!(bg_tab.audible);
+                assert_eq!(browser.current_url, active_url);
+                assert_eq!(browser.url_bar_text, active_url);
+                assert_eq!(browser.profile.data.session_tabs[bg_idx].url, bg_url);
+                assert_eq!(browser.profile.data.history, history_before);
+            }
+        }
+
+        // Geçerli URL geldiğinde normal güncelleme ve kalıcılık sürer.
+        browser.switch_to_tab_id(https_id);
+        browser.mark_tab_loading(https_id, next_url);
+        let tab = browser.tab(https_id).unwrap();
+        assert_eq!(tab.url, next_url);
+        assert_eq!(tab.history_pos, 1);
+        assert_eq!(tab.history[1], next_url);
+        assert!(!tab.audible);
+        assert_eq!(browser.current_url, next_url);
+        assert_eq!(browser.url_bar_text, next_url);
+        assert_eq!(browser.status_message, format!("{} yükleniyor...", next_url));
+
+        browser.finish_tab_load(https_id, next_url);
+        assert_eq!(browser.current_url, next_url);
+        assert_eq!(browser.url_bar_text, next_url);
+        assert_eq!(browser.status_message, "Hazır");
+        assert_eq!(browser.profile.data.session_tabs[0].url, next_url);
+        assert_eq!(browser.profile.data.session_tabs[1].url, data_url);
+        assert_eq!(browser.profile.data.history.last().unwrap().url, next_url);
+        browser.profile.flush().unwrap();
+
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.session_tabs[0].url, next_url);
+        assert_eq!(reloaded.data.session_tabs[1].url, data_url);
+        assert_eq!(reloaded.data.history.last().unwrap().url, next_url);
+
+        // Mevcut URL de boşsa bozuk " yükleniyor..." yerine "Yükleniyor..." üretilir.
+        browser.tab_mut(https_id).unwrap().url.clear();
+        browser.current_url.clear();
+        browser.mark_tab_loading(https_id, "   ");
+        assert_eq!(browser.status_message, "Yükleniyor...");
+    }
+
+    #[test]
+    fn restore_session_recovers_empty_url_from_history_pos() {
+        let g = TempProfileGuard::new("restore_empty_url");
+        let mut browser = g.browser();
+        let mut recovered = test_tab(1, "");
+        recovered.history = vec![
+            "https://old.example".to_string(),
+            "https://recovered.example".to_string(),
+        ];
+        recovered.history_pos = 1;
+
+        let mut profile_save = test_tab(2, "   \t");
+        profile_save.history = vec!["about:profile-save".to_string()];
+        profile_save.history_pos = 0;
+
+        let mut blank_history = test_tab(3, "");
+        blank_history.history = vec!["   ".to_string()];
+        blank_history.history_pos = 0;
+
+        browser.profile.data.settings.restore_session = true;
+        browser.profile.data.session_tabs = vec![recovered, profile_save, blank_history];
+        browser.profile.data.active_tab = 0;
+
+        browser.restore_session_or_welcome(None);
+        assert_eq!(browser.tabs.len(), 2);
+        assert_eq!(browser.tabs[0].url, "https://recovered.example");
+        assert_eq!(browser.current_url, "https://recovered.example");
+        assert_eq!(browser.url_bar_text, "https://recovered.example");
+        assert_eq!(browser.tabs[1].url, "");
     }
 }
