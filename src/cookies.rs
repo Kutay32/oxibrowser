@@ -712,9 +712,22 @@ pub fn same_cookie_domain(cookie_domain: &str, domain: &str) -> bool {
 }
 
 pub fn verified_removals(attempted: &[CookieItem], remaining: &[CookieItem]) -> usize {
-    attempted.iter().filter(|old| !remaining.iter().any(|c| {
-        same_cookie_domain(&old.domain, &c.domain) && old.name == c.name && old.path == c.path
-    })).count()
+    fn key(c: &CookieItem) -> (&str, String, &str) {
+        (&c.name, c.domain.trim().to_ascii_lowercase(), &c.path)
+    }
+    // Count each identifiable key at most once. A successful API call alone
+    // does not prove removal, and an absent domain cannot identify a store key.
+    let mut pending: HashSet<_> = attempted.iter()
+        .filter(|c| !c.domain.trim().is_empty())
+        .map(key)
+        .collect();
+    for cookie in remaining {
+        if pending.is_empty() {
+            break;
+        }
+        pending.remove(&key(cookie));
+    }
+    pending.len()
 }
 
 pub fn remove_by_domain(cookies: &mut Vec<CookieItem>, domain: &str) -> usize {
@@ -873,6 +886,12 @@ mod tests {
         let other = cookie("a", "", "sub.site.test", None);
         assert_eq!(verified_removals(&[a,b.clone()], &[b,other]), 1);
         assert!(!same_cookie_domain("sub.site.test", "site.test"));
+        let a = cookie("a", "", "SITE.test", None);
+        let mut different_path = a.clone();
+        different_path.path = "/other".into();
+        let unknown = cookie("missing", "", "", None);
+        assert_eq!(verified_removals(&[a.clone(), a.clone(), unknown], &[different_path]), 1);
+        assert_eq!(verified_removals(&[a], &[cookie("a", "", " site.test ", None)]), 0);
     }
 
     #[test]

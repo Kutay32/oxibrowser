@@ -7336,25 +7336,15 @@ impl BrowserApp {
         let result = (|| {
             let domain = domain.map(|s| crate::cookies::percent_decode_domain(s)
                 .filter(|d| !d.trim().is_empty()).ok_or("Geçersiz cookie alan adı")).transpose()?;
-            let read = || view.cookies().map_err(|_| "Çerez deposu okunamadı. Silme işlemi doğrulanamadı.");
-            let before = read()?;
-            let describe = |c: &wry::cookie::Cookie<'_>| CookieItem {
-                name: c.name().into(), domain: c.domain().unwrap_or_default().into(),
-                path: c.path().unwrap_or("/").into(), value: String::new(), created_at: 0, expires_at: None,
-            };
-            let mut attempted = Vec::new();
-            let mut count = 0;
-            for cookie in &before {
-                if clear || domain.as_ref().is_some_and(|d| crate::cookies::same_cookie_domain(cookie.domain().unwrap_or_default(), d)) {
-                    count += 1;
-                    if view.delete_cookie(cookie).is_ok() { attempted.push(describe(cookie)); }
-                }
-            }
-            let after = if clear || domain.is_some() { read()? } else { before };
-            let remaining: Vec<_> = after.iter().map(describe).collect();
-            let removed = crate::cookies::verified_removals(&attempted, &remaining);
-            let message = if count > removed {
-                format!("{removed} çerez silindi. {} çerez silinemedi veya doğrulanamadı.", count - removed)
+            let (remaining, removed, failed) = verify_cookie_deletions(
+                || view.cookies().ok(),
+                |c| clear || domain.as_ref().is_some_and(|d| {
+                    crate::cookies::same_cookie_domain(c.domain().unwrap_or_default(), d)
+                }),
+                |c| view.delete_cookie(c).is_ok(),
+            )?;
+            let message = if failed > 0 {
+                format!("{removed} çerez silindi. {failed} çerez silinemedi veya doğrulanamadı.")
             } else if clear || domain.is_some() {
                 format!("{removed} çerez silindi.")
             } else { format!("{} çerez WebView deposundan okundu.", remaining.len()) };
@@ -8069,31 +8059,32 @@ impl BrowserApp {
             return 0;
         };
         // Browser kilidi tutulmadan WebView2 çerez yöneticisi sorgulanır (deadlock önleme).
-        let Ok(raw_cookies) = wv.cookies() else {
-            return 0;
-        };
-
-        let (surviving, purged, failed) = apply_cookie_sweep_prepared(
-            raw_cookies,
-            sweep,
-            |c| {
-                (
-                    c.name().to_string(),
-                    c.domain().unwrap_or("").to_string(),
-                    c.path().unwrap_or("/").to_string(),
-                )
-            },
-            |c| wv.delete_cookie(c).map_err(|e| e.to_string()),
+        let result = verify_cookie_deletions(
+            || wv.cookies().ok(),
+            |c| sweep.should_purge(c.name(), c.domain().unwrap_or_default()),
+            |c| wv.delete_cookie(c).is_ok(),
         );
-        if failed > 0 {
-            log::warn!("{} izleyici çerezi silinemedi (sayaç artırılmadı)", failed);
-        }
 
         let mut browser = self.lock_browser();
-        let is_incognito = browser.tab(tab_id).is_none_or(|t| t.incognito);
+        let Some(is_incognito) = browser.tab(tab_id).map(|t| t.incognito) else {
+            return 0;
+        };
         let foreground = browser.active_tab().is_some_and(|t| {
             if is_incognito { t.id == tab_id } else { !t.incognito }
         });
+        let (surviving, purged, failed) = match result {
+            Ok(result) => result,
+            Err(message) => {
+                log::warn!("{message}");
+                if force && foreground {
+                    browser.status_message = message.into();
+                }
+                return 0;
+            }
+        };
+        if failed > 0 {
+            log::warn!("{failed} izleyici çerezinin silinmesi doğrulanamadı.");
+        }
         let saved_status = std::mem::take(&mut browser.status_message);
         if is_incognito {
             browser.private_cookies = crate::cookies::sanitize_cookies(surviving);
@@ -8102,7 +8093,9 @@ impl BrowserApp {
             browser.sync_cookies_from_webview(surviving);
             browser.record_tracker_cookies_purged(purged);
         }
-        browser.status_message = if force && foreground {
+        browser.status_message = if force && foreground && failed > 0 {
+            format!("{purged} izleyici çerezi temizlendi. {failed} silme doğrulanamadı.")
+        } else if force && foreground {
             format!("{purged} izleyici çerezi temizlendi.")
         } else {
             saved_status
@@ -9999,6 +9992,39 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
     }
 }
 
+// Both manual deletion and automatic sweeps must reconcile with the live store.
+// A failed read returns no snapshot, so the caller keeps its last known state.
+fn verify_cookie_deletions(
+    mut read: impl FnMut() -> Option<Vec<wry::cookie::Cookie<'static>>>,
+    mut matches: impl FnMut(&wry::cookie::Cookie<'_>) -> bool,
+    mut delete: impl FnMut(&wry::cookie::Cookie<'_>) -> bool,
+) -> Result<(Vec<CookieItem>, usize, usize), &'static str> {
+    const READ_ERROR: &str = "Çerez deposu okunamadı. Silme işlemi doğrulanamadı.";
+    let describe = |c: &wry::cookie::Cookie<'_>| CookieItem {
+        name: c.name().into(),
+        domain: c.domain().unwrap_or_default().into(),
+        path: c.path().unwrap_or("/").into(),
+        value: String::new(),
+        created_at: 0,
+        expires_at: None,
+    };
+    let before = read().ok_or(READ_ERROR)?;
+    let mut attempted = Vec::new();
+    let mut count = 0;
+    for cookie in &before {
+        if matches(cookie) {
+            count += 1;
+            if delete(cookie) {
+                attempted.push(describe(cookie));
+            }
+        }
+    }
+    let after = if count == 0 { before } else { read().ok_or(READ_ERROR)? };
+    let remaining: Vec<_> = after.iter().map(describe).collect();
+    let removed = crate::cookies::verified_removals(&attempted, &remaining);
+    Ok((remaining, removed, count - removed))
+}
+
 fn apply_cookie_sweep_prepared<T, M, D>(
     raw_cookies: Vec<T>,
     sweep: &mut crate::cookies::PreparedCookieSweep,
@@ -10045,6 +10071,8 @@ where
     (surviving, purged, failed)
 }
 
+/// In-memory sweep for stores where the callback result is authoritative.
+/// WebView deletion requests require a second read via verify_cookie_deletions.
 pub fn apply_cookie_sweep<T, M, D>(
     raw_cookies: Vec<T>,
     site_host: Option<&str>,
@@ -13162,6 +13190,36 @@ mod tests {
         assert!(script.contains("if (!domAudioEnabled || !lastAudible) return;"));
         assert!(script.contains("setInterval(syncMediaAudio, 1500)"));
         assert!(script.contains("clearInterval(audioCheckTimer)"));
+    }
+
+    #[test]
+    fn live_cookie_deletions_reconcile_against_the_second_read() {
+        let cookie = |name| wry::cookie::Cookie::build((name, "private"))
+            .domain("example.test").path("/").build();
+        let mut reads = [
+            vec![cookie("_ga"), cookie("_fbp"), cookie("_gid")],
+            vec![cookie("_ga"), cookie("new")],
+        ].into_iter();
+        let (remaining, removed, failed) = verify_cookie_deletions(
+            || reads.next(),
+            |_| true,
+            |c| c.name() != "_fbp",
+        ).unwrap();
+        // _ga survived a successful call, _fbp disappeared despite an error.
+        assert_eq!((removed, failed), (1, 2));
+        assert_eq!(remaining.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["_ga", "new"]);
+        assert!(remaining.iter().all(|c| c.value.is_empty()));
+    }
+
+    #[test]
+    fn live_cookie_deletions_require_readback_only_after_a_request() {
+        let mut initial = Some(vec![wry::cookie::Cookie::new("_ga", "")]);
+        assert!(verify_cookie_deletions(|| initial.take(), |_| true, |_| true).is_err());
+        let mut initial = Some(vec![wry::cookie::Cookie::new("session", "")]);
+        let (remaining, removed, failed) = verify_cookie_deletions(
+            || initial.take(), |_| false, |_| panic!("unexpected delete"),
+        ).unwrap();
+        assert_eq!((remaining.len(), removed, failed), (1, 0, 0));
     }
 
     #[test]

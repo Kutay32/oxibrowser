@@ -541,9 +541,13 @@ impl AsyncProfileWriter {
         let worker_queue = Arc::clone(&queue);
         let last_error = Arc::new(Mutex::new(None));
         let err_slot = last_error.clone();
+        #[cfg(test)]
+        let probe = crate::flush_bench::current();
         let handle = thread::Builder::new()
             .name("oxibrowser-io".to_string())
             .spawn(move || {
+                #[cfg(test)]
+                crate::flush_bench::attach(probe);
                 writer_loop(worker_queue, err_slot, |bytes| {
                     write_atomic_with_retry(&path, bytes)
                 })
@@ -639,7 +643,14 @@ fn commit_write(
 ) -> Result<(), String> {
     let bytes = match latest {
         WriteInput::Ready(result) => result,
-        WriteInput::Lazy(serialize) => serialize(),
+        WriteInput::Lazy(serialize) => {
+            #[cfg(test)]
+            let start = std::time::Instant::now();
+            let result = serialize();
+            #[cfg(test)]
+            crate::flush_bench::record(start, |s, t| s.serialize += t);
+            result
+        }
     };
     let res = bytes.and_then(|bytes| write(&bytes));
     match &res {

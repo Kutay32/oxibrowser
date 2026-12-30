@@ -15,6 +15,8 @@ pub mod extension_compat;
 pub mod extensions;
 pub mod favicon_cache;
 pub mod find_bar;
+#[cfg(test)]
+mod flush_bench;
 pub mod html;
 pub mod hw_accel;
 pub mod icons;
