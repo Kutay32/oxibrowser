@@ -152,6 +152,46 @@ const WEBVIEW_RECOVERY_WINDOW: std::time::Duration = std::time::Duration::from_s
 const WEBVIEW_RECOVERY_DELAYS_MS: [u64; 3] = [250, 600, 1200];
 const WEBVIEW_RECOVERY_EXHAUSTED_MSG: &str =
     "WebView2 tarayıcı işlemi sürekli kapandı; otomatik kurtarma durduruldu. Yenile (F5) veya sekme değiştirerek yeniden deneyebilirsiniz.";
+const WEBVIEW_RECOVERY_EXHAUSTED_RTSS_HINT: &str =
+    " Bu işlemde RTSS kanca modülü yüklü görünüyor (neden olduğu kesin değildir); RivaTuner Statistics Server (RTSS) / overlay uygulamasını kapatıp veya devre dışı bırakıp tekrar deneyebilirsiniz.";
+
+#[cfg(windows)]
+fn is_rtss_hook_loaded_in_host() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(module_name: *const u16) -> *mut core::ffi::c_void;
+    }
+    const RTSS_HOOKS64: &[u16] = &[
+        b'R' as u16, b'T' as u16, b'S' as u16, b'S' as u16,
+        b'H' as u16, b'o' as u16, b'o' as u16, b'k' as u16,
+        b's' as u16, b'6' as u16, b'4' as u16, b'.' as u16,
+        b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    const RTSS_HOOKS: &[u16] = &[
+        b'R' as u16, b'T' as u16, b'S' as u16, b'S' as u16,
+        b'H' as u16, b'o' as u16, b'o' as u16, b'k' as u16,
+        b's' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
+        b'l' as u16, 0,
+    ];
+    // Read-only lookup inside the current host process only; does not load DLLs or inspect other processes.
+    unsafe {
+        !GetModuleHandleW(RTSS_HOOKS64.as_ptr()).is_null()
+            || !GetModuleHandleW(RTSS_HOOKS.as_ptr()).is_null()
+    }
+}
+
+#[cfg(not(windows))]
+fn is_rtss_hook_loaded_in_host() -> bool {
+    false
+}
+
+fn webview_recovery_exhausted_message(rtss_hook_loaded: bool) -> String {
+    if rtss_hook_loaded {
+        format!("{WEBVIEW_RECOVERY_EXHAUSTED_MSG}{WEBVIEW_RECOVERY_EXHAUSTED_RTSS_HINT}")
+    } else {
+        WEBVIEW_RECOVERY_EXHAUSTED_MSG.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WebViewMeta {
@@ -6330,7 +6370,9 @@ impl BrowserApp {
                     let mut browser = self.lock_browser();
                     browser.status_message = match decision {
                         RecoveryDecision::Suppressed => return,
-                        RecoveryDecision::Exhausted => WEBVIEW_RECOVERY_EXHAUSTED_MSG.to_string(),
+                        RecoveryDecision::Exhausted => {
+                            webview_recovery_exhausted_message(is_rtss_hook_loaded_in_host())
+                        }
                         RecoveryDecision::Scheduled(_) => {
                             format!("WebView oluşturulamadı: {}", err)
                         }
@@ -6603,21 +6645,29 @@ impl BrowserApp {
         let affected_non_incognito = affected
             .iter()
             .any(|id| self.webview_meta.get(id).is_some_and(|m| !m.incognito));
+        let rtss_hook_loaded = is_rtss_hook_loaded_in_host();
+        if rtss_hook_loaded {
+            log::warn!(
+                "webview_browser_process_exited: host process has RTSSHooks64.dll/RTSSHooks.dll loaded (correlational only, not proof of root cause); tab={tab_id} env_gen={env_generation} affected_count={}",
+                affected.len()
+            );
+        }
         let affected_set: HashSet<u32> = affected.iter().copied().collect();
         for id in &affected {
             if let Some(webview) = self.remove_and_unregister_webview(*id) {
                 drop(webview);
             }
-            self.webview_states.remove(id);
-            self.tab_last_active.remove(id);
-            self.last_autofill_keys.remove(id);
         }
-        if let Ok(mut q) = self.pending_media_audio.lock() {
-            q.retain(|&(id, _, _)| !affected_set.contains(&id));
-        }
-        if let Ok(mut q) = self.pending_audio_resync.lock() {
-            q.retain(|id| !affected_set.contains(id));
-        }
+        clear_tabs_runtime_state(
+            &affected_set,
+            &mut self.webview_states,
+            &mut self.tab_last_active,
+            &mut self.last_autofill_keys,
+            &self.pending_media_audio,
+            &self.pending_audio_resync,
+            &self.pending_cookie_sweeps,
+            &self.pending_favicon_requests,
+        );
         #[cfg(windows)]
         if should_reset_extension_ui_after_exit(
             self.extension_ui.initialized,
@@ -6650,7 +6700,9 @@ impl BrowserApp {
             browser.sleeping_tab_count = browser.tabs.len().saturating_sub(live_count);
             browser.status_message = match decision {
                 RecoveryDecision::Suppressed => return,
-                RecoveryDecision::Exhausted => WEBVIEW_RECOVERY_EXHAUSTED_MSG.to_string(),
+                RecoveryDecision::Exhausted => {
+                    webview_recovery_exhausted_message(rtss_hook_loaded)
+                }
                 RecoveryDecision::Scheduled(_) => {
                     "WebView2 tarayıcı işlemi kapandı; yeniden başlatılıyor...".to_string()
                 }
@@ -10784,6 +10836,39 @@ fn clear_tab_runtime_state(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn clear_tabs_runtime_state(
+    tab_ids: &HashSet<u32>,
+    webview_states: &mut HashMap<u32, WebViewAppliedState>,
+    tab_last_active: &mut HashMap<u32, Instant>,
+    last_autofill_keys: &mut HashMap<u32, String>,
+    pending_media_audio: &Arc<Mutex<Vec<(u32, bool, bool)>>>,
+    pending_audio_resync: &Arc<Mutex<HashSet<u32>>>,
+    pending_cookie_sweeps: &Arc<Mutex<HashSet<u32>>>,
+    pending_favicon_requests: &Arc<Mutex<Vec<(u32, String, String)>>>,
+) {
+    if tab_ids.is_empty() {
+        return;
+    }
+    for id in tab_ids {
+        webview_states.remove(id);
+        tab_last_active.remove(id);
+        last_autofill_keys.remove(id);
+    }
+    if let Ok(mut q) = pending_media_audio.lock() {
+        q.retain(|&(id, _, _)| !tab_ids.contains(&id));
+    }
+    if let Ok(mut q) = pending_audio_resync.lock() {
+        q.retain(|id| !tab_ids.contains(id));
+    }
+    if let Ok(mut q) = pending_cookie_sweeps.lock() {
+        q.retain(|id| !tab_ids.contains(id));
+    }
+    if let Ok(mut q) = pending_favicon_requests.lock() {
+        q.retain(|(id, _, _)| !tab_ids.contains(id));
+    }
+}
+
 /// Tek bir süpürme turunda ortak normal çerez deposunu en fazla bir kez seçer;
 /// global ayar değişimi ile tek profil isteklerini ayırır ve gizli sekmeleri birleştirmez.
 fn plan_cookie_sweep_targets(
@@ -13653,6 +13738,103 @@ mod tests {
         assert_eq!(*pending_cookie_sweeps.lock().unwrap(), [2u32].into_iter().collect());
         assert_eq!(pending_favicon_requests.lock().unwrap().len(), 1);
         assert_eq!(pending_favicon_requests.lock().unwrap()[0].0, 2);
+    }
+
+    #[test]
+    fn clear_tabs_runtime_state_batches_affected_tabs_and_preserves_unrelated_tabs() {
+        let mut webview_states = HashMap::new();
+        let mut tab_last_active = HashMap::new();
+        let mut last_autofill_keys = HashMap::new();
+        let now = Instant::now();
+        for id in [1_u32, 2, 3, 4] {
+            webview_states.insert(id, WebViewAppliedState::default());
+            tab_last_active.insert(id, now);
+            last_autofill_keys.insert(id, format!("k{id}"));
+        }
+        let pending_media_audio = Arc::new(Mutex::new(vec![
+            (1, true, false),
+            (1, false, true),
+            (2, true, true),
+            (3, false, false),
+            (4, true, false),
+        ]));
+        let pending_audio_resync = Arc::new(Mutex::new([1_u32, 2, 3, 4].into_iter().collect()));
+        let pending_cookie_sweeps = Arc::new(Mutex::new([1_u32, 2, 3, 4].into_iter().collect()));
+        let pending_favicon_requests = Arc::new(Mutex::new(vec![
+            (1, "https://a.example".to_string(), "https://a.example/favicon.ico".to_string()),
+            (2, "https://b.example".to_string(), "https://b.example/favicon.ico".to_string()),
+            (3, "https://c.example".to_string(), "https://c.example/favicon.ico".to_string()),
+            (3, "https://c.example/2".to_string(), "https://c.example/icon2.png".to_string()),
+            (4, "https://d.example".to_string(), "https://d.example/favicon.ico".to_string()),
+        ]));
+
+        let empty = HashSet::new();
+        clear_tabs_runtime_state(
+            &empty,
+            &mut webview_states,
+            &mut tab_last_active,
+            &mut last_autofill_keys,
+            &pending_media_audio,
+            &pending_audio_resync,
+            &pending_cookie_sweeps,
+            &pending_favicon_requests,
+        );
+        assert_eq!(webview_states.len(), 4);
+        assert_eq!(pending_cookie_sweeps.lock().unwrap().len(), 4);
+        assert_eq!(pending_favicon_requests.lock().unwrap().len(), 5);
+
+        let affected: HashSet<u32> = [1_u32, 3].into_iter().collect();
+        clear_tabs_runtime_state(
+            &affected,
+            &mut webview_states,
+            &mut tab_last_active,
+            &mut last_autofill_keys,
+            &pending_media_audio,
+            &pending_audio_resync,
+            &pending_cookie_sweeps,
+            &pending_favicon_requests,
+        );
+
+        let mut remaining_state_ids: Vec<u32> = webview_states.keys().copied().collect();
+        remaining_state_ids.sort_unstable();
+        assert_eq!(remaining_state_ids, vec![2, 4]);
+        let mut remaining_active_ids: Vec<u32> = tab_last_active.keys().copied().collect();
+        remaining_active_ids.sort_unstable();
+        assert_eq!(remaining_active_ids, vec![2, 4]);
+        let mut remaining_autofill_ids: Vec<u32> = last_autofill_keys.keys().copied().collect();
+        remaining_autofill_ids.sort_unstable();
+        assert_eq!(remaining_autofill_ids, vec![2, 4]);
+        assert_eq!(
+            *pending_media_audio.lock().unwrap(),
+            vec![(2, true, true), (4, true, false)]
+        );
+        assert_eq!(
+            *pending_audio_resync.lock().unwrap(),
+            [2_u32, 4].into_iter().collect::<HashSet<u32>>()
+        );
+        assert_eq!(
+            *pending_cookie_sweeps.lock().unwrap(),
+            [2_u32, 4].into_iter().collect::<HashSet<u32>>()
+        );
+        let remaining_fav_ids: Vec<u32> = pending_favicon_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect();
+        assert_eq!(remaining_fav_ids, vec![2, 4]);
+    }
+
+    #[test]
+    fn webview_recovery_exhausted_message_only_adds_rtss_hint_when_loaded() {
+        let normal = webview_recovery_exhausted_message(false);
+        assert_eq!(normal, WEBVIEW_RECOVERY_EXHAUSTED_MSG);
+        assert!(!normal.contains("RTSS"));
+
+        let with_rtss = webview_recovery_exhausted_message(true);
+        assert!(with_rtss.starts_with(WEBVIEW_RECOVERY_EXHAUSTED_MSG));
+        assert!(with_rtss.contains("RTSS"));
+        assert!(with_rtss.contains("kesin değildir"));
     }
 
     #[test]
