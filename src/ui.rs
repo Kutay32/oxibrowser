@@ -131,6 +131,298 @@ enum ZoomChange {
     Reset,
 }
 
+#[derive(Debug)]
+enum AppEvent {
+    A11y(accesskit::ActionRequest),
+    InstanceMailbox,
+    WebViewBrowserProcessExited {
+        tab_id: u32,
+        instance_id: u64,
+        env_generation: u64,
+        browser_process_id: Option<u32>,
+    },
+}
+
+const WEBVIEW_RECOVERY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+const WEBVIEW_RECOVERY_DELAYS_MS: [u64; 3] = [250, 600, 1200];
+const WEBVIEW_RECOVERY_EXHAUSTED_MSG: &str =
+    "WebView2 tarayıcı işlemi sürekli kapandı; otomatik kurtarma durduruldu. Yenile (F5) veya sekme değiştirerek yeniden deneyebilirsiniz.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WebViewMeta {
+    instance_id: u64,
+    env_generation: u64,
+    browser_process_id: Option<u32>,
+    incognito: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebViewRecoveryPhase {
+    Idle,
+    PausedUntil(Instant),
+    Recovering,
+    Exhausted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryDecision {
+    Scheduled(std::time::Duration),
+    Exhausted,
+}
+
+#[derive(Debug, Clone)]
+struct WebViewRecoveryState {
+    phase: WebViewRecoveryPhase,
+    attempt_timestamps: Vec<Instant>,
+    awaiting_recovery_ids: HashSet<u32>,
+}
+
+impl Default for WebViewRecoveryState {
+    fn default() -> Self {
+        Self {
+            phase: WebViewRecoveryPhase::Idle,
+            attempt_timestamps: Vec::new(),
+            awaiting_recovery_ids: HashSet::new(),
+        }
+    }
+}
+
+impl WebViewRecoveryState {
+    fn prune_window(&mut self, now: Instant) {
+        self.attempt_timestamps
+            .retain(|ts| now.saturating_duration_since(*ts) < WEBVIEW_RECOVERY_WINDOW);
+    }
+
+    fn schedule_attempt(&mut self, now: Instant) -> RecoveryDecision {
+        self.prune_window(now);
+        let used = self.attempt_timestamps.len();
+        if used >= WEBVIEW_RECOVERY_DELAYS_MS.len() {
+            self.phase = WebViewRecoveryPhase::Exhausted;
+            return RecoveryDecision::Exhausted;
+        }
+        let delay = std::time::Duration::from_millis(WEBVIEW_RECOVERY_DELAYS_MS[used]);
+        self.attempt_timestamps.push(now);
+        let due = now.checked_add(delay).unwrap_or(now);
+        self.phase = WebViewRecoveryPhase::PausedUntil(due);
+        RecoveryDecision::Scheduled(delay)
+    }
+
+    fn on_browser_process_exited(&mut self, now: Instant, affected_ids: &[u32]) -> RecoveryDecision {
+        self.awaiting_recovery_ids.extend(affected_ids.iter().copied());
+        self.schedule_attempt(now)
+    }
+
+    fn on_recovery_create_failed(&mut self, now: Instant) -> RecoveryDecision {
+        self.schedule_attempt(now)
+    }
+
+    fn can_create_webviews(&self) -> bool {
+        matches!(
+            self.phase,
+            WebViewRecoveryPhase::Idle | WebViewRecoveryPhase::Recovering
+        )
+    }
+
+    fn is_recovering(&self) -> bool {
+        self.phase == WebViewRecoveryPhase::Recovering
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.phase == WebViewRecoveryPhase::Exhausted
+    }
+
+    fn is_paused_or_exhausted(&self) -> bool {
+        matches!(
+            self.phase,
+            WebViewRecoveryPhase::PausedUntil(_) | WebViewRecoveryPhase::Exhausted
+        )
+    }
+
+    fn next_wait(&self, now: Instant) -> Option<std::time::Duration> {
+        match self.phase {
+            WebViewRecoveryPhase::PausedUntil(due) => Some(due.saturating_duration_since(now)),
+            WebViewRecoveryPhase::Idle
+            | WebViewRecoveryPhase::Recovering
+            | WebViewRecoveryPhase::Exhausted => None,
+        }
+    }
+
+    fn poll_due(&mut self, now: Instant) -> bool {
+        match self.phase {
+            WebViewRecoveryPhase::PausedUntil(due) if now >= due => {
+                self.phase = WebViewRecoveryPhase::Recovering;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn mark_tab_recovered(&mut self, tab_id: u32) -> bool {
+        self.is_recovering() && self.awaiting_recovery_ids.remove(&tab_id)
+    }
+
+    fn finish_recovery_sync(&mut self) {
+        if self.phase == WebViewRecoveryPhase::Recovering {
+            self.phase = WebViewRecoveryPhase::Idle;
+            self.awaiting_recovery_ids.clear();
+        }
+    }
+
+    fn request_manual_retry(&mut self) -> bool {
+        match self.phase {
+            WebViewRecoveryPhase::Exhausted => {
+                self.attempt_timestamps.clear();
+                self.phase = if self.awaiting_recovery_ids.is_empty() {
+                    WebViewRecoveryPhase::Idle
+                } else {
+                    WebViewRecoveryPhase::Recovering
+                };
+                true
+            }
+            WebViewRecoveryPhase::PausedUntil(_) => {
+                self.phase = if self.awaiting_recovery_ids.is_empty() {
+                    WebViewRecoveryPhase::Idle
+                } else {
+                    WebViewRecoveryPhase::Recovering
+                };
+                true
+            }
+            WebViewRecoveryPhase::Idle | WebViewRecoveryPhase::Recovering => false,
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.phase = WebViewRecoveryPhase::Idle;
+        self.awaiting_recovery_ids.clear();
+    }
+}
+
+fn validate_browser_process_exit_event(
+    shutting_down: bool,
+    webview_meta: &HashMap<u32, WebViewMeta>,
+    tab_id: u32,
+    instance_id: u64,
+    env_generation: u64,
+) -> bool {
+    if shutting_down {
+        return false;
+    }
+    webview_meta.get(&tab_id).is_some_and(|meta| {
+        meta.instance_id == instance_id && meta.env_generation == env_generation
+    })
+}
+
+fn select_affected_webviews(
+    webview_meta: &HashMap<u32, WebViewMeta>,
+    event_env_generation: u64,
+    browser_process_id: Option<u32>,
+) -> Vec<u32> {
+    let mut affected: Vec<u32> = webview_meta
+        .iter()
+        .filter(|(_, meta)| match browser_process_id {
+            Some(dead_pid) => {
+                (meta.browser_process_id == Some(dead_pid)
+                    && meta.env_generation <= event_env_generation)
+                    || (meta.browser_process_id.is_none()
+                        && meta.env_generation == event_env_generation)
+            }
+            None => meta.env_generation == event_env_generation,
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    affected.sort_unstable();
+    affected
+}
+
+fn select_needed_webview_ids(active_id: Option<u32>, split_view: &SplitViewState) -> Vec<u32> {
+    let mut needed_ids = Vec::new();
+    if let Some(aid) = active_id {
+        needed_ids.push(aid);
+    }
+    if split_view.active {
+        if let Some(lid) = split_view.left_tab_id {
+            if !needed_ids.contains(&lid) {
+                needed_ids.push(lid);
+            }
+        }
+        if let Some(rid) = split_view.right_tab_id {
+            if !needed_ids.contains(&rid) {
+                needed_ids.push(rid);
+            }
+        }
+    }
+    needed_ids
+}
+
+#[cfg(any(windows, test))]
+fn is_browser_process_exited_kind(kind: i32) -> bool {
+    #[cfg(windows)]
+    {
+        kind == webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0
+    }
+    #[cfg(not(windows))]
+    {
+        kind == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstanceMailboxMode {
+    Disabled,
+    Watching,
+    PollingFallback,
+}
+
+fn should_drain_instance_mailbox(
+    mode: InstanceMailboxMode,
+    initial_scan_pending: bool,
+    wake_pending: bool,
+    has_more: bool,
+    last_poll: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if mode == InstanceMailboxMode::Disabled {
+        return false;
+    }
+    if initial_scan_pending || wake_pending || has_more {
+        return true;
+    }
+    if mode == InstanceMailboxMode::PollingFallback {
+        return match last_poll {
+            Some(last) => {
+                now.saturating_duration_since(last) >= crate::instance::MAILBOX_POLL_INTERVAL
+            }
+            None => true,
+        };
+    }
+    false
+}
+
+fn compute_instance_mailbox_wait(
+    has_mailbox: bool,
+    mode: InstanceMailboxMode,
+    initial_scan_pending: bool,
+    wake_pending: bool,
+    has_more: bool,
+    last_poll: Option<Instant>,
+    now: Instant,
+) -> Option<std::time::Duration> {
+    if !has_mailbox || mode == InstanceMailboxMode::Disabled {
+        return None;
+    }
+    if initial_scan_pending || wake_pending || has_more {
+        return Some(std::time::Duration::ZERO);
+    }
+    match mode {
+        InstanceMailboxMode::Disabled | InstanceMailboxMode::Watching => None,
+        InstanceMailboxMode::PollingFallback => Some(match last_poll {
+            Some(last) => crate::instance::MAILBOX_POLL_INTERVAL
+                .saturating_sub(now.saturating_duration_since(last)),
+            None => std::time::Duration::ZERO,
+        }),
+    }
+}
+
 /// Browser UI yöneticisi
 pub struct BrowserUI {
     browser: Arc<Mutex<Browser>>,
@@ -138,7 +430,8 @@ pub struct BrowserUI {
 }
 
 impl BrowserUI {
-    pub fn new(browser: Browser) -> Self {
+    pub fn new(mut browser: Browser) -> Self {
+        browser.enable_ui_managed_fast_persist();
         Self {
             browser: Arc::new(Mutex::new(browser)),
             instance_mailbox: None,
@@ -151,7 +444,7 @@ impl BrowserUI {
 
     pub fn run(&mut self) -> Result<(), String> {
         let event_loop =
-            EventLoop::<accesskit::ActionRequest>::with_user_event().build()
+            EventLoop::<AppEvent>::with_user_event().build()
                 .map_err(|e| format!("Event loop oluşturulamadı: {}", e))?;
 
         let (profile_dir, hw_profile, dns_provider, ubol_enabled, cookie_policy, initial_exts) = self
@@ -231,6 +524,11 @@ impl BrowserUI {
         let mut app = BrowserApp {
             ui: self.browser.clone(),
             instance_mailbox: self.instance_mailbox.clone(),
+            instance_watcher: None,
+            instance_fallback_mode: false,
+            instance_initial_scan_pending: false,
+            instance_wake_pending: false,
+            instance_has_more: false,
             last_instance_poll: None,
             page_render_cache: PageRenderCache::default(),
             pixmap: None,
@@ -242,6 +540,11 @@ impl BrowserUI {
             modifiers: winit::keyboard::ModifiersState::empty(),
             webviews: HashMap::new(),
             webview_states: HashMap::new(),
+            webview_meta: HashMap::new(),
+            next_webview_instance_id: 1,
+            env_generation: 0,
+            webview_recovery: WebViewRecoveryState::default(),
+            shutting_down: false,
             last_autofill_keys: HashMap::new(),
             launch_hw_args,
             web_context,
@@ -282,7 +585,7 @@ impl BrowserUI {
             palette_open: false,
             palette_query: String::new(),
             palette_items: Vec::new(),
-            palette_index: None,
+            palette_cache: command_palette::PaletteCache::new(),
             palette_selected: None,
             palette_window: None,
             palette_surface: None,
@@ -292,6 +595,7 @@ impl BrowserUI {
             palette_cursor_pos: PhysicalPosition::new(-1.0, -1.0),
             palette_closed_at: None,
             omnibox_suggestions: Vec::new(),
+            omnibox_cache: omnibox::OmniboxCache::new(),
             omnibox_selected: None,
             hovered_omnibox_row: None,
             hovered_bookmark_url: None,
@@ -383,6 +687,11 @@ impl BrowserUI {
 struct BrowserApp {
     ui: Arc<Mutex<Browser>>,
     instance_mailbox: Option<PathBuf>,
+    instance_watcher: Option<crate::instance::MailboxWatcher>,
+    instance_fallback_mode: bool,
+    instance_initial_scan_pending: bool,
+    instance_wake_pending: bool,
+    instance_has_more: bool,
     last_instance_poll: Option<Instant>,
     page_render_cache: PageRenderCache,
     pixmap: Option<Pixmap>,
@@ -394,6 +703,11 @@ struct BrowserApp {
     modifiers: winit::keyboard::ModifiersState,
     webviews: HashMap<u32, WebView>,
     webview_states: HashMap<u32, WebViewAppliedState>,
+    webview_meta: HashMap<u32, WebViewMeta>,
+    next_webview_instance_id: u64,
+    env_generation: u64,
+    webview_recovery: WebViewRecoveryState,
+    shutting_down: bool,
     last_autofill_keys: HashMap<u32, String>,
     launch_hw_args: String,
     web_context: wry::WebContext,
@@ -435,7 +749,7 @@ struct BrowserApp {
     palette_open: bool,
     palette_query: String,
     palette_items: Vec<CommandItem>,
-    palette_index: Option<command_palette::PaletteIndex>,
+    palette_cache: command_palette::PaletteCache,
     palette_selected: Option<usize>,
     palette_window: Option<Arc<Window>>,
     palette_surface: Option<Surface<Arc<Window>, Arc<Window>>>,
@@ -445,6 +759,7 @@ struct BrowserApp {
     palette_cursor_pos: PhysicalPosition<f64>,
     palette_closed_at: Option<Instant>,
     omnibox_suggestions: Vec<OmniboxSuggestion>,
+    omnibox_cache: omnibox::OmniboxCache,
     omnibox_selected: Option<usize>,
     hovered_omnibox_row: Option<usize>,
     hovered_bookmark_url: Option<String>,
@@ -501,7 +816,7 @@ struct BrowserApp {
     tab_scroll_follow_active: bool,
     last_tab_drag_scroll: Option<Instant>,
     a11y_adapter: Option<accesskit_winit::Adapter>,
-    a11y_proxy: winit::event_loop::EventLoopProxy<accesskit::ActionRequest>,
+    a11y_proxy: winit::event_loop::EventLoopProxy<AppEvent>,
     menu_focused: bool,
     a11y_snapshot: Arc<Mutex<crate::a11y::ChromeA11yState>>,
 }
@@ -520,11 +835,11 @@ impl accesskit::ActivationHandler for OxiA11yActivationHandler {
     }
 }
 
-struct OxiA11yActionHandler(winit::event_loop::EventLoopProxy<accesskit::ActionRequest>);
+struct OxiA11yActionHandler(winit::event_loop::EventLoopProxy<AppEvent>);
 
 impl accesskit::ActionHandler for OxiA11yActionHandler {
     fn do_action(&mut self, request: accesskit::ActionRequest) {
-        let _ = self.0.send_event(request);
+        let _ = self.0.send_event(AppEvent::A11y(request));
     }
 }
 
@@ -755,8 +1070,29 @@ impl ChromeLayerLayout {
     }
 }
 
-impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
-    fn user_event(&mut self, _: &ActiveEventLoop, request: accesskit::ActionRequest) {
+impl ApplicationHandler<AppEvent> for BrowserApp {
+    fn user_event(&mut self, _: &ActiveEventLoop, event: AppEvent) {
+        let request = match event {
+            AppEvent::A11y(request) => request,
+            AppEvent::InstanceMailbox => {
+                self.instance_wake_pending = true;
+                return;
+            }
+            AppEvent::WebViewBrowserProcessExited {
+                tab_id,
+                instance_id,
+                env_generation,
+                browser_process_id,
+            } => {
+                self.handle_webview_browser_process_exited(
+                    tab_id,
+                    instance_id,
+                    env_generation,
+                    browser_process_id,
+                );
+                return;
+            }
+        };
         use crate::a11y::*;
         use accesskit::{Action, ActionData};
         if request.target_tree != accesskit::TreeId::ROOT || self.fullscreen.is_active() { return; }
@@ -857,6 +1193,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
 
         self.window = Some(window.clone());
         self.lock_browser().startup_metrics.record_window_ready();
+        self.start_instance_mailbox_watcher();
 
         let size = window.inner_size();
         self.scale_factor = window.scale_factor();
@@ -2344,6 +2681,8 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             }
         };
         if exit_without_saving {
+            self.shutting_down = true;
+            self.webview_recovery.cancel();
             event_loop.exit();
             return;
         }
@@ -2406,6 +2745,10 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
         self.refresh_autofill_banner();
         self.apply_password_autofill();
         let now = Instant::now();
+        if !self.shutting_down && self.webview_recovery.poll_due(now) {
+            self.sync_webviews();
+            self.request_redraw();
+        }
         let window_drawable = self.window.as_ref().is_some_and(|w| {
             let size = w.inner_size();
             crate::hw_accel::is_window_drawable(w.is_minimized(), size.width, size.height)
@@ -2498,15 +2841,24 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
             self.ubol_install_running,
             !self.cws_installs_in_flight.is_empty(),
         );
-        let instance_wait = self.instance_mailbox.as_ref().map(|_| match self.last_instance_poll {
-            Some(last) => crate::instance::MAILBOX_POLL_INTERVAL
-                .saturating_sub(now.saturating_duration_since(last)),
-            None => std::time::Duration::ZERO,
-        });
+        let instance_wait = compute_instance_mailbox_wait(
+            self.instance_mailbox.is_some(),
+            self.current_instance_mailbox_mode(),
+            self.instance_initial_scan_pending,
+            self.instance_wake_pending,
+            self.instance_has_more,
+            self.last_instance_poll,
+            now,
+        );
         let scheduled_loading_wait = if !window_drawable || should_redraw_now {
             None
         } else {
             loading_frame_wait
+        };
+        let recovery_wait = if self.shutting_down {
+            None
+        } else {
+            self.webview_recovery.next_wait(now)
         };
         match crate::hw_accel::next_wait_deadline(
             now,
@@ -2516,6 +2868,7 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 auto_lock_wait,
                 sleep_wait,
                 scheduled_loading_wait,
+                recovery_wait,
             ],
         ) {
             Some(deadline) => {
@@ -2525,6 +2878,12 @@ impl ApplicationHandler<accesskit::ActionRequest> for BrowserApp {
                 event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
             }
         }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.shutting_down = true;
+        self.webview_recovery.cancel();
+        self.stop_instance_watcher();
     }
 }
 
@@ -2815,10 +3174,56 @@ fn js_mute_tab_script(muted: bool) -> String {
 
 struct CreatedWebView {
     webview: WebView,
+    meta: WebViewMeta,
     #[cfg(windows)]
     native_audio_supported: bool,
     #[cfg(windows)]
     native_mute_supported: bool,
+}
+
+#[cfg(windows)]
+fn query_webview_browser_process_id(webview: &WebView) -> Option<u32> {
+    use wry::WebViewExtWindows;
+
+    let mut pid = 0_u32;
+    unsafe { webview.webview().BrowserProcessId(&mut pid) }
+        .ok()
+        .filter(|_| pid != 0)
+        .map(|_| pid)
+}
+
+#[cfg(windows)]
+fn install_process_failed_handler(
+    webview: &WebView,
+    tab_id: u32,
+    instance_id: u64,
+    env_generation: u64,
+    browser_process_id: Option<u32>,
+    proxy: winit::event_loop::EventLoopProxy<AppEvent>,
+) -> bool {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
+    use webview2_com::ProcessFailedEventHandler;
+    use wry::WebViewExtWindows;
+
+    let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(-1);
+        if unsafe { args.ProcessFailedKind(&mut kind) }.is_ok()
+            && is_browser_process_exited_kind(kind.0)
+        {
+            let _ = proxy.send_event(AppEvent::WebViewBrowserProcessExited {
+                tab_id,
+                instance_id,
+                env_generation,
+                browser_process_id,
+            });
+        }
+        Ok(())
+    }));
+    let mut token = 0_i64;
+    unsafe { webview.webview().add_ProcessFailed(&handler, &mut token) }.is_ok()
 }
 
 #[cfg(windows)]
@@ -3199,10 +3604,12 @@ impl BrowserApp {
     fn request_exit(&mut self, event_loop: &ActiveEventLoop) {
         let result = {
             let mut browser = self.lock_browser();
-            browser.persist_session();
+            browser.persist_session_ui();
             browser.profile.flush()
         };
         if result.is_ok() {
+            self.shutting_down = true;
+            self.webview_recovery.cancel();
             event_loop.exit();
         } else {
             self.show_profile_error();
@@ -3239,26 +3646,115 @@ impl BrowserApp {
         }
     }
 
+    fn current_instance_mailbox_mode(&self) -> InstanceMailboxMode {
+        if self.instance_mailbox.is_none() || self.window.is_none() {
+            InstanceMailboxMode::Disabled
+        } else if self.instance_watcher.is_some() && !self.instance_fallback_mode {
+            InstanceMailboxMode::Watching
+        } else {
+            InstanceMailboxMode::PollingFallback
+        }
+    }
+
+    fn start_instance_mailbox_watcher(&mut self) {
+        let Some(mailbox_dir) = self.instance_mailbox.clone() else {
+            return;
+        };
+        self.stop_instance_watcher();
+        // İzleyici açılmadan hemen önce bırakılan mesajlar kaçırılmasın diye ilk taramayı işaretle.
+        self.instance_initial_scan_pending = true;
+        self.instance_wake_pending = false;
+        self.instance_has_more = false;
+        let proxy = self.a11y_proxy.clone();
+        match crate::instance::MailboxWatcher::start(&mailbox_dir, move || {
+            let _ = proxy.send_event(AppEvent::InstanceMailbox);
+        }) {
+            Ok(watcher) => {
+                self.instance_watcher = Some(watcher);
+                self.instance_fallback_mode = false;
+                self.last_instance_poll = None;
+            }
+            Err(err) => {
+                log::warn!(
+                    "Posta kutusu olay izleyicisi başlatılamadı; yoklama (fallback) moduna geçiliyor: {err}"
+                );
+                self.instance_watcher = None;
+                self.instance_fallback_mode = true;
+                self.last_instance_poll = None;
+                let _ = self.a11y_proxy.send_event(AppEvent::InstanceMailbox);
+            }
+        }
+    }
+
+    fn stop_instance_watcher(&mut self) {
+        if let Some(mut watcher) = self.instance_watcher.take() {
+            watcher.stop();
+        }
+        self.instance_initial_scan_pending = false;
+        self.instance_wake_pending = false;
+        self.instance_has_more = false;
+    }
+
     fn drain_instance_messages(&mut self) {
         let Some(mailbox_dir) = self.instance_mailbox.clone() else {
             return;
         };
-        if let Some(last) = self.last_instance_poll {
-            if last.elapsed() < crate::instance::MAILBOX_POLL_INTERVAL {
-                return;
-            }
+        if self
+            .instance_watcher
+            .as_ref()
+            .is_some_and(crate::instance::MailboxWatcher::has_failed)
+        {
+            log::warn!(
+                "Posta kutusu izleyici hata verdi; yoklama (fallback) moduna geçiliyor."
+            );
+            self.stop_instance_watcher();
+            self.instance_fallback_mode = true;
+            self.last_instance_poll = None;
+            self.instance_wake_pending = true;
         }
-        self.last_instance_poll = Some(Instant::now());
+        let mode = self.current_instance_mailbox_mode();
+        let now_instant = Instant::now();
+        if !should_drain_instance_mailbox(
+            mode,
+            self.instance_initial_scan_pending,
+            self.instance_wake_pending,
+            self.instance_has_more,
+            self.last_instance_poll,
+            now_instant,
+        ) {
+            return;
+        }
+        // Kayıp uyanma olmaması için tarama öncesinde bayrakları temizle.
+        self.instance_initial_scan_pending = false;
+        self.instance_wake_pending = false;
+        if let Some(ref watcher) = self.instance_watcher {
+            watcher.clear_pending();
+        }
+        self.last_instance_poll = Some(now_instant);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let actions = crate::instance::drain_mailbox(&mailbox_dir, now);
-        if actions.is_empty() {
+        let batch = crate::instance::drain_mailbox_batch(&mailbox_dir, now);
+        self.instance_has_more = batch.has_more;
+        if self
+            .instance_watcher
+            .as_ref()
+            .is_some_and(crate::instance::MailboxWatcher::has_failed)
+        {
+            log::warn!(
+                "Posta kutusu izleyici tarama sırasında hata verdi; yoklama (fallback) moduna geçiliyor."
+            );
+            self.stop_instance_watcher();
+            self.instance_fallback_mode = true;
+            self.last_instance_poll = None;
+            self.instance_wake_pending = true;
+        }
+        if batch.actions.is_empty() {
             return;
         }
         let mut should_activate = false;
-        for action in actions {
+        for action in batch.actions {
             match action {
                 crate::instance::InstanceAction::Activate => {
                     should_activate = true;
@@ -3705,7 +4201,7 @@ impl BrowserApp {
     fn save_groups(&mut self) {
         let groups = {
             let mut browser = self.lock_browser();
-            browser.persist_session();
+            browser.persist_session_ui();
             browser.tab_groups.clone()
         };
         self.tab_groups = groups;
@@ -3826,11 +4322,10 @@ impl BrowserApp {
     fn update_omnibox_suggestions(&mut self) {
         let query = self.url_input.text.clone();
         let next = {
-            let browser = self.lock_browser();
-            omnibox::suggest(
+            let browser = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+            self.omnibox_cache.suggest_for_browser(
                 &query,
-                &browser.profile.data.bookmarks,
-                &browser.profile.data.history,
+                &browser,
                 omnibox::OMNIBOX_MAX_ITEMS,
             )
         };
@@ -4090,7 +4585,6 @@ impl BrowserApp {
         self.close_menu_popup(false);
         self.close_omnibox();
         self.palette_query.clear();
-        self.palette_index = None;
         self.refresh_palette_items();
         self.palette_needs_open = true;
     }
@@ -4098,67 +4592,11 @@ impl BrowserApp {
     fn refresh_palette_items(&mut self) {
         let items = {
             let browser = self.ui.lock().unwrap_or_else(|p| p.into_inner());
-            let tabs: Vec<(u32, &str, &str)> = browser
-                .tabs
-                .iter()
-                .map(|t| (t.id, t.title.as_str(), t.url.as_str()))
-                .collect();
-            let mut actions = command_palette::group_commands(
+            self.palette_cache.filter_for_browser(
                 &self.palette_query,
-                browser.tab_groups.groups(),
-                browser.active_tab().and_then(|t| t.group_id),
-            );
-            if actions.len() < PALETTE_MAX_ITEMS {
-                let remaining = PALETTE_MAX_ITEMS - actions.len();
-                if !command_palette::query_needs_history_and_bookmarks(&self.palette_query) {
-                    actions.extend(command_palette::filter_quick_and_tabs(
-                        &self.palette_query,
-                        &tabs,
-                        remaining,
-                    ));
-                } else {
-                    let bookmarks = &browser.profile.data.bookmarks;
-                    let history = &browser.profile.data.history;
-                    let hist_len = history.len().min(100);
-                    let bm_at = |i: usize| (bookmarks[i].title.as_str(), bookmarks[i].url.as_str());
-                    let hist_at = |i: usize| {
-                        let h = &history[history.len() - 1 - i];
-                        (h.title.as_str(), h.url.as_str())
-                    };
-                    let needs_rebuild = !self.palette_index.as_ref().is_some_and(|idx| {
-                        idx.is_valid_for(bookmarks.len(), &bm_at, hist_len, &hist_at)
-                    });
-                    if needs_rebuild {
-                        self.palette_index = Some(command_palette::PaletteIndex::build(
-                            bookmarks.len(),
-                            &bm_at,
-                            hist_len,
-                            &hist_at,
-                        ));
-                    }
-                    if let Some(ref idx) = self.palette_index {
-                        actions.extend(idx.filter(
-                            &self.palette_query,
-                            &tabs,
-                            &bm_at,
-                            &hist_at,
-                            remaining,
-                        ));
-                    }
-                }
-            }
-            let active_pinned = browser.active_tab().is_some_and(|t| t.pinned);
-            for item in &mut actions {
-                if item.action == CommandAction::TogglePinActiveTab {
-                    item.title = if active_pinned {
-                        "Sabitlemeyi kaldır".to_string()
-                    } else {
-                        "Sekmeyi sabitle".to_string()
-                    };
-                }
-            }
-            actions.truncate(PALETTE_MAX_ITEMS);
-            actions
+                &browser,
+                PALETTE_MAX_ITEMS,
+            )
         };
         self.palette_selected = (!items.is_empty()).then_some(0);
         self.palette_items = items;
@@ -4179,7 +4617,6 @@ impl BrowserApp {
         self.palette_window = None;
         self.palette_query.clear();
         self.palette_items.clear();
-        self.palette_index = None;
         self.palette_selected = None;
         if was_open && record_timestamp {
             self.palette_closed_at = Some(Instant::now());
@@ -5130,6 +5567,7 @@ impl BrowserApp {
 
         self.webviews.retain(|id, _| open_ids.contains(id));
         let tab_removed = self.webviews.len() < prev_webview_count;
+        self.webview_meta.retain(|id, _| open_ids.contains(id));
         self.webview_states.retain(|id, _| open_ids.contains(id));
         self.tab_last_active.retain(|id, _| open_ids.contains(id));
 
@@ -5152,45 +5590,82 @@ impl BrowserApp {
             self.apply_fullscreen_window(false, restore_max);
         }
 
-        let mut needed_ids = Vec::new();
-        if let Some(aid) = active_id {
-            needed_ids.push(aid);
-        }
-        if self.split_view.active {
-            if let Some(lid) = self.split_view.left_tab_id {
-                if !needed_ids.contains(&lid) {
-                    needed_ids.push(lid);
-                }
-            }
-            if let Some(rid) = self.split_view.right_tab_id {
-                if !needed_ids.contains(&rid) {
-                    needed_ids.push(rid);
-                }
-            }
-        }
+        let needed_ids = select_needed_webview_ids(active_id, &self.split_view);
 
         let now = Instant::now();
-        for id in needed_ids {
-            if !self.webviews.contains_key(&id) {
-                self.webview_states.remove(&id);
-                match self.create_webview_for_tab(&window, id) {
-                    Ok(created) => {
-                        self.lock_browser().startup_metrics.record_first_webview();
-                        self.webviews.insert(id, created.webview);
-                        log::debug!(target: "oxibrowser_bench", "view-created id={id}");
-                        let mut state = WebViewAppliedState::default();
-                        #[cfg(windows)]
-                        {
-                            state.native_audio_supported = created.native_audio_supported;
-                            state.native_mute_supported = created.native_mute_supported;
+        let is_recovering = self.webview_recovery.is_recovering();
+        let mut recovery_create_error: Option<String> = None;
+        if self.webview_recovery.can_create_webviews() {
+            for id in needed_ids {
+                if !self.webviews.contains_key(&id) {
+                    self.webview_states.remove(&id);
+                    match self.create_webview_for_tab(&window, id) {
+                        Ok(created) => {
+                            self.lock_browser().startup_metrics.record_first_webview();
+                            self.webviews.insert(id, created.webview);
+                            self.webview_meta.insert(id, created.meta);
+                            log::debug!(target: "oxibrowser_bench", "view-created id={id}");
+                            if self.webview_recovery.mark_tab_recovered(id) {
+                                log::debug!(target: "oxibrowser_bench", "view-recovered id={id}");
+                            }
+                            let mut state = WebViewAppliedState::default();
+                            #[cfg(windows)]
+                            {
+                                state.native_audio_supported = created.native_audio_supported;
+                                state.native_mute_supported = created.native_mute_supported;
+                            }
+                            self.webview_states.insert(id, state);
+                            self.tab_last_active.insert(id, now);
+                            created_any = true;
                         }
-                        self.webview_states.insert(id, state);
-                        self.tab_last_active.insert(id, now);
-                        created_any = true;
+                        Err(err) => {
+                            if is_recovering {
+                                log::warn!(
+                                    "recovery_create_error tab={id} env_gen={} err={err:?}",
+                                    self.env_generation
+                                );
+                                recovery_create_error = Some(err);
+                                break;
+                            }
+                            log::warn!(
+                                "webview_create_error tab={id} env_gen={} err={err:?}",
+                                self.env_generation
+                            );
+                            let mut browser = self.lock_browser();
+                            browser.status_message = format!("WebView oluşturulamadı: {}", err);
+                        }
                     }
-                    Err(err) => {
-                        let mut browser = self.lock_browser();
-                        browser.status_message = format!("WebView oluşturulamadı: {}", err);
+                }
+            }
+            if is_recovering {
+                if let Some(err) = recovery_create_error {
+                    let decision = self.webview_recovery.on_recovery_create_failed(now);
+                    match decision {
+                        RecoveryDecision::Exhausted => {
+                            log::warn!(
+                                "recovery_exhausted env_gen={} err={err:?}",
+                                self.env_generation
+                            );
+                        }
+                        RecoveryDecision::Scheduled(delay) => {
+                            log::warn!(
+                                "recovery_scheduled delay_ms={} env_gen={} err={err:?}",
+                                delay.as_millis(),
+                                self.env_generation
+                            );
+                        }
+                    }
+                    let mut browser = self.lock_browser();
+                    browser.status_message = match decision {
+                        RecoveryDecision::Exhausted => WEBVIEW_RECOVERY_EXHAUSTED_MSG.to_string(),
+                        RecoveryDecision::Scheduled(_) => {
+                            format!("WebView oluşturulamadı: {}", err)
+                        }
+                    };
+                } else {
+                    self.webview_recovery.finish_recovery_sync();
+                    if created_any {
+                        self.lock_browser().status_message = "WebView2 kurtarıldı.".to_string();
                     }
                 }
             }
@@ -5394,6 +5869,7 @@ impl BrowserApp {
             let incognito = incognito_ids.contains(&tab_id);
             if let Some(webview) = self.webviews.remove(&tab_id) {
                 log::debug!(target: "oxibrowser_bench", "view-slept id={tab_id}");
+                self.webview_meta.remove(&tab_id);
                 self.webview_states.remove(&tab_id);
                 self.tab_last_active.remove(&tab_id);
                 self.last_autofill_keys.remove(&tab_id);
@@ -5422,6 +5898,88 @@ impl BrowserApp {
             browser.status_message = format!("Memory Saver: {} arka plan sekmesi uyutuldu.", slept);
         }
         slept
+    }
+
+    fn allocate_webview_instance_id(&mut self) -> u64 {
+        let id = self.next_webview_instance_id;
+        self.next_webview_instance_id = self.next_webview_instance_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn handle_webview_browser_process_exited(
+        &mut self,
+        tab_id: u32,
+        instance_id: u64,
+        env_generation: u64,
+        browser_process_id: Option<u32>,
+    ) {
+        if !validate_browser_process_exit_event(
+            self.shutting_down,
+            &self.webview_meta,
+            tab_id,
+            instance_id,
+            env_generation,
+        ) {
+            return;
+        }
+        log::debug!(
+            target: "oxibrowser_bench",
+            "view-process-failed id={tab_id} kind=browser_process_exited"
+        );
+        let affected =
+            select_affected_webviews(&self.webview_meta, env_generation, browser_process_id);
+        let affected_non_incognito = affected
+            .iter()
+            .any(|id| self.webview_meta.get(id).is_some_and(|m| !m.incognito));
+        let affected_set: HashSet<u32> = affected.iter().copied().collect();
+        for id in &affected {
+            if let Some(webview) = self.webviews.remove(id) {
+                drop(webview);
+            }
+            self.webview_meta.remove(id);
+            self.webview_states.remove(id);
+            self.tab_last_active.remove(id);
+            self.last_autofill_keys.remove(id);
+        }
+        if let Ok(mut q) = self.pending_media_audio.lock() {
+            q.retain(|&(id, _, _)| !affected_set.contains(&id));
+        }
+        if let Ok(mut q) = self.pending_audio_resync.lock() {
+            q.retain(|id| !affected_set.contains(id));
+        }
+        #[cfg(windows)]
+        if affected_non_incognito
+            || (self.extension_ui.initialized
+                && !self.webview_meta.values().any(|meta| !meta.incognito))
+        {
+            self.extension_ui.reset_after_browser_process_exit();
+        }
+        #[cfg(not(windows))]
+        let _ = affected_non_incognito;
+
+        self.env_generation = self.env_generation.wrapping_add(1);
+        let decision = self
+            .webview_recovery
+            .on_browser_process_exited(Instant::now(), &affected);
+        if decision == RecoveryDecision::Exhausted {
+            log::warn!(
+                "recovery_exhausted tab={tab_id} env_gen={} affected={affected:?}",
+                self.env_generation
+            );
+        }
+        let live_count = self.webviews.len();
+        {
+            let mut browser = self.lock_browser();
+            browser.live_webview_count = live_count;
+            browser.sleeping_tab_count = browser.tabs.len().saturating_sub(live_count);
+            browser.status_message = match decision {
+                RecoveryDecision::Exhausted => WEBVIEW_RECOVERY_EXHAUSTED_MSG.to_string(),
+                RecoveryDecision::Scheduled(_) => {
+                    "WebView2 tarayıcı işlemi kapandı; yeniden başlatılıyor...".to_string()
+                }
+            };
+        }
+        self.request_redraw();
     }
 
     fn create_webview_for_tab(
@@ -5838,16 +6396,48 @@ impl BrowserApp {
                 .with_browser_extensions_enabled(true);
         }
 
-        let view = builder
-            .build_as_child(window.as_ref())
-            .map_err(|err| err.to_string())?;
+        let view = match builder.build_as_child(window.as_ref()) {
+            Ok(view) => view,
+            Err(err) => {
+                log::warn!(
+                    "build_as_child failed tab={tab_id} env_gen={} err={err:?}",
+                    self.env_generation
+                );
+                return Err(err.to_string());
+            }
+        };
+        let instance_id = self.allocate_webview_instance_id();
+        let env_generation = self.env_generation;
+        #[cfg(windows)]
+        let browser_process_id = query_webview_browser_process_id(&view);
+        #[cfg(not(windows))]
+        let browser_process_id = None;
+        #[cfg(windows)]
+        if !install_process_failed_handler(
+            &view,
+            tab_id,
+            instance_id,
+            env_generation,
+            browser_process_id,
+            self.a11y_proxy.clone(),
+        ) {
+            log::warn!(
+                "install_process_failed_handler failed tab={tab_id} inst={instance_id} env_gen={env_generation}"
+            );
+        }
         #[cfg(windows)]
         if !incognito && !self.extension_ui.initialized {
             self.extension_ui.sync(&view, self.active_extensions_dir.as_deref());
         }
         #[cfg(windows)]
-        crate::site_security::install_permission_handler(&view, Arc::downgrade(&self.ui), incognito)
-            .map_err(|err| format!("WebView2 izin işleyicisi kurulamadı: {err}"))?;
+        if let Err(err) =
+            crate::site_security::install_permission_handler(&view, Arc::downgrade(&self.ui), incognito)
+        {
+            log::warn!(
+                "install_permission_handler failed tab={tab_id} inst={instance_id} env_gen={env_generation} err={err:?}"
+            );
+            return Err(format!("WebView2 izin işleyicisi kurulamadı: {err}"));
+        }
         #[cfg(windows)]
         let (native_audio_supported, native_mute_supported) = install_native_audio_and_mute(
             &view,
@@ -5870,6 +6460,12 @@ impl BrowserApp {
         }
         Ok(CreatedWebView {
             webview: view,
+            meta: WebViewMeta {
+                instance_id,
+                env_generation,
+                browser_process_id,
+                incognito,
+            },
             #[cfg(windows)]
             native_audio_supported,
             #[cfg(windows)]
@@ -5953,7 +6549,7 @@ impl BrowserApp {
             let target = b.finish_cookie_page(result);
             if let Some(prev) = previous.filter(|&p| p != id) {
                 b.switch_to_tab_id(prev);
-                b.persist_session();
+                b.persist_session_ui();
             }
             target
         };
@@ -6031,6 +6627,9 @@ impl BrowserApp {
             self.sync_runtime_extensions();
         }
 
+        if self.webview_recovery.is_paused_or_exhausted() {
+            self.webview_recovery.request_manual_retry();
+        }
         self.sync_webviews();
         if let Some(next_vertical) = vertical_tabs_changed {
             self.sync_vertical_tabs_layout(next_vertical);
@@ -6082,7 +6681,7 @@ impl BrowserApp {
             || normalized_preview.eq_ignore_ascii_case("about:profile-exit-cancel");
         if let Some(prev) = prev_active.filter(|&p| p != tab_id) {
             if browser.switch_to_tab_id(prev) && !is_profile_error_action {
-                browser.persist_session();
+                browser.persist_session_ui();
             }
         }
         let vt_change = (prev_vertical != next_vertical).then_some(next_vertical);
@@ -6120,7 +6719,10 @@ impl BrowserApp {
         {
             let mut browser = self.lock_browser();
             browser.open_new_tab(Some(url));
-            browser.persist_session();
+            browser.persist_session_ui();
+        }
+        if self.webview_recovery.is_exhausted() {
+            self.webview_recovery.request_manual_retry();
         }
         self.sync_webviews();
         self.tab_scroll_follow_active = true;
@@ -6133,7 +6735,10 @@ impl BrowserApp {
         {
             let mut browser = self.lock_browser();
             browser.new_incognito_tab("about:welcome");
-            browser.persist_session();
+            browser.persist_session_ui();
+        }
+        if self.webview_recovery.is_exhausted() {
+            self.webview_recovery.request_manual_retry();
         }
         self.sync_webviews();
         self.tab_scroll_follow_active = true;
@@ -6155,7 +6760,7 @@ impl BrowserApp {
             if did_close {
                 if let Some(id) = other {
                     browser.switch_to_tab_id(id);
-                    browser.persist_session();
+                    browser.persist_session_ui();
                 }
                 browser.autofill.clear_tab(tab_id);
             }
@@ -6166,6 +6771,7 @@ impl BrowserApp {
             return;
         }
         if let Some(webview) = self.webviews.remove(&tab_id) {
+            self.webview_meta.remove(&tab_id);
             if was_incognito {
                 let _ = webview.clear_all_browsing_data();
             }
@@ -6211,6 +6817,9 @@ impl BrowserApp {
             browser.switch_to_tab_index(idx)
         };
         if switched {
+            if self.webview_recovery.is_exhausted() {
+                self.webview_recovery.request_manual_retry();
+            }
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
             self.sidebar_scroll_follow_active = true;
@@ -6235,6 +6844,9 @@ impl BrowserApp {
             browser.switch_to_prev_tab()
         };
         if prev.is_some() {
+            if self.webview_recovery.is_exhausted() {
+                self.webview_recovery.request_manual_retry();
+            }
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
             self.sidebar_scroll_follow_active = true;
@@ -6257,6 +6869,9 @@ impl BrowserApp {
             let mut browser = self.lock_browser();
             browser.switch_to_tab_id(id);
             drop(browser);
+            if self.webview_recovery.is_exhausted() {
+                self.webview_recovery.request_manual_retry();
+            }
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
             self.sidebar_scroll_follow_active = true;
@@ -6268,6 +6883,9 @@ impl BrowserApp {
         let mut browser = self.lock_browser();
         if browser.switch_to_tab_id(tab_id) {
             drop(browser);
+            if self.webview_recovery.is_exhausted() {
+                self.webview_recovery.request_manual_retry();
+            }
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
             self.sidebar_scroll_follow_active = true;
@@ -6438,6 +7056,19 @@ impl BrowserApp {
     }
 
     fn reload_active(&mut self) {
+        let active_id = self.ui.lock().ok().and_then(|b| b.active_tab_id());
+        let active_missing = active_id.is_some_and(|id| !self.webviews.contains_key(&id));
+        if active_missing || self.webview_recovery.is_paused_or_exhausted() {
+            self.webview_recovery.request_manual_retry();
+            self.sync_webviews();
+            if !active_missing {
+                if let Some(webview) = self.active_webview() {
+                    let _ = webview.reload();
+                }
+            }
+            self.request_redraw();
+            return;
+        }
         if let Some(webview) = self.active_webview() {
             let _ = webview.reload();
         }
@@ -12453,5 +13084,479 @@ mod tests {
         assert_eq!(compute_render_blit_rects(w, h, 1.0, false, false, false, false, &[left_wv, right_wv]), full);
         assert_eq!(compute_render_blit_rects(w, h, 1.0, false, true, false, true, &[left_wv, right_wv]), full);
         assert!(compute_render_blit_rects(w, h, 1.0, true, true, false, false, &[left_wv, right_wv]).is_empty());
+    }
+
+    #[test]
+    fn instance_mailbox_idle_scheduling_waits_when_watching_and_polls_on_fallback() {
+        let now = Instant::now();
+        let poll = crate::instance::MAILBOX_POLL_INTERVAL;
+
+        // Sağlıklı watcher ve boş kuyruk -> instance_wait=None -> ControlFlow::Wait.
+        let watching_idle = compute_instance_mailbox_wait(
+            true,
+            InstanceMailboxMode::Watching,
+            false,
+            false,
+            false,
+            Some(now),
+            now,
+        );
+        assert_eq!(watching_idle, None);
+        assert_eq!(
+            crate::hw_accel::next_wait_deadline(now, &[None, watching_idle, None, None, None]),
+            None
+        );
+
+        // İlk tarama, wake_pending veya has_more devamında (Watching modunda bile) anlık uyanma.
+        assert_eq!(
+            compute_instance_mailbox_wait(
+                true,
+                InstanceMailboxMode::Watching,
+                true,
+                false,
+                false,
+                Some(now),
+                now,
+            ),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            compute_instance_mailbox_wait(
+                true,
+                InstanceMailboxMode::Watching,
+                false,
+                true,
+                false,
+                Some(now),
+                now,
+            ),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            compute_instance_mailbox_wait(
+                true,
+                InstanceMailboxMode::Watching,
+                false,
+                false,
+                true,
+                Some(now),
+                now,
+            ),
+            Some(std::time::Duration::ZERO)
+        );
+
+        // Fallback modunda ilk tarama/wake anında, sonra kalan 400ms aralığında bekler.
+        assert_eq!(
+            compute_instance_mailbox_wait(
+                true,
+                InstanceMailboxMode::PollingFallback,
+                false,
+                false,
+                false,
+                None,
+                now,
+            ),
+            Some(std::time::Duration::ZERO)
+        );
+        let elapsed = std::time::Duration::from_millis(120);
+        assert_eq!(
+            compute_instance_mailbox_wait(
+                true,
+                InstanceMailboxMode::PollingFallback,
+                false,
+                true,
+                false,
+                Some(now),
+                now + elapsed,
+            ),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            compute_instance_mailbox_wait(
+                true,
+                InstanceMailboxMode::PollingFallback,
+                false,
+                false,
+                false,
+                Some(now),
+                now + elapsed,
+            ),
+            Some(poll - elapsed)
+        );
+        assert_eq!(
+            compute_instance_mailbox_wait(
+                true,
+                InstanceMailboxMode::PollingFallback,
+                false,
+                false,
+                false,
+                Some(now),
+                now + poll + std::time::Duration::from_millis(10),
+            ),
+            Some(std::time::Duration::ZERO)
+        );
+
+        // Mailbox yok veya Disabled -> None.
+        assert_eq!(
+            compute_instance_mailbox_wait(
+                false,
+                InstanceMailboxMode::PollingFallback,
+                true,
+                true,
+                true,
+                None,
+                now,
+            ),
+            None
+        );
+        assert_eq!(
+            compute_instance_mailbox_wait(
+                true,
+                InstanceMailboxMode::Disabled,
+                true,
+                true,
+                true,
+                None,
+                now,
+            ),
+            None
+        );
+
+        // should_drain_instance_mailbox tüm geçişleri doğru ayırt etmeli.
+        assert!(!should_drain_instance_mailbox(
+            InstanceMailboxMode::Disabled,
+            true,
+            true,
+            true,
+            None,
+            now,
+        ));
+        assert!(!should_drain_instance_mailbox(
+            InstanceMailboxMode::Watching,
+            false,
+            false,
+            false,
+            None,
+            now,
+        ));
+        assert!(should_drain_instance_mailbox(
+            InstanceMailboxMode::Watching,
+            true,
+            false,
+            false,
+            Some(now),
+            now,
+        ));
+        assert!(should_drain_instance_mailbox(
+            InstanceMailboxMode::Watching,
+            false,
+            true,
+            false,
+            Some(now),
+            now,
+        ));
+        assert!(should_drain_instance_mailbox(
+            InstanceMailboxMode::Watching,
+            false,
+            false,
+            true,
+            Some(now),
+            now,
+        ));
+        assert!(should_drain_instance_mailbox(
+            InstanceMailboxMode::PollingFallback,
+            false,
+            false,
+            false,
+            None,
+            now,
+        ));
+        assert!(!should_drain_instance_mailbox(
+            InstanceMailboxMode::PollingFallback,
+            false,
+            false,
+            false,
+            Some(now),
+            now + std::time::Duration::from_millis(100),
+        ));
+        assert!(should_drain_instance_mailbox(
+            InstanceMailboxMode::PollingFallback,
+            false,
+            false,
+            false,
+            Some(now),
+            now + poll,
+        ));
+    }
+
+    #[test]
+    fn browser_process_exit_kind_ignores_other_process_failures() {
+        #[cfg(windows)]
+        {
+            use webview2_com::Microsoft::Web::WebView2::Win32::*;
+            assert!(is_browser_process_exited_kind(
+                COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0
+            ));
+            assert!(!is_browser_process_exited_kind(
+                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0
+            ));
+            assert!(!is_browser_process_exited_kind(
+                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE.0
+            ));
+            assert!(!is_browser_process_exited_kind(
+                COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED.0
+            ));
+            assert!(!is_browser_process_exited_kind(
+                COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED.0
+            ));
+            assert!(!is_browser_process_exited_kind(
+                COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED.0
+            ));
+            assert!(!is_browser_process_exited_kind(
+                COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED.0
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(is_browser_process_exited_kind(0));
+            assert!(!is_browser_process_exited_kind(1));
+            assert!(!is_browser_process_exited_kind(2));
+        }
+    }
+
+    #[test]
+    fn browser_process_exit_filtering_blocks_stale_duplicate_shutdown_and_unaffected_envs() {
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            WebViewMeta {
+                instance_id: 10,
+                env_generation: 2,
+                browser_process_id: Some(4200),
+                incognito: false,
+            },
+        );
+        meta.insert(
+            2,
+            WebViewMeta {
+                instance_id: 11,
+                env_generation: 2,
+                browser_process_id: Some(4200),
+                incognito: true,
+            },
+        );
+        meta.insert(
+            3,
+            WebViewMeta {
+                instance_id: 12,
+                env_generation: 2,
+                browser_process_id: None,
+                incognito: false,
+            },
+        );
+        meta.insert(
+            4,
+            WebViewMeta {
+                instance_id: 13,
+                env_generation: 2,
+                browser_process_id: Some(9900),
+                incognito: false,
+            },
+        );
+        meta.insert(
+            5,
+            WebViewMeta {
+                instance_id: 14,
+                env_generation: 3,
+                browser_process_id: None,
+                incognito: false,
+            },
+        );
+        meta.insert(
+            6,
+            WebViewMeta {
+                instance_id: 15,
+                env_generation: 3,
+                browser_process_id: Some(4200),
+                incognito: false,
+            },
+        );
+
+        assert!(validate_browser_process_exit_event(false, &meta, 1, 10, 2));
+        // Wrong instance_id (late/duplicate callback for replaced WebView).
+        assert!(!validate_browser_process_exit_event(false, &meta, 1, 9, 2));
+        // Old env_generation.
+        assert!(!validate_browser_process_exit_event(false, &meta, 1, 10, 1));
+        // Missing tab_id (already dropped/closed/slept).
+        assert!(!validate_browser_process_exit_event(false, &meta, 99, 10, 2));
+        // Shutdown ignores valid event too.
+        assert!(!validate_browser_process_exit_event(true, &meta, 1, 10, 2));
+
+        // Some(dead_pid): removes same dead PID (env_generation <= event) and None with same gen only.
+        assert_eq!(select_affected_webviews(&meta, 2, Some(4200)), vec![1, 2, 3]);
+        // Duplicate event after removal finds nothing valid.
+        meta.remove(&1);
+        meta.remove(&2);
+        meta.remove(&3);
+        assert!(!validate_browser_process_exit_event(false, &meta, 1, 10, 2));
+        // Remaining unaffected env (tab 4) and newer generation (tabs 5, 6) stay intact.
+        assert!(meta.contains_key(&4));
+        assert!(meta.contains_key(&5));
+        assert!(meta.contains_key(&6));
+
+        // None browser_process_id: removes only matching env_generation.
+        assert_eq!(select_affected_webviews(&meta, 2, None), vec![4]);
+        assert_eq!(select_affected_webviews(&meta, 3, None), vec![5, 6]);
+    }
+
+    #[test]
+    fn webview_recovery_state_enforces_backoff_budget_window_manual_retry_and_cancel() {
+        let mut recovery = WebViewRecoveryState::default();
+        let t0 = Instant::now();
+        assert!(recovery.can_create_webviews());
+        assert_eq!(recovery.next_wait(t0), None);
+
+        // Attempt 1: 250ms backoff.
+        assert_eq!(
+            recovery.on_browser_process_exited(t0, &[1, 2]),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(250))
+        );
+        assert!(!recovery.can_create_webviews());
+        assert!(!recovery.poll_due(t0 + std::time::Duration::from_millis(249)));
+        assert_eq!(
+            recovery.next_wait(t0 + std::time::Duration::from_millis(100)),
+            Some(std::time::Duration::from_millis(150))
+        );
+        assert!(recovery.poll_due(t0 + std::time::Duration::from_millis(250)));
+        assert!(recovery.can_create_webviews());
+        assert!(recovery.is_recovering());
+        assert!(recovery.mark_tab_recovered(1));
+        assert!(!recovery.mark_tab_recovered(1));
+        recovery.finish_recovery_sync();
+        assert!(recovery.can_create_webviews());
+        assert!(!recovery.is_recovering());
+        // Passive tab 2 must not emit stale recovery once sync completed.
+        assert!(!recovery.mark_tab_recovered(2));
+
+        // Attempt 2: 600ms backoff.
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        assert_eq!(
+            recovery.on_browser_process_exited(t1, &[1]),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(600))
+        );
+        assert!(recovery.poll_due(t1 + std::time::Duration::from_millis(600)));
+
+        // Failure during recovery consumes Attempt 3: 1200ms backoff.
+        assert_eq!(
+            recovery.on_recovery_create_failed(t1 + std::time::Duration::from_millis(600)),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(1200))
+        );
+        assert!(!recovery.can_create_webviews());
+        assert!(recovery.poll_due(t1 + std::time::Duration::from_millis(1800)));
+
+        // Further failure within rolling 30s window exhausts the budget (no infinite loop).
+        assert_eq!(
+            recovery.on_recovery_create_failed(t1 + std::time::Duration::from_millis(1800)),
+            RecoveryDecision::Exhausted
+        );
+        assert!(recovery.is_exhausted());
+        assert!(!recovery.can_create_webviews());
+        assert_eq!(recovery.next_wait(t1 + std::time::Duration::from_secs(5)), None);
+        assert!(!recovery.poll_due(t1 + std::time::Duration::from_secs(60)));
+
+        // Manual retry clears exhaustion and allows recreating unrecovered tab 1.
+        assert!(recovery.request_manual_retry());
+        assert!(!recovery.is_exhausted());
+        assert!(recovery.can_create_webviews());
+        assert!(recovery.is_recovering());
+        assert!(recovery.mark_tab_recovered(1));
+        recovery.finish_recovery_sync();
+
+        // After rolling 30s window expires, a fresh budget starts at 250ms again.
+        let t_later = t1 + WEBVIEW_RECOVERY_WINDOW + std::time::Duration::from_secs(1);
+        assert_eq!(
+            recovery.on_browser_process_exited(t_later, &[1]),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(250))
+        );
+
+        // Cancel during shutdown clears backoff and pending recovery IDs.
+        recovery.cancel();
+        assert!(recovery.can_create_webviews());
+        assert_eq!(recovery.next_wait(t_later), None);
+        assert!(!recovery.mark_tab_recovered(1));
+
+        // Exhausted budget resets after rolling window elapses on a fresh crash.
+        let mut r2 = WebViewRecoveryState::default();
+        assert_eq!(
+            r2.on_browser_process_exited(t0, &[1]),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(250))
+        );
+        assert_eq!(
+            r2.on_browser_process_exited(t0 + std::time::Duration::from_secs(1), &[1]),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(600))
+        );
+        assert_eq!(
+            r2.on_browser_process_exited(t0 + std::time::Duration::from_secs(2), &[1]),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(1200))
+        );
+        assert_eq!(
+            r2.on_browser_process_exited(t0 + std::time::Duration::from_secs(3), &[1]),
+            RecoveryDecision::Exhausted
+        );
+        assert_eq!(
+            r2.on_browser_process_exited(
+                t0 + WEBVIEW_RECOVERY_WINDOW + std::time::Duration::from_secs(5),
+                &[1],
+            ),
+            RecoveryDecision::Scheduled(std::time::Duration::from_millis(250))
+        );
+    }
+
+    #[test]
+    fn recovery_preserves_lazy_background_tabs_history_and_session_tabs() {
+        let mut split = SplitViewState::default();
+        assert_eq!(select_needed_webview_ids(Some(2), &split), vec![2]);
+
+        split.active = true;
+        split.left_tab_id = Some(2);
+        split.right_tab_id = Some(4);
+        assert_eq!(select_needed_webview_ids(Some(2), &split), vec![2, 4]);
+        // Active tab 2 + split panes 2, 4 only; passive tabs 1 and 3 remain lazy.
+        assert_eq!(select_needed_webview_ids(Some(1), &split), vec![1, 2, 4]);
+
+        // Browser tabs, history, incognito flags remain untouched across recovery selection.
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-recovery-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let profile = crate::browser::ProfileStore::load_from_path(dir.join("profile.json"));
+        let mut browser = Browser::with_profile(profile);
+        let tab1 = browser.new_tab("https://one.example");
+        let tab2 = browser.new_tab("https://two.example");
+        let tab3 = browser.new_incognito_tab("https://three.example");
+        let before_tabs: Vec<(u32, String, Vec<String>, bool)> = browser
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.url.clone(), t.history.clone(), t.incognito))
+            .collect();
+        let before_history_len = browser.profile.data.history.len();
+
+        let mut split_recovery = SplitViewState::default();
+        split_recovery.active = true;
+        split_recovery.left_tab_id = Some(tab1);
+        split_recovery.right_tab_id = Some(tab2);
+        let needed = select_needed_webview_ids(Some(tab1), &split_recovery);
+        assert_eq!(needed, vec![tab1, tab2]);
+        assert!(!needed.contains(&tab3));
+
+        let after_tabs: Vec<(u32, String, Vec<String>, bool)> = browser
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.url.clone(), t.history.clone(), t.incognito))
+            .collect();
+        assert_eq!(before_tabs, after_tabs);
+        assert_eq!(browser.profile.data.history.len(), before_history_len);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
