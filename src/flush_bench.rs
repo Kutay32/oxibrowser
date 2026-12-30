@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Sample {
+    pub uncached_history: bool,
     pub compare: Duration,
     pub barrier: Duration,
     pub serialize: Duration,

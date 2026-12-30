@@ -1,10 +1,94 @@
 use super::HistoryEntry;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
+use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub(super) const HISTORY_COMPACT_THRESHOLD: usize = 512;
 pub(super) const HISTORY_CHUNK_SIZE: usize = 128;
+pub(super) const HISTORY_CACHE_MIN_ENTRIES: usize = HISTORY_COMPACT_THRESHOLD;
+const HISTORY_CACHE_MAX_ENTRY_STR_BYTES: usize = 2 * 1024;
+const HISTORY_CACHE_MAX_CHUNK_BYTES: usize = 128 * 1024;
+
+thread_local! {
+    static PRETTY_CHUNK_CACHE_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PrettyCacheGuard(bool);
+
+impl Drop for PrettyCacheGuard {
+    fn drop(&mut self) {
+        PRETTY_CHUNK_CACHE_ACTIVE.with(|flag| flag.set(self.0));
+    }
+}
+
+pub(super) fn with_pretty_chunk_cache<R>(f: impl FnOnce() -> R) -> R {
+    let prev = PRETTY_CHUNK_CACHE_ACTIVE.with(|flag| flag.replace(true));
+    let _guard = PrettyCacheGuard(prev);
+    f()
+}
+
+fn is_pretty_chunk_cache_active() -> bool {
+    PRETTY_CHUNK_CACHE_ACTIVE.with(Cell::get)
+}
+
+fn build_chunk_pretty_cache(entries: &[HistoryEntry]) -> Option<Box<[Box<RawValue>]>> {
+    let mut cached = Vec::with_capacity(entries.len());
+    let mut total_bytes = 0usize;
+    for entry in entries {
+        if entry.title.len().saturating_add(entry.url.len()) > HISTORY_CACHE_MAX_ENTRY_STR_BYTES {
+            return None;
+        }
+        // Typed serde_json pretty serialization preserves exact escaping and key order.
+        let indented = serde_json::to_string_pretty(entry)
+            .ok()?
+            .replace('\n', "\n    ");
+        total_bytes = total_bytes.checked_add(indented.len())?;
+        if total_bytes > HISTORY_CACHE_MAX_CHUNK_BYTES {
+            return None;
+        }
+        cached.push(RawValue::from_string(indented).ok()?);
+    }
+    Some(cached.into_boxed_slice())
+}
+
+struct HistoryChunk {
+    entries: Box<[HistoryEntry]>,
+    seen: AtomicBool,
+    pretty_cache: OnceLock<Option<Box<[Box<RawValue>]>>>,
+}
+
+impl HistoryChunk {
+    fn from_slice(entries: &[HistoryEntry]) -> Arc<Self> {
+        Self::from_vec(entries.to_vec())
+    }
+
+    fn from_vec(entries: Vec<HistoryEntry>) -> Arc<Self> {
+        Arc::new(Self {
+            entries: entries.into_boxed_slice(),
+            seen: AtomicBool::new(false),
+            pretty_cache: OnceLock::new(),
+        })
+    }
+
+    fn pretty_entries(&self) -> Option<&[Box<RawValue>]> {
+        if self.entries.len() != HISTORY_CHUNK_SIZE {
+            return None;
+        }
+        if let Some(cached) = self.pretty_cache.get() {
+            return cached.as_deref();
+        }
+        // Render normally on the first worker pass so cold one-shot chunks pay no cache cost.
+        if !self.seen.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        self.pretty_cache
+            .get_or_init(|| build_chunk_pretty_cache(&self.entries))
+            .as_deref()
+    }
+}
 
 fn empty_history_entry() -> HistoryEntry {
     HistoryEntry {
@@ -297,7 +381,7 @@ impl<'de> Deserialize<'de> for HistoryBuffer {
 /// fully consumed leading chunks.
 #[derive(Clone)]
 pub(super) struct HistorySnapshot {
-    chunks: Arc<[Arc<[HistoryEntry]>]>,
+    chunks: Arc<[Arc<HistoryChunk>]>,
     first_offset: usize,
     len: usize,
 }
@@ -321,8 +405,10 @@ impl HistorySnapshot {
         if entries.is_empty() {
             return Self::empty();
         }
-        let chunks: Vec<Arc<[HistoryEntry]>> =
-            entries.chunks(HISTORY_CHUNK_SIZE).map(Arc::from).collect();
+        let chunks: Vec<Arc<HistoryChunk>> = entries
+            .chunks(HISTORY_CHUNK_SIZE)
+            .map(HistoryChunk::from_slice)
+            .collect();
         Self {
             chunks: Arc::from(chunks),
             first_offset: 0,
@@ -337,7 +423,7 @@ impl HistorySnapshot {
     pub(super) fn iter(&self) -> impl Iterator<Item = &HistoryEntry> {
         self.chunks.iter().enumerate().flat_map(|(i, chunk)| {
             let start = if i == 0 { self.first_offset } else { 0 };
-            chunk[start..].iter()
+            chunk.entries[start..].iter()
         })
     }
 
@@ -348,7 +434,7 @@ impl HistorySnapshot {
         let mut offset = 0usize;
         for (i, chunk) in self.chunks.iter().enumerate() {
             let start = if i == 0 { self.first_offset } else { 0 };
-            let logical = &chunk[start..];
+            let logical = &chunk.entries[start..];
             if logical != &current[offset..offset + logical.len()] {
                 return false;
             }
@@ -370,7 +456,7 @@ impl HistorySnapshot {
         let mut start_chunk = 0usize;
         let mut first_offset = self.first_offset;
         while drop_rem > 0 && start_chunk < self.chunks.len() {
-            let avail = self.chunks[start_chunk].len() - first_offset;
+            let avail = self.chunks[start_chunk].entries.len() - first_offset;
             if drop_rem >= avail {
                 drop_rem -= avail;
                 start_chunk += 1;
@@ -389,7 +475,7 @@ impl HistorySnapshot {
         // may also contain an already evicted prefix.
         if let Some((tail, prefix)) = remaining
             .split_last()
-            .filter(|(last, _)| last.len() < HISTORY_CHUNK_SIZE)
+            .filter(|(last, _)| last.entries.len() < HISTORY_CHUNK_SIZE)
         {
             next_chunks.extend_from_slice(prefix);
             let start = if prefix.is_empty() {
@@ -397,13 +483,13 @@ impl HistorySnapshot {
             } else {
                 0
             };
-            let mut rebuilt = Vec::with_capacity(tail.len() - start + 1);
-            rebuilt.extend_from_slice(&tail[start..]);
+            let mut rebuilt = Vec::with_capacity(tail.entries.len() - start + 1);
+            rebuilt.extend_from_slice(&tail.entries[start..]);
             rebuilt.push(appended.clone());
-            next_chunks.push(Arc::from(rebuilt));
+            next_chunks.push(HistoryChunk::from_vec(rebuilt));
         } else {
             next_chunks.extend_from_slice(remaining);
-            next_chunks.push(Arc::from([appended.clone()]));
+            next_chunks.push(HistoryChunk::from_vec(vec![appended.clone()]));
         }
         Some(Self {
             chunks: Arc::from(next_chunks),
@@ -431,6 +517,53 @@ impl HistorySnapshot {
     pub(super) fn chunk_ptr_eq(&self, idx: usize, other: &Self, other_idx: usize) -> bool {
         Arc::ptr_eq(&self.chunks[idx], &other.chunks[other_idx])
     }
+
+    #[cfg(test)]
+    pub(super) fn chunk_is_cached(&self, idx: usize) -> bool {
+        self.chunks[idx]
+            .pretty_cache
+            .get()
+            .and_then(|c| c.as_deref())
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn chunk_cache_evaluated(&self, idx: usize) -> bool {
+        self.chunks[idx].pretty_cache.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn chunk_cache_ptr(&self, idx: usize) -> Option<*const Box<RawValue>> {
+        self.chunks[idx]
+            .pretty_cache
+            .get()
+            .and_then(|c| c.as_deref())
+            .map(|s| s.as_ptr())
+    }
+}
+
+pub(super) fn serialize_profile_pretty<S: Serializer>(
+    snapshot: &HistorySnapshot,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    if !is_pretty_chunk_cache_active() || snapshot.len < HISTORY_CACHE_MIN_ENTRIES {
+        return snapshot.serialize(serializer);
+    }
+    let mut seq = serializer.serialize_seq(Some(snapshot.len))?;
+    for (i, chunk) in snapshot.chunks.iter().enumerate() {
+        let start = if i == 0 { snapshot.first_offset } else { 0 };
+        if let Some(cached) = chunk.pretty_entries() {
+            for raw in &cached[start..] {
+                seq.serialize_element(raw.as_ref())?;
+            }
+        } else {
+            for entry in &chunk.entries[start..] {
+                seq.serialize_element(entry)?;
+            }
+        }
+    }
+    seq.end()
 }
 
 impl Serialize for HistorySnapshot {
@@ -555,8 +688,8 @@ mod tests {
             model.remove(0);
             model.push(next);
             assert_eq!(cur.len(), initial_len);
-            assert!(cur.first_offset() < cur.chunks[0].len());
-            assert!(cur.chunks.iter().all(|c| !c.is_empty()));
+            assert!(cur.first_offset() < cur.chunks[0].entries.len());
+            assert!(cur.chunks.iter().all(|c| !c.entries.is_empty()));
         }
         assert_eq!(cur.first_offset(), 0);
         assert!(s0.chunk_ptr_eq(1, &cur, 0));
@@ -589,5 +722,101 @@ mod tests {
             serde_json::to_string(&full_snap).unwrap(),
             serde_json::to_string(&full_model).unwrap()
         );
+    }
+
+    #[test]
+    fn history_snapshot_pretty_cache_matches_bytes_reuses_and_bounds() {
+        #[derive(Serialize)]
+        struct CachedWrapper<'a> {
+            #[serde(serialize_with = "serialize_profile_pretty")]
+            history: &'a HistorySnapshot,
+        }
+
+        #[derive(Serialize)]
+        struct PlainWrapper<'a> {
+            history: &'a HistorySnapshot,
+        }
+
+        let encode_cached = |snap: &HistorySnapshot| {
+            with_pretty_chunk_cache(|| {
+                serde_json::to_vec_pretty(&CachedWrapper { history: snap }).unwrap()
+            })
+        };
+        let encode_plain = |snap: &HistorySnapshot| {
+            serde_json::to_vec_pretty(&PlainWrapper { history: snap }).unwrap()
+        };
+
+        let len = HISTORY_CACHE_MIN_ENTRIES + HISTORY_CHUNK_SIZE + 5;
+        let mut model: Vec<HistoryEntry> = (0..len).map(entry).collect();
+        for idx in [0, 1, HISTORY_CHUNK_SIZE - 1, HISTORY_CHUNK_SIZE, len - 1] {
+            model[idx].title = format!(
+                "ğüşıöçĞÜŞİÖÇ \"q\" \\ \\n \t\nline2\r\n\u{0008}\u{001f}\u{2028}\u{2029} 🦊 {idx}"
+            );
+            model[idx].url = format!("https://example.test/{idx}?a=1&b=ğ\u{2028}x");
+        }
+        let s0 = HistorySnapshot::from_slice(&model);
+        let tail_idx = s0.chunk_count() - 1;
+
+        // First worker pass renders normally without populating cache.
+        let expected0 = encode_plain(&s0);
+        assert_eq!(encode_cached(&s0), expected0);
+        assert!(!s0.chunk_cache_evaluated(0));
+        assert!(!s0.chunk_cache_evaluated(tail_idx));
+
+        // Second pass populates full chunks only; partial tail stays uncached.
+        assert_eq!(encode_cached(&s0), expected0);
+        assert!(s0.chunk_is_cached(0));
+        assert!(s0.chunk_is_cached(1));
+        assert!(!s0.chunk_cache_evaluated(tail_idx));
+        let cached0_ptr = s0.chunk_cache_ptr(0).unwrap();
+
+        // Unchanged snapshot reuses cached chunk fragments with identical bytes.
+        assert_eq!(encode_cached(&s0), expected0);
+        assert_eq!(s0.chunk_cache_ptr(0), Some(cached0_ptr));
+
+        // Front eviction preserves chunk 0 cache pointer and reuses entries 1..128.
+        let next = entry(len);
+        let s1 = s0.apply_single_append(1, &next).unwrap();
+        model.remove(0);
+        model.push(next);
+        assert_eq!(s1.first_offset(), 1);
+        assert!(s0.chunk_ptr_eq(0, &s1, 0));
+        assert_eq!(s1.chunk_cache_ptr(0), Some(cached0_ptr));
+        assert_eq!(encode_cached(&s1), encode_plain(&s1));
+        assert!(!s1.chunk_cache_evaluated(tail_idx));
+
+        // Normal HistorySnapshot Serialize outside worker scope stays exact.
+        assert_eq!(
+            serde_json::to_string_pretty(&s1).unwrap(),
+            serde_json::to_string_pretty(&model).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&s1).unwrap(),
+            serde_json::to_string(&model).unwrap()
+        );
+
+        // Small histories bypass the cache even across repeated saves.
+        let small = HistorySnapshot::from_slice(&model[..HISTORY_CACHE_MIN_ENTRIES - 1]);
+        let small_expected = encode_plain(&small);
+        for _ in 0..3 {
+            assert_eq!(encode_cached(&small), small_expected);
+        }
+        assert!(!small.chunk_cache_evaluated(0));
+
+        // Memory bounds skip oversized entry strings (chunk 0) and oversized chunks (chunk 1).
+        let mut bounded_model: Vec<HistoryEntry> = (0..len).map(entry).collect();
+        bounded_model[3].title = "x".repeat(HISTORY_CACHE_MAX_ENTRY_STR_BYTES + 1);
+        for e in &mut bounded_model[HISTORY_CHUNK_SIZE..HISTORY_CHUNK_SIZE * 2] {
+            e.title = "y".repeat(1100);
+        }
+        let bounded = HistorySnapshot::from_slice(&bounded_model);
+        let bounded_expected = encode_plain(&bounded);
+        assert_eq!(encode_cached(&bounded), bounded_expected);
+        assert_eq!(encode_cached(&bounded), bounded_expected);
+        assert!(bounded.chunk_cache_evaluated(0));
+        assert!(!bounded.chunk_is_cached(0));
+        assert!(bounded.chunk_cache_evaluated(1));
+        assert!(!bounded.chunk_is_cached(1));
+        assert!(bounded.chunk_is_cached(2));
     }
 }

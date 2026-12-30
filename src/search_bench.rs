@@ -212,6 +212,23 @@ fn benchmark_search_and_import() {
 #[test]
 #[ignore = "local history rollover timing"]
 fn benchmark_history_rollover() {
+    history_rollover(false);
+}
+
+/// Interleave the control on the same disk and writer to sample storage stalls
+/// in both arms. Each four visits use the order uncached, cached, cached, uncached.
+#[test]
+#[ignore = "local paired profile timings"]
+fn benchmark_paired_history_saves() {
+    history_rollover(true);
+}
+
+fn history_rollover(paired: bool) {
+    use crate::flush_bench::{attach, Sample};
+    use std::sync::{Arc, Mutex};
+
+    let probe = Arc::new(Mutex::new(Sample::default()));
+    attach(Some(probe.clone()));
     let dir = FixtureDir::new();
     let mut b = dir.browser("rollover.json");
     b.enable_ui_managed_fast_persist();
@@ -228,13 +245,25 @@ fn benchmark_history_rollover() {
         .collect();
     b.persist_session_ui();
     b.profile.flush().unwrap();
-    for i in 0..610 {
+    println!(
+        "profile_bytes,{}",
+        std::fs::metadata(&b.profile.path).unwrap().len()
+    );
+    let samples = if paired { 1200 } else { 600 };
+    for i in 0..samples + 10 {
         let url = format!("https://visit.example/{i}");
+        let uncached_history = paired && i >= 10 && matches!((i - 10) % 4, 0 | 3);
+        *probe.lock().unwrap() = Sample {
+            uncached_history,
+            ..Sample::default()
+        };
         let start = Instant::now();
         b.finish_tab_load(tab, &url);
         let foreground = start.elapsed();
         b.profile.flush().unwrap();
         let total = start.elapsed();
+        let s = std::mem::take(&mut *probe.lock().unwrap());
+        assert_eq!(s.writes, 1);
         let history = &b.profile.data.history;
         assert_eq!(history.len(), HISTORY_COUNT);
         assert_eq!(history[0].url, format!("https://history.example/{}", i + 1));
@@ -244,12 +273,29 @@ fn benchmark_history_rollover() {
                 == serde_json::to_vec_pretty(&b.profile.data).unwrap()
         );
         if i >= 10 {
+            if paired {
+                println!("control,{},{}", i - 10, s.uncached_history);
+            }
             println!(
                 "rollover,{},{},{}",
                 i - 10,
                 foreground.as_nanos(),
                 total.as_nanos()
             );
+            // The writer runs concurrently with comparison. Barrier includes
+            // any remaining worker time, so these columns are not additive.
+            println!(
+                "stages,{},{},{},{},{},{},{},{}",
+                i - 10,
+                s.compare.as_nanos(),
+                s.barrier.as_nanos(),
+                s.serialize.as_nanos(),
+                s.write.as_nanos(),
+                s.sync.as_nanos(),
+                s.rename.as_nanos(),
+                s.writes
+            );
         }
     }
+    attach(None);
 }
