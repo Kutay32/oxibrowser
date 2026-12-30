@@ -207,6 +207,63 @@ fn benchmark_search_and_import() {
     import_samples(&dir);
 }
 
+/// Force a second full session to arrive during serialization. Distinct store
+/// IDs keep the two-write path as an interleaved control on the same volume.
+#[test]
+#[ignore = "local overlapping profile write timing"]
+fn benchmark_overlapping_profile_writes() {
+    use crate::flush_bench::{attach, Sample};
+    use crate::hw_accel::AsyncProfileWriter;
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let dir = FixtureDir::new();
+    let path = dir.0.join("overlap.json");
+    let probe = Arc::new(Mutex::new(Sample::default()));
+    attach(Some(probe.clone()));
+    let writer = AsyncProfileWriter::new(path.clone());
+    attach(None);
+    let payload = "x".repeat(918_240);
+    for i in 0..1208 {
+        let same_store = matches!(i % 4, 1 | 2);
+        let first = json!({"revision": 2 * i, "data": payload});
+        let latest = json!({"revision": 2 * i + 1, "data": payload});
+        let expected = serde_json::to_vec(&latest).unwrap();
+        let (started, ready) = mpsc::channel();
+        let (resume, queued) = mpsc::channel();
+        *probe.lock().unwrap() = Sample::default();
+        let start = Instant::now();
+        writer
+            .enqueue_snapshot(1, move || {
+                started.send(()).unwrap();
+                let bytes = serde_json::to_vec(&first).unwrap();
+                queued.recv().unwrap();
+                Ok(bytes)
+            })
+            .unwrap();
+        ready.recv().unwrap();
+        writer
+            .enqueue_snapshot(if same_store { 1 } else { 2 }, move || {
+                Ok(serde_json::to_vec(&latest).unwrap())
+            })
+            .unwrap();
+        resume.send(()).unwrap();
+        writer.flush().unwrap();
+        let total = start.elapsed();
+        let sample = probe.lock().unwrap();
+        assert_eq!(sample.writes, if same_store { 1 } else { 2 });
+        assert!(std::fs::read(&path).unwrap() == expected);
+        if i >= 8 {
+            println!(
+                "overlap,{},{same_store},{},{},{}",
+                i - 8,
+                sample.writes,
+                sample.sync.as_nanos(),
+                total.as_nanos(),
+            );
+        }
+    }
+}
+
 /// At capacity, time the UI call separately from the writer and flush verification.
 /// Keep this fixture compatible with the pre-optimization Vec implementation.
 #[test]
