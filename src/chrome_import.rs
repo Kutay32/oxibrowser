@@ -393,13 +393,16 @@ fn read_history_rows_from_db(history_path: &Path) -> Result<Vec<(String, String,
     query_history_rows(&conn).map_err(|_| CHROME_OPEN_ERROR.to_string())
 }
 
-pub fn import_chrome_history_from_path_with_report(
+pub fn import_chrome_history_from_path_with_report<H>(
     history_path: &Path,
-    existing_history: &mut Vec<HistoryEntry>,
-) -> Result<HistoryImportReport, String> {
+    existing_history: &mut H,
+) -> Result<HistoryImportReport, String>
+where
+    H: AsRef<[HistoryEntry]> + Default + IntoIterator<Item = HistoryEntry> + Extend<HistoryEntry>,
+{
     let rows = read_history_rows_from_db(history_path)?;
     let mut existing_urls: HashSet<String> =
-        existing_history.iter().map(|e| e.url.clone()).collect();
+        existing_history.as_ref().iter().map(|e| e.url.clone()).collect();
     let mut accepted = Vec::new();
     let mut skipped = 0usize;
 
@@ -441,8 +444,8 @@ pub fn import_chrome_history_from_path_with_report(
     // Sorgu DESC döner; eski -> yeni kronolojik sırayı ve ortak saklama sınırını birlikte uygula.
     accepted.reverse();
     let mut combined: Vec<(bool, HistoryEntry)> =
-        Vec::with_capacity(existing_history.len().saturating_add(accepted_count));
-    combined.extend(existing_history.drain(..).map(|entry| (false, entry)));
+        Vec::with_capacity(existing_history.as_ref().len().saturating_add(accepted_count));
+    combined.extend(std::mem::take(existing_history).into_iter().map(|entry| (false, entry)));
     combined.extend(accepted.into_iter().map(|entry| (true, entry)));
     combined.sort_by_key(|(_, e)| e.visited_at);
 
@@ -471,10 +474,13 @@ pub fn import_chrome_history_from_path_with_report(
     })
 }
 
-pub fn import_chrome_history_from_path(
+pub fn import_chrome_history_from_path<H>(
     history_path: &Path,
-    existing_history: &mut Vec<HistoryEntry>,
-) -> Result<(usize, usize), String> {
+    existing_history: &mut H,
+) -> Result<(usize, usize), String>
+where
+    H: AsRef<[HistoryEntry]> + Default + IntoIterator<Item = HistoryEntry> + Extend<HistoryEntry>,
+{
     let report = import_chrome_history_from_path_with_report(history_path, existing_history)?;
     Ok((report.added, report.skipped))
 }

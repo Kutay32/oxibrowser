@@ -2036,7 +2036,7 @@ mod tests {
             HistoryEntry { title: "Geçmiş Σ".to_string(), url: "https://sigma-h.example/".to_string(), visited_at: 3 },
         ];
         browser.profile.data.bookmarks = bookmarks;
-        browser.profile.data.history = history;
+        browser.profile.data.history = history.into();
 
         // UI ile aynı şekilde tarih sırası ters, en fazla 100 kayıt.
         let tabs_owned: Vec<(u32, String, String)> = browser

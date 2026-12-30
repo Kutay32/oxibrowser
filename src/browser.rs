@@ -1,3 +1,7 @@
+mod history;
+pub use self::history::HistoryBuffer;
+use self::history::HistorySnapshot;
+
 /// Browser - ana browser durumu ve işlemleri
 use crate::crypto::{self, VaultCipher};
 use crate::css;
@@ -244,7 +248,7 @@ pub struct ProfileData {
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
     #[serde(default)]
-    pub history: Vec<HistoryEntry>,
+    pub history: HistoryBuffer,
     #[serde(default)]
     pub downloads: Vec<DownloadItem>,
     #[serde(default)]
@@ -421,6 +425,95 @@ fn verify_tracked_slice<T: Clone + PartialEq>(
     changed
 }
 
+struct TrackedHistory {
+    snapshot: HistorySnapshot,
+    stamp: Option<SliceStamp>,
+}
+
+impl Default for TrackedHistory {
+    fn default() -> Self {
+        Self {
+            snapshot: HistorySnapshot::empty(),
+            stamp: None,
+        }
+    }
+}
+
+fn refresh_tracked_history_full(
+    slot: &mut TrackedHistory,
+    current: &[HistoryEntry],
+    keep_rev: bool,
+) -> HistorySnapshot {
+    let unchanged = slot.snapshot.eq_slice(current);
+    if !unchanged {
+        slot.snapshot = HistorySnapshot::from_slice(current);
+    }
+    // A full save has no revision token for newly supplied contents.
+    slot.stamp = if keep_rev && unchanged {
+        slot.stamp.map(|s| SliceStamp::from_slice(s.rev, current))
+    } else {
+        None
+    };
+    slot.snapshot.clone()
+}
+
+fn refresh_tracked_history_fast(
+    slot: &mut TrackedHistory,
+    current: &[HistoryEntry],
+    rev: u64,
+    last_history_append: Option<(u64, usize)>,
+    skipped_non_empty: &mut bool,
+) -> HistorySnapshot {
+    let stamp = SliceStamp::from_slice(rev, current);
+    if slot.stamp == Some(stamp) {
+        if !current.is_empty() {
+            *skipped_non_empty = true;
+        }
+        return slot.snapshot.clone();
+    }
+    if let (Some(prev_stamp), Some((append_rev, evicted))) = (slot.stamp, last_history_append) {
+        let expected_len = slot
+            .snapshot
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_sub(evicted));
+        if append_rev == rev
+            && prev_stamp.rev.wrapping_add(1) == rev
+            && evicted <= slot.snapshot.len()
+            && expected_len == Some(current.len())
+        {
+            if let Some(appended) = current.last() {
+                let reused_existing = slot.snapshot.len() > evicted;
+                if let Some(next) = slot.snapshot.apply_single_append(evicted, appended) {
+                    if reused_existing {
+                        *skipped_non_empty = true;
+                    }
+                    slot.snapshot = next;
+                    slot.stamp = Some(stamp);
+                    return slot.snapshot.clone();
+                }
+            }
+        }
+    }
+    if !slot.snapshot.eq_slice(current) {
+        slot.snapshot = HistorySnapshot::from_slice(current);
+    }
+    slot.stamp = Some(stamp);
+    slot.snapshot.clone()
+}
+
+fn verify_tracked_history(slot: &mut TrackedHistory, current: &[HistoryEntry]) -> bool {
+    let changed = !slot.snapshot.eq_slice(current);
+    if changed {
+        slot.snapshot = HistorySnapshot::from_slice(current);
+        slot.stamp = None;
+    } else if let Some(stamp) = &mut slot.stamp {
+        stamp.len = current.len();
+        stamp.ptr = current.as_ptr() as usize;
+    }
+    changed
+}
+
 #[derive(Clone, Serialize)]
 struct TabSnapshot {
     id: u32,
@@ -439,7 +532,7 @@ struct ProfileSnapshot {
     tab_groups: Shared<[crate::tab_groups::TabGroup]>,
     settings: Shared<BrowserSettings>,
     bookmarks: Shared<[Bookmark]>,
-    history: Shared<[HistoryEntry]>,
+    history: HistorySnapshot,
     downloads: Shared<[DownloadItem]>,
     passwords: Shared<[PasswordCredential]>,
     cookies: Shared<[CookieItem]>,
@@ -454,7 +547,7 @@ struct CachedProfileSnapshot {
     tab_groups: Shared<[crate::tab_groups::TabGroup]>,
     settings: Option<Shared<BrowserSettings>>,
     bookmarks: TrackedSlice<Bookmark>,
-    history: TrackedSlice<HistoryEntry>,
+    history: TrackedHistory,
     downloads: TrackedSlice<DownloadItem>,
     passwords: TrackedSlice<PasswordCredential>,
     cookies: TrackedSlice<CookieItem>,
@@ -471,7 +564,7 @@ impl Default for CachedProfileSnapshot {
             tab_groups: empty_shared_slice(),
             settings: None,
             bookmarks: TrackedSlice::default(),
-            history: TrackedSlice::default(),
+            history: TrackedHistory::default(),
             downloads: TrackedSlice::default(),
             passwords: TrackedSlice::default(),
             cookies: TrackedSlice::default(),
@@ -605,7 +698,7 @@ impl CachedProfileSnapshot {
             tab_groups: refresh_shared_slice(&mut self.tab_groups, &data.tab_groups),
             settings,
             bookmarks: refresh_tracked_slice_full(&mut self.bookmarks, &data.bookmarks, keep_rev),
-            history: refresh_tracked_slice_full(&mut self.history, &data.history, keep_rev),
+            history: refresh_tracked_history_full(&mut self.history, data.history.as_slice(), keep_rev),
             downloads: refresh_tracked_slice_full(&mut self.downloads, &data.downloads, keep_rev),
             passwords: refresh_tracked_slice_full(&mut self.passwords, &data.passwords, keep_rev),
             cookies: refresh_tracked_slice_full(&mut self.cookies, &data.cookies, keep_rev),
@@ -627,7 +720,7 @@ impl CachedProfileSnapshot {
         cookies_rev: u64,
     ) {
         self.bookmarks.stamp = Some(SliceStamp::from_slice(bookmarks_rev, &data.bookmarks));
-        self.history.stamp = Some(SliceStamp::from_slice(history_rev, &data.history));
+        self.history.stamp = Some(SliceStamp::from_slice(history_rev, data.history.as_slice()));
         self.downloads.stamp = Some(SliceStamp::from_slice(0, &data.downloads));
         self.passwords.stamp = Some(SliceStamp::from_slice(0, &data.passwords));
         self.cookies.stamp = Some(SliceStamp::from_slice(cookies_rev, &data.cookies));
@@ -641,6 +734,7 @@ impl CachedProfileSnapshot {
         bookmarks_rev: u64,
         history_rev: u64,
         cookies_rev: u64,
+        last_history_append: Option<(u64, usize)>,
     ) -> ProfileSnapshot {
         if self.last_store_id != Some(store_id) || self.settings.is_none() {
             let snap = self.snapshot_for_store(data, Some(store_id));
@@ -665,10 +759,11 @@ impl CachedProfileSnapshot {
                 bookmarks_rev,
                 &mut skipped_non_empty,
             ),
-            history: refresh_tracked_slice_fast(
+            history: refresh_tracked_history_fast(
                 &mut self.history,
-                &data.history,
+                data.history.as_slice(),
                 history_rev,
+                last_history_append,
                 &mut skipped_non_empty,
             ),
             downloads: refresh_tracked_slice_fast(
@@ -717,7 +812,7 @@ impl CachedProfileSnapshot {
             changed = true;
         }
         changed |= verify_tracked_slice(&mut self.bookmarks, &data.bookmarks);
-        changed |= verify_tracked_slice(&mut self.history, &data.history);
+        changed |= verify_tracked_history(&mut self.history, data.history.as_slice());
         changed |= verify_tracked_slice(&mut self.downloads, &data.downloads);
         changed |= verify_tracked_slice(&mut self.passwords, &data.passwords);
         changed |= verify_tracked_slice(&mut self.cookies, &data.cookies);
@@ -752,7 +847,7 @@ impl CachedProfileSnapshot {
                 .clone()
                 .unwrap_or_else(|| Shared(Arc::new(BrowserSettings::default()))),
             bookmarks: self.bookmarks.shared.clone(),
-            history: self.history.shared.clone(),
+            history: self.history.snapshot.clone(),
             downloads: self.downloads.shared.clone(),
             passwords: self.passwords.shared.clone(),
             cookies: self.cookies.shared.clone(),
@@ -902,6 +997,7 @@ impl ProfileStore {
         bookmarks_rev: u64,
         history_rev: u64,
         cookies_rev: u64,
+        last_history_append: Option<(u64, usize)>,
     ) {
         let state = self.writer_state();
         let snapshot = state
@@ -914,6 +1010,7 @@ impl ProfileStore {
                 bookmarks_rev,
                 history_rev,
                 cookies_rev,
+                last_history_append,
             );
         let _ = state.writer.enqueue_snapshot(self.store_id, move || {
             serde_json::to_vec_pretty(&snapshot)
@@ -4127,7 +4224,9 @@ impl Browser {
                 }
             }
             HistoryMergePlan::Replace(kept) => {
-                let mut old_slots: Vec<Option<HistoryEntry>> = std::mem::take(&mut target.history)
+                let mut old_slots: Vec<Option<HistoryEntry>> = target
+                    .history
+                    .take_vec()
                     .into_iter()
                     .map(Some)
                     .collect();
@@ -4139,7 +4238,7 @@ impl Browser {
                         merged.push(entry);
                     }
                 }
-                target.history = merged;
+                target.history = HistoryBuffer::from(merged);
             }
         }
     }
@@ -4496,6 +4595,7 @@ impl Browser {
             self.bookmarks_rev,
             self.history_rev,
             self.cookies_rev,
+            self.last_history_append,
         );
     }
 
@@ -4617,13 +4717,12 @@ impl Browser {
         }
     }
 
-    pub(crate) fn enforce_history_retention(history: &mut Vec<HistoryEntry>) -> usize {
+    pub(crate) fn enforce_history_retention(history: &mut HistoryBuffer) -> usize {
         if history.len() <= MAX_HISTORY_ENTRIES {
             return 0;
         }
         let extra = history.len() - MAX_HISTORY_ENTRIES;
-        history.drain(0..extra);
-        extra
+        history.evict_front(extra)
     }
 
     fn push_history_entry_for_tab(&mut self, tab_id: u32, title: String, url: String) {
@@ -7543,7 +7642,7 @@ mod tests {
 
         let second = cache.snapshot(&browser.profile.data);
         assert!(Arc::ptr_eq(&first.bookmarks.0, &second.bookmarks.0));
-        assert!(Arc::ptr_eq(&first.history.0, &second.history.0));
+        assert!(first.history.chunks_ptr_eq(&second.history));
         assert!(Arc::ptr_eq(&first.settings.0, &second.settings.0));
         assert!(Arc::ptr_eq(&first.tab_groups.0, &second.tab_groups.0));
         assert!(Arc::ptr_eq(&first.session_tabs.0[0].url.0, &second.session_tabs.0[0].url.0));
@@ -10066,10 +10165,10 @@ mod tests {
 
         // 5) Aralıklı geçmiş temizleme
         let now = 1_800_000_000u64;
-        browser.profile.data.history = vec![
+        browser.profile.data.history = HistoryBuffer::from(vec![
             HistoryEntry { title: "Eski".to_string(), url: "https://old-h.example/".to_string(), visited_at: now - 90_000 },
             HistoryEntry { title: "Bugün".to_string(), url: "https://today-h.example/".to_string(), visited_at: now - 60 },
-        ];
+        ]);
         browser.bump_history_rev();
         assert_eq!(browser.clear_history_range_at(HistoryClearRange::LastHour, now), 1);
         assert!(omni.suggest_for_browser("today-h", &browser, OMNIBOX_MAX_ITEMS).is_empty());
@@ -10350,7 +10449,7 @@ mod tests {
             assert!(!cache.unverified_fast_save);
             (
                 cache.bookmarks.shared.0.clone(),
-                cache.history.shared.0.clone(),
+                cache.history.snapshot.clone(),
                 cache.downloads.shared.0.clone(),
                 cache.passwords.shared.0.clone(),
                 cache.cookies.shared.0.clone(),
@@ -10364,7 +10463,7 @@ mod tests {
             let cache = browser.profile.writer_state().cache.lock().unwrap();
             assert!(cache.unverified_fast_save);
             assert!(Arc::ptr_eq(&bm0, &cache.bookmarks.shared.0));
-            assert!(Arc::ptr_eq(&hist0, &cache.history.shared.0));
+            assert!(hist0.chunks_ptr_eq(&cache.history.snapshot));
             assert!(Arc::ptr_eq(&dl0, &cache.downloads.shared.0));
             assert!(Arc::ptr_eq(&pw0, &cache.passwords.shared.0));
             assert!(Arc::ptr_eq(&ck0, &cache.cookies.shared.0));
@@ -10386,7 +10485,7 @@ mod tests {
             assert!(!Arc::ptr_eq(&ck0, &cache.cookies.shared.0));
             assert_eq!(cache.cookies.shared.0[0].name, "fresh");
             assert!(Arc::ptr_eq(&bm0, &cache.bookmarks.shared.0));
-            assert!(Arc::ptr_eq(&hist0, &cache.history.shared.0));
+            assert!(hist0.chunks_ptr_eq(&cache.history.snapshot));
         }
         let ck1 = browser.profile.writer_state().cache.lock().unwrap().cookies.shared.0.clone();
 
@@ -10398,8 +10497,8 @@ mod tests {
         browser.persist_session_internal();
         {
             let cache = browser.profile.writer_state().cache.lock().unwrap();
-            assert!(!Arc::ptr_eq(&hist0, &cache.history.shared.0));
-            assert_eq!(cache.history.shared.0[0].title, "Rev History");
+            assert!(!hist0.chunks_ptr_eq(&cache.history.snapshot));
+            assert_eq!(cache.history.snapshot.iter().next().unwrap().title, "Rev History");
             assert!(!Arc::ptr_eq(&bm0, &cache.bookmarks.shared.0));
             assert_eq!(cache.bookmarks.shared.0[0].title, "Rev Bookmark");
             assert!(Arc::ptr_eq(&ck1, &cache.cookies.shared.0));
@@ -10536,7 +10635,7 @@ mod tests {
             })
             .collect();
         target_history.reverse();
-        browser.profile.data.history = target_history;
+        browser.profile.data.history = HistoryBuffer::from(target_history);
         browser.profile.data.bookmarks.push(Bookmark {
             title: "Mevcut Yer İmi".to_string(),
             url: "https://existing-bm.example/".to_string(),
@@ -10578,7 +10677,7 @@ mod tests {
             url: "javascript:alert(1)".to_string(),
             created_at: 5,
         });
-        source.history = vec![
+        source.history = HistoryBuffer::from(vec![
             // En yeni 5 kayıt (sırasız) -> eklenmeli (5)
             HistoryEntry { title: "Yeni 3".to_string(), url: "https://new-3.example/".to_string(), visited_at: 20_003 },
             HistoryEntry { title: "Yeni 0".to_string(), url: "https://new-0.example/".to_string(), visited_at: 20_000 },
@@ -10601,7 +10700,7 @@ mod tests {
             HistoryEntry { title: "Yeni 4".to_string(), url: "https://new-4.example/".to_string(), visited_at: 20_004 },
             HistoryEntry { title: "Yeni 1".to_string(), url: "https://new-1.example/".to_string(), visited_at: 20_001 },
             HistoryEntry { title: "Yeni 2".to_string(), url: "https://new-2.example/".to_string(), visited_at: 20_002 },
-        ];
+        ]);
         // Toplam kaynak: 4 bm + 14 hist = 18.
         // Eklenen: 1 bm + 6 hist = 7. Atlanan: 18 - 7 = 11.
         let summary = browser.snapshot_summary(&source);
@@ -10789,16 +10888,16 @@ mod tests {
                 visited_at: 1_000 + i as u64,
             })
             .collect();
-        browser.profile.data.history = original_history.clone();
+        browser.profile.data.history = HistoryBuffer::from(original_history.clone());
         browser.bump_history_rev();
 
         // 0 ekleme / 0 çıkarma: yalnızca daha eski ve eşit sınır kayıtları gelir.
         let mut older_source = ProfileData::default();
-        older_source.history = vec![
+        older_source.history = HistoryBuffer::from(vec![
             HistoryEntry { title: "Eski A".into(), url: "https://old-a.example/".into(), visited_at: 10 },
             HistoryEntry { title: "Eski B".into(), url: "https://old-b.example/".into(), visited_at: 20 },
             HistoryEntry { title: "Sınır Eşit".into(), url: "https://tie.example/".into(), visited_at: 1_000 },
-        ];
+        ]);
         assert_eq!(
             browser.snapshot_summary(&older_source),
             "0 yer imi ve geçmiş kaydı, 0 sekme eklenebilir. 3 kayıt atlanacak."
@@ -10813,12 +10912,12 @@ mod tests {
 
         // Daha yeni sırasız kayıtlar geldiğinde en yeni 10k kronolojik artan sırada korunur.
         let mut newer_source = ProfileData::default();
-        newer_source.history = vec![
+        newer_source.history = HistoryBuffer::from(vec![
             HistoryEntry { title: "Eski C".into(), url: "https://old-c.example/".into(), visited_at: 50 },
             HistoryEntry { title: "Yeni 5".into(), url: "https://n-5.example/".into(), visited_at: 20_005 },
             HistoryEntry { title: "Yeni 1".into(), url: "https://n-1.example/".into(), visited_at: 20_001 },
             HistoryEntry { title: "Yeni 3".into(), url: "https://n-3.example/".into(), visited_at: 20_003 },
-        ];
+        ]);
         assert_eq!(
             browser.snapshot_summary(&newer_source),
             "3 yer imi ve geçmiş kaydı, 0 sekme eklenebilir. 1 kayıt atlanacak."
@@ -11279,5 +11378,148 @@ mod tests {
         );
         assert_eq!(reloaded.data.bookmarks.len(), 1);
         assert_eq!(reloaded.data.history.len(), 1);
+    }
+
+    #[test]
+    fn history_full_refresh_must_not_replay_an_already_saved_rollover() {
+        let entry = |i: u64| HistoryEntry {
+            title: i.to_string(),
+            url: format!("https://history.example/{i}"),
+            visited_at: i,
+        };
+        let mut cache = TrackedHistory::default();
+        let before = [entry(1), entry(2)];
+        let after = [entry(2), entry(3)];
+        for verify in [false, true] {
+            let mut skipped = false;
+            refresh_tracked_history_fast(&mut cache, &before, 1, None, &mut skipped);
+            if verify {
+                assert!(verify_tracked_history(&mut cache, &after));
+            } else {
+                refresh_tracked_history_full(&mut cache, &after, true);
+            }
+            let next = refresh_tracked_history_fast(
+                &mut cache, &after, 2, Some((2, 1)), &mut skipped,
+            );
+            assert!(next.eq_slice(&after));
+        }
+    }
+
+    #[test]
+    fn history_snapshot_fast_append_fallback_and_flush_reload() {
+        use super::history::HISTORY_CHUNK_SIZE;
+
+        let g = TempProfileGuard::new("history_chunk_snapshot");
+        let mut browser = g.browser();
+        let tab_id = browser.new_tab("https://start.example/");
+        browser.profile.data.history = (0..MAX_HISTORY_ENTRIES)
+            .map(|i| HistoryEntry {
+                title: format!("H {i}"),
+                url: format!("https://h-{i}.example/"),
+                visited_at: 1_000 + i as u64,
+            })
+            .collect();
+        browser.enable_ui_managed_fast_persist();
+        browser.persist_session_ui();
+
+        let expected_chunks = MAX_HISTORY_ENTRIES.div_ceil(HISTORY_CHUNK_SIZE);
+        let s0 = browser
+            .profile
+            .writer_state()
+            .cache
+            .lock()
+            .unwrap()
+            .history
+            .snapshot
+            .clone();
+        let s0_json = serde_json::to_string(&s0).unwrap();
+        assert_eq!(s0.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(s0.chunk_count(), expected_chunks);
+        assert_eq!(s0.first_offset(), 0);
+
+        // Single rolling append shares unchanged chunks, advances first_offset, keeps s0 immutable.
+        browser.push_history_entry_for_tab(
+            tab_id,
+            "Roll 1".to_string(),
+            "https://roll-1.example/".to_string(),
+        );
+        browser.persist_session_ui();
+        let (s1, unverified) = {
+            let cache = browser.profile.writer_state().cache.lock().unwrap();
+            (cache.history.snapshot.clone(), cache.unverified_fast_save)
+        };
+        assert!(unverified);
+        assert_eq!(browser.profile.data.history.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(s1.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(s1.chunk_count(), expected_chunks);
+        assert_eq!(s1.first_offset(), 1);
+        assert!(s0.chunk_ptr_eq(0, &s1, 0));
+        assert!(s0.chunk_ptr_eq(1, &s1, 1));
+        assert!(!s0.chunk_ptr_eq(expected_chunks - 1, &s1, expected_chunks - 1));
+        assert_eq!(serde_json::to_string(&s0).unwrap(), s0_json);
+
+        // Non-append revision bump triggers full fallback.
+        browser.profile.data.history[0].title = "Stale Fallback".to_string();
+        browser.bump_history_rev();
+        browser.persist_session_ui();
+        let s2 = browser
+            .profile
+            .writer_state()
+            .cache
+            .lock()
+            .unwrap()
+            .history
+            .snapshot
+            .clone();
+        assert!(!s1.chunks_ptr_eq(&s2));
+        assert_eq!(s2.first_offset(), 0);
+        assert_eq!(s2.iter().next().unwrap().title, "Stale Fallback");
+
+        // Two appends before persist (stale previous revision) trigger full fallback.
+        browser.push_history_entry_for_tab(
+            tab_id,
+            "Roll A".to_string(),
+            "https://roll-a.example/".to_string(),
+        );
+        browser.push_history_entry_for_tab(
+            tab_id,
+            "Roll B".to_string(),
+            "https://roll-b.example/".to_string(),
+        );
+        browser.persist_session_ui();
+        let s3 = browser
+            .profile
+            .writer_state()
+            .cache
+            .lock()
+            .unwrap()
+            .history
+            .snapshot
+            .clone();
+        assert!(!s2.chunks_ptr_eq(&s3));
+        assert_eq!(s3.first_offset(), 0);
+        assert_eq!(s3.iter().last().unwrap().url, "https://roll-b.example/");
+
+        // Profile switch (cloned store with distinct store_id) and direct unverified edit on flush.
+        let staged = browser.profile.clone();
+        staged.save().unwrap();
+        drop(staged);
+        browser.persist_session_ui();
+        assert_eq!(
+            browser.profile.writer_state().cache.lock().unwrap().last_store_id,
+            Some(browser.profile.store_id)
+        );
+        browser.profile.data.history[0].title = "Flush Reload".to_string();
+        browser.persist_session_ui();
+        browser.profile.flush().unwrap();
+
+        let reloaded = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reloaded.data.history.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(reloaded.data.history[0].title, "Flush Reload");
+        assert_eq!(reloaded.data.history.last().unwrap().url, "https://roll-b.example/");
+        assert_eq!(
+            std::fs::read(&g.path).unwrap(),
+            serde_json::to_vec_pretty(&browser.profile.data).unwrap()
+        );
     }
 }
