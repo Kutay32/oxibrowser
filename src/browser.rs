@@ -954,7 +954,12 @@ impl ProfileStore {
         let corrected = {
             let mut cache = state.cache.lock().unwrap_or_else(|p| p.into_inner());
             if cache.last_store_id == Some(self.store_id) && cache.unverified_fast_save {
-                cache.verify_and_refresh(&self.data)
+                #[cfg(test)]
+                let start = std::time::Instant::now();
+                let snapshot = cache.verify_and_refresh(&self.data);
+                #[cfg(test)]
+                crate::flush_bench::record(start, |s, t| s.compare += t);
+                snapshot
             } else {
                 None
             }
@@ -965,7 +970,12 @@ impl ProfileStore {
                     .map_err(|e| format!("Profil JSON yazılamadı: {e}"))
             })?;
         }
-        state.writer.flush()
+        #[cfg(test)]
+        let start = std::time::Instant::now();
+        let result = state.writer.flush();
+        #[cfg(test)]
+        crate::flush_bench::record(start, |s, t| s.barrier += t);
+        result
     }
 
     pub fn last_write_error(&self) -> Option<String> {
@@ -7431,6 +7441,13 @@ mod tests {
         std::fs::write(&g.path, "{not json").unwrap();
         let fallback = ProfileStore::load_from_path(g.path.clone());
         assert!(fallback.data.bookmarks.is_empty());
+    }
+
+    #[test]
+    #[ignore = "local profile I/O timing, run with --ignored --nocapture"]
+    fn benchmark_profile_flush_stages() {
+        let g = TempProfileGuard::new("flush_bench");
+        crate::flush_bench::run(|| g.browser());
     }
 
     #[test]

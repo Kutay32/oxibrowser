@@ -237,10 +237,18 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), 
         }
         #[cfg(not(unix))]
         let _ = secret;
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         file.write_all(bytes)
             .map_err(|e| format!("Geçici dosyaya yazılamadı: {e}"))?;
+        #[cfg(test)]
+        crate::flush_bench::record(start, |s, t| s.write += t);
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         file.sync_all()
             .map_err(|e| format!("Geçici dosya diske eşzamanlanamadı: {e}"))?;
+        #[cfg(test)]
+        crate::flush_bench::record(start, |s, t| s.sync += t);
         Ok(())
     })();
 
@@ -249,7 +257,9 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), 
         return Err(err);
     }
 
-    match std::fs::rename(&tmp_path, path) {
+    #[cfg(test)]
+    let start = std::time::Instant::now();
+    let result = match std::fs::rename(&tmp_path, path) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
             #[cfg(windows)]
@@ -288,7 +298,13 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), 
                 Err(format!("Atomik dosya değişimi başarısız: {rename_err}"))
             }
         }
-    }
+    };
+    #[cfg(test)]
+    crate::flush_bench::record(start, |s, t| {
+        s.rename += t;
+        s.writes += usize::from(result.is_ok());
+    });
+    result
 }
 
 fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
