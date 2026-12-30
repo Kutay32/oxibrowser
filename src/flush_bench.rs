@@ -92,7 +92,7 @@ pub(crate) fn run(create: impl FnOnce() -> Browser) {
             assert!(s.writes > 0);
             assert!(
                 std::fs::read(&b.profile.path).unwrap()
-                    == serde_json::to_vec_pretty(&b.profile.data).unwrap(),
+                    == serde_json::to_vec(&b.profile.data).unwrap(),
                 "disk mismatch in {case} iteration {i}"
             );
             if i >= 3 {
@@ -158,7 +158,7 @@ pub(crate) fn interactive(mut sync: Browser, mut ui: Browser) {
                 let durable = start.elapsed();
                 assert!(
                     std::fs::read(&b.profile.path).unwrap()
-                        == serde_json::to_vec_pretty(&b.profile.data).unwrap(),
+                        == serde_json::to_vec(&b.profile.data).unwrap(),
                     "disk mismatch in {case}/{mode} iteration {i}"
                 );
                 if i >= 3 {
