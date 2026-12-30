@@ -206,3 +206,50 @@ fn benchmark_search_and_import() {
     search_samples(&dir);
     import_samples(&dir);
 }
+
+/// At capacity, time the UI call separately from the writer and flush verification.
+/// Keep this fixture compatible with the pre-optimization Vec implementation.
+#[test]
+#[ignore = "local history rollover timing"]
+fn benchmark_history_rollover() {
+    let dir = FixtureDir::new();
+    let mut b = dir.browser("rollover.json");
+    b.enable_ui_managed_fast_persist();
+    for i in 0..100 {
+        b.new_tab(&format!("https://tab-{i}.example/"));
+    }
+    let tab = b.active_tab_id().unwrap();
+    b.profile.data.history = (0..HISTORY_COUNT)
+        .map(|i| HistoryEntry {
+            title: format!("Prior visit {i}"),
+            url: format!("https://history.example/{i}"),
+            visited_at: 1_700_000_000 + i as u64,
+        })
+        .collect();
+    b.persist_session_ui();
+    b.profile.flush().unwrap();
+    for i in 0..610 {
+        let url = format!("https://visit.example/{i}");
+        let start = Instant::now();
+        b.finish_tab_load(tab, &url);
+        let foreground = start.elapsed();
+        b.profile.flush().unwrap();
+        let total = start.elapsed();
+        let history = &b.profile.data.history;
+        assert_eq!(history.len(), HISTORY_COUNT);
+        assert_eq!(history[0].url, format!("https://history.example/{}", i + 1));
+        assert_eq!(history.last().unwrap().url, url);
+        assert!(
+            std::fs::read(&b.profile.path).unwrap()
+                == serde_json::to_vec_pretty(&b.profile.data).unwrap()
+        );
+        if i >= 10 {
+            println!(
+                "rollover,{},{},{}",
+                i - 10,
+                foreground.as_nanos(),
+                total.as_nanos()
+            );
+        }
+    }
+}
