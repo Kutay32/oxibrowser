@@ -65,21 +65,34 @@ pub struct TabGroupRegistry {
     next_id: u32,
     groups: Vec<TabGroup>,
     tab_to_group: HashMap<u32, u32>,
+    #[serde(skip)]
+    group_index: HashMap<u32, usize>,
 }
 
 impl TabGroupRegistry {
+    fn rebuild_group_index(&mut self) {
+        self.group_index.clear();
+        self.group_index.reserve(self.groups.len());
+        for (idx, group) in self.groups.iter().enumerate() {
+            self.group_index.entry(group.id).or_insert(idx);
+        }
+    }
+
     pub fn restore(groups: &[TabGroup], tabs: &mut [crate::browser::Tab]) -> Self {
         let mut reg = Self::default();
         for group in groups {
             if group.id != 0 && reg.group(group.id).is_none() {
                 reg.next_id = reg.next_id.max(group.id);
+                let idx = reg.groups.len();
                 reg.groups.push(group.clone());
+                reg.group_index.insert(group.id, idx);
             }
         }
         for tab in tabs {
             tab.group_id = tab.group_id.filter(|&id| reg.assign_tab(tab.id, id));
         }
         reg.groups.retain(|g| reg.tab_to_group.values().any(|id| *id == g.id));
+        reg.rebuild_group_index();
         reg
     }
 
@@ -94,6 +107,9 @@ impl TabGroupRegistry {
             }
             if !self.tab_to_group.is_empty() {
                 self.tab_to_group.clear();
+            }
+            if !self.group_index.is_empty() {
+                self.group_index.clear();
             }
             return;
         }
@@ -129,6 +145,9 @@ impl TabGroupRegistry {
         if self.next_id < max_id {
             self.next_id = max_id;
         }
+        if self.group_index.len() != self.groups.len() {
+            self.rebuild_group_index();
+        }
 
         let mut assigned_count = 0usize;
         let mut map_matches = true;
@@ -140,7 +159,7 @@ impl TabGroupRegistry {
 
         for tab in tabs.iter() {
             if let Some(gid) = tab.group_id {
-                if !self.groups.iter().any(|g| g.id == gid) {
+                if self.group(gid).is_none() {
                     all_valid_tabs = false;
                     map_matches = false;
                     continue;
@@ -174,7 +193,7 @@ impl TabGroupRegistry {
         self.tab_to_group.clear();
         for tab in tabs.iter_mut() {
             if let Some(gid) = tab.group_id {
-                if self.groups.iter().any(|g| g.id == gid) {
+                if self.group(gid).is_some() {
                     self.tab_to_group.insert(tab.id, gid);
                 } else {
                     tab.group_id = None;
@@ -182,31 +201,109 @@ impl TabGroupRegistry {
             }
         }
         self.groups.retain(|g| self.tab_to_group.values().any(|&id| id == g.id));
+        self.rebuild_group_index();
     }
 
     pub fn groups(&self) -> &[TabGroup] { &self.groups }
 
     pub fn group_mut(&mut self, id: u32) -> Option<&mut TabGroup> {
-        self.groups.iter_mut().find(|g| g.id == id)
+        let idx = self.group_position(id)?;
+        // Caller may mutate `TabGroup.id`; invalidate so lookups fall back safely.
+        self.group_index.clear();
+        self.groups.get_mut(idx)
     }
 
     pub fn sidebar(&self, ids: &[u32], active: Option<u32>, width: f32, top: f32, height: f32, scroll: f32) -> Sidebar {
         self.sidebar_with_options(ids, active, width, top, height, scroll, false)
     }
 
-    pub fn sidebar_entries(&self, ids: &[u32], active: Option<u32>) -> Vec<SidebarEntry> {
-        let mut seen = std::collections::HashSet::new();
-        let mut entries = Vec::with_capacity(ids.len());
-        for (index, &id) in ids.iter().enumerate() {
-            if let Some(g) = self.group_for_tab(id) {
-                if seen.insert(g.id) {
-                    entries.push(SidebarEntry { index: None, tab_id: None, header: Some(g.id) });
-                }
-                if g.collapsed && Some(id) != active { continue; }
+    fn for_each_sidebar_entry<F>(&self, ids: &[u32], active: Option<u32>, mut f: F)
+    where
+        F: FnMut(usize, SidebarEntry),
+    {
+        if self.groups.is_empty() || self.tab_to_group.is_empty() {
+            for (index, &id) in ids.iter().enumerate() {
+                f(index, SidebarEntry { index: Some(index), tab_id: Some(id), header: None });
             }
-            entries.push(SidebarEntry { index: Some(index), tab_id: Some(id), header: None });
+            return;
         }
+
+        let indexed = self.group_index.len() == self.groups.len();
+        let use_mask = indexed && self.groups.len() <= 64;
+        let mut seen_mask = 0u64;
+        let mut seen_vec = if indexed && !use_mask {
+            vec![false; self.groups.len()]
+        } else {
+            Vec::new()
+        };
+        let mut seen_set = if !indexed {
+            std::collections::HashSet::with_capacity(self.groups.len())
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        let mut row_idx = 0usize;
+        for (index, &id) in ids.iter().enumerate() {
+            if let Some(&gid) = self.tab_to_group.get(&id) {
+                if let Some(gidx) = self.group_position(gid) {
+                    let g = &self.groups[gidx];
+                    let first_seen = if !indexed {
+                        seen_set.insert(g.id)
+                    } else if use_mask {
+                        let bit = 1u64 << gidx;
+                        let unseen = (seen_mask & bit) == 0;
+                        seen_mask |= bit;
+                        unseen
+                    } else {
+                        let unseen = !seen_vec[gidx];
+                        seen_vec[gidx] = true;
+                        unseen
+                    };
+                    if first_seen {
+                        f(row_idx, SidebarEntry { index: None, tab_id: None, header: Some(g.id) });
+                        row_idx += 1;
+                    }
+                    if g.collapsed && Some(id) != active {
+                        continue;
+                    }
+                }
+            }
+            f(row_idx, SidebarEntry { index: Some(index), tab_id: Some(id), header: None });
+            row_idx += 1;
+        }
+    }
+
+    pub fn sidebar_entries(&self, ids: &[u32], active: Option<u32>) -> Vec<SidebarEntry> {
+        let mut entries = Vec::with_capacity(ids.len());
+        self.for_each_sidebar_entry(ids, active, |_, entry| {
+            entries.push(entry);
+        });
         entries
+    }
+
+    fn resolve_scroll_from_pos(
+        entry_count: usize,
+        active_entry_idx: Option<usize>,
+        content_h: f32,
+        scroll: f32,
+        ensure_active_visible: bool,
+    ) -> f32 {
+        let h = if content_h.is_finite() { content_h.max(0.0) } else { 0.0 };
+        let max_scroll = (entry_count as f32 * VERTICAL_TAB_HEIGHT - h).max(0.0);
+        let mut next = if scroll.is_finite() { scroll } else { 0.0 };
+        if ensure_active_visible && h > 0.0 {
+            if let Some(entry_idx) = active_entry_idx {
+                let row_top = entry_idx as f32 * VERTICAL_TAB_HEIGHT;
+                let row_bottom = row_top + VERTICAL_TAB_HEIGHT;
+                if row_bottom > next + h {
+                    next = row_bottom - h;
+                }
+                if row_top < next {
+                    next = row_top;
+                }
+            }
+        }
+        next.clamp(0.0, max_scroll)
     }
 
     pub fn resolve_sidebar_scroll(
@@ -216,24 +313,12 @@ impl TabGroupRegistry {
         scroll: f32,
         ensure_active_visible: bool,
     ) -> f32 {
-        let h = if content_h.is_finite() { content_h.max(0.0) } else { 0.0 };
-        let max_scroll = (entries.len() as f32 * VERTICAL_TAB_HEIGHT - h).max(0.0);
-        let mut next = if scroll.is_finite() { scroll } else { 0.0 };
-        if ensure_active_visible && h > 0.0 {
-            if let Some(active_id) = active {
-                if let Some(entry_idx) = entries.iter().position(|e| e.tab_id == Some(active_id)) {
-                    let row_top = entry_idx as f32 * VERTICAL_TAB_HEIGHT;
-                    let row_bottom = row_top + VERTICAL_TAB_HEIGHT;
-                    if row_bottom > next + h {
-                        next = row_bottom - h;
-                    }
-                    if row_top < next {
-                        next = row_top;
-                    }
-                }
-            }
-        }
-        next.clamp(0.0, max_scroll)
+        let active_idx = if ensure_active_visible && content_h.is_finite() && content_h > 0.0 {
+            active.and_then(|active_id| entries.iter().position(|e| e.tab_id == Some(active_id)))
+        } else {
+            None
+        };
+        Self::resolve_scroll_from_pos(entries.len(), active_idx, content_h, scroll, ensure_active_visible)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -247,16 +332,49 @@ impl TabGroupRegistry {
         scroll: f32,
         ensure_active_visible: bool,
     ) -> Sidebar {
+        let list_top = top + 42.0;
+        let h = (height - list_top).max(0.0);
+        if self.groups.is_empty() || self.tab_to_group.is_empty() {
+            let active_idx = if ensure_active_visible && h > 0.0 {
+                active.and_then(|aid| ids.iter().position(|&id| id == aid))
+            } else {
+                None
+            };
+            let safe_scroll = Self::resolve_scroll_from_pos(
+                ids.len(),
+                active_idx,
+                h,
+                scroll,
+                ensure_active_visible,
+            );
+            let rows = compute_vertical_tab_slots(ids.len(), width, list_top, h, safe_scroll)
+                .into_iter()
+                .map(|slot| SidebarRow {
+                    slot,
+                    index: Some(slot.index),
+                    tab_id: Some(ids[slot.index]),
+                    header: None,
+                })
+                .collect();
+            return Sidebar { rows, scroll: safe_scroll, top: list_top, bottom: height };
+        }
+
         let entries = self.sidebar_entries(ids, active);
-        let top = top + 42.0;
-        let h = (height - top).max(0.0);
-        let scroll = Self::resolve_sidebar_scroll(&entries, active, h, scroll, ensure_active_visible);
-        let rows = compute_vertical_tab_slots(entries.len(), width, top, h, scroll)
-            .into_iter().map(|slot| {
+        let safe_scroll =
+            Self::resolve_sidebar_scroll(&entries, active, h, scroll, ensure_active_visible);
+        let rows = compute_vertical_tab_slots(entries.len(), width, list_top, h, safe_scroll)
+            .into_iter()
+            .map(|slot| {
                 let entry = entries[slot.index];
-                SidebarRow { slot, index: entry.index, tab_id: entry.tab_id, header: entry.header }
-            }).collect();
-        Sidebar { rows, scroll, top, bottom: height }
+                SidebarRow {
+                    slot,
+                    index: entry.index,
+                    tab_id: entry.tab_id,
+                    header: entry.header,
+                }
+            })
+            .collect();
+        Sidebar { rows, scroll: safe_scroll, top: list_top, bottom: height }
     }
 
     pub fn create_group(&mut self, title: &str, color: TabGroupColor) -> u32 {
@@ -265,17 +383,23 @@ impl TabGroupRegistry {
             if self.group(self.next_id).is_none() { break; }
         }
         let id = self.next_id;
+        let idx = self.groups.len();
         self.groups.push(TabGroup {
             id,
             title: title.trim().to_string(),
             color,
             collapsed: false,
         });
+        if self.group_index.len() == idx {
+            self.group_index.insert(id, idx);
+        } else {
+            self.rebuild_group_index();
+        }
         id
     }
 
     pub fn assign_tab(&mut self, tab_id: u32, group_id: u32) -> bool {
-        if !self.groups.iter().any(|g| g.id == group_id) {
+        if self.group(group_id).is_none() {
             return false;
         }
         self.tab_to_group.insert(tab_id, group_id);
@@ -286,9 +410,25 @@ impl TabGroupRegistry {
         self.tab_to_group.remove(&tab_id);
     }
 
+    fn group_position(&self, id: u32) -> Option<usize> {
+        if self.groups.is_empty() {
+            return None;
+        }
+        if self.group_index.len() == self.groups.len() {
+            if let Some(&idx) = self.group_index.get(&id) {
+                if self.groups.get(idx).is_some_and(|g| g.id == id) {
+                    return Some(idx);
+                }
+            } else {
+                return None;
+            }
+        }
+        self.groups.iter().position(|g| g.id == id)
+    }
+
     pub fn toggle_collapse(&mut self, group_id: u32) -> bool {
-        if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
-            group.collapsed = !group.collapsed;
+        if let Some(idx) = self.group_position(group_id) {
+            self.groups[idx].collapsed = !self.groups[idx].collapsed;
             return true;
         }
         false
@@ -299,12 +439,15 @@ impl TabGroupRegistry {
     }
 
     pub fn group_for_tab(&self, tab_id: u32) -> Option<&TabGroup> {
+        if self.groups.is_empty() || self.tab_to_group.is_empty() {
+            return None;
+        }
         let gid = self.tab_to_group.get(&tab_id)?;
         self.group(*gid)
     }
 
     pub fn group(&self, id: u32) -> Option<&TabGroup> {
-        self.groups.iter().find(|g| g.id == id)
+        self.group_position(id).and_then(|idx| self.groups.get(idx))
     }
 
     /// Daraltılmış gruplardaki pasif sekmeleri gizler; aktif sekme hiçbir zaman gizlenmez.
@@ -476,6 +619,40 @@ impl SidebarRow {
     }
 }
 
+fn visible_slot_range(
+    tab_count: usize,
+    top_y: f32,
+    content_h: f32,
+    safe_scroll: f32,
+) -> (usize, usize) {
+    if !top_y.is_finite()
+        || !content_h.is_finite()
+        || !safe_scroll.is_finite()
+        || top_y.abs() > 1_000_000.0
+        || content_h > 1_000_000.0
+        || safe_scroll > 1_000_000.0
+        || safe_scroll < 0.0
+        || content_h <= 0.0
+    {
+        return (0, tab_count);
+    }
+    let approx_start = (safe_scroll / VERTICAL_TAB_HEIGHT).floor().max(0.0) as usize;
+    let approx_end = ((safe_scroll + content_h) / VERTICAL_TAB_HEIGHT).ceil().max(0.0) as usize;
+    (approx_start.saturating_sub(2).min(tab_count), approx_end.saturating_add(2).min(tab_count))
+}
+
+fn make_vertical_tab_slot(index: usize, pad_x: f32, slot_w: f32, y: f32) -> VerticalTabSlot {
+    VerticalTabSlot {
+        index,
+        x: pad_x,
+        y,
+        w: slot_w,
+        h: VERTICAL_TAB_HEIGHT,
+        close_x: pad_x + slot_w - 16.0,
+        close_y: y + VERTICAL_TAB_HEIGHT * 0.5,
+    }
+}
+
 pub fn compute_vertical_tab_slots(
     tab_count: usize,
     sidebar_w: f32,
@@ -498,22 +675,18 @@ pub fn compute_vertical_tab_slots(
     let slot_w = (sidebar_w - pad_x * 2.0).max(0.0);
     let safe_scroll = scroll_y.clamp(0.0, (tab_count as f32 * VERTICAL_TAB_HEIGHT - content_h).max(0.0));
     let bottom_y = top_y + content_h;
+    let (start, end) = visible_slot_range(tab_count, top_y, content_h, safe_scroll);
 
-    let mut slots = Vec::new();
-    for index in 0..tab_count {
+    let mut slots = Vec::with_capacity(end.saturating_sub(start).min(128));
+    for index in start..end {
         let y = top_y + (index as f32) * VERTICAL_TAB_HEIGHT - safe_scroll;
-        if y + VERTICAL_TAB_HEIGHT <= top_y || y >= bottom_y {
+        if y + VERTICAL_TAB_HEIGHT <= top_y {
             continue;
         }
-        slots.push(VerticalTabSlot {
-            index,
-            x: pad_x,
-            y,
-            w: slot_w,
-            h: VERTICAL_TAB_HEIGHT,
-            close_x: pad_x + slot_w - 16.0,
-            close_y: y + VERTICAL_TAB_HEIGHT * 0.5,
-        });
+        if y >= bottom_y {
+            break;
+        }
+        slots.push(make_vertical_tab_slot(index, pad_x, slot_w, y));
     }
     slots
 }
@@ -857,5 +1030,133 @@ mod tests {
         assert!(row.close_hit(row.slot.close_x, row.slot.close_y));
         assert!(!row.close_hit_if_closable(row.slot.close_x, row.slot.close_y, true));
         assert!(row.close_hit_if_closable(row.slot.close_x, row.slot.close_y, false));
+    }
+
+    #[test]
+    fn grouped_sidebar_and_slot_range_match_reference_across_modes() {
+        let assert_sidebar_eq = |reg: &TabGroupRegistry, ids: &[u32], active: Option<u32>, height: f32, scroll: f32, follow: bool| {
+            let entries = reg.sidebar_entries(ids, active);
+            let list_top = 86.0 + 42.0;
+            let h = (height - list_top).max(0.0);
+            let expected_scroll = TabGroupRegistry::resolve_sidebar_scroll(&entries, active, h, scroll, follow);
+            let expected_slots: Vec<VerticalTabSlot> = (0..entries.len())
+                .filter_map(|index| {
+                    if h <= 0.0 || !expected_scroll.is_finite() {
+                        return None;
+                    }
+                    let y = list_top + index as f32 * VERTICAL_TAB_HEIGHT - expected_scroll;
+                    if y + VERTICAL_TAB_HEIGHT <= list_top || y >= list_top + h {
+                        return None;
+                    }
+                    Some(make_vertical_tab_slot(index, 6.0, VERTICAL_SIDEBAR_WIDTH - 12.0, y))
+                })
+                .collect();
+            let got = reg.sidebar_with_options(ids, active, VERTICAL_SIDEBAR_WIDTH, 86.0, height, scroll, follow);
+            assert_eq!(got.scroll, expected_scroll);
+            assert_eq!(got.rows.len(), expected_slots.len());
+            for (row, exp_slot) in got.rows.iter().zip(expected_slots.iter()) {
+                let entry = entries[exp_slot.index];
+                assert_eq!(row.slot, *exp_slot);
+                assert_eq!(row.index, entry.index);
+                assert_eq!(row.tab_id, entry.tab_id);
+                assert_eq!(row.header, entry.header);
+            }
+        };
+
+        let ids: Vec<u32> = (1..=200).collect();
+        let ungrouped = TabGroupRegistry::default();
+        for (scroll, follow) in [(0.0, false), (340.0, false), (9999.0, false), (f32::NAN, false), (-20.0, false), (0.0, true)] {
+            assert_sidebar_eq(&ungrouped, &ids, Some(150), 500.0, scroll, follow);
+        }
+
+        // > 64 groups exercises Vec<bool> path, collapsed groups, and raw deserialization fallback.
+        let mut many = TabGroupRegistry::default();
+        for g_idx in 0..70u32 {
+            let gid = many.create_group(&format!("G{g_idx}"), TabGroupColor::Blue);
+            many.assign_tab(g_idx * 2 + 1, gid);
+            many.assign_tab(g_idx * 2 + 2, gid);
+            if g_idx % 3 == 0 {
+                many.toggle_collapse(gid);
+            }
+        }
+        assert_eq!(many.group_index.len(), 70);
+        for (scroll, follow) in [(0.0, false), (250.0, false), (9999.0, false), (f32::INFINITY, false), (0.0, true)] {
+            assert_sidebar_eq(&many, &ids, Some(1), 460.0, scroll, follow);
+            assert_sidebar_eq(&many, &ids, Some(135), 460.0, scroll, follow);
+        }
+        let json = serde_json::to_string(&many).unwrap();
+        let deser: TabGroupRegistry = serde_json::from_str(&json).unwrap();
+        assert!(deser.group_index.is_empty());
+        assert_sidebar_eq(&deser, &ids, Some(1), 460.0, 250.0, false);
+        assert_eq!(deser.group(1).unwrap().title, "G0");
+        assert!(deser.group(9999).is_none());
+
+        // Extreme top_y triggers safe fallback range without dropping visible slots.
+        let extreme = compute_vertical_tab_slots(5, VERTICAL_SIDEBAR_WIDTH, 2_000_000.0, 100.0, 34.0);
+        let expected_extreme: Vec<VerticalTabSlot> = (0..5)
+            .filter_map(|index| {
+                let y = 2_000_000.0 + index as f32 * VERTICAL_TAB_HEIGHT - 34.0;
+                if y + VERTICAL_TAB_HEIGHT <= 2_000_000.0 || y >= 2_000_100.0 {
+                    return None;
+                }
+                Some(make_vertical_tab_slot(index, 6.0, VERTICAL_SIDEBAR_WIDTH - 12.0, y))
+            })
+            .collect();
+        assert_eq!(extreme, expected_extreme);
+        assert_eq!(extreme[0].index, 1);
+    }
+
+    #[test]
+    fn group_mut_id_change_invalidates_index_for_reassign_lookup_and_sidebar() {
+        let mut reg = TabGroupRegistry::default();
+        let g1 = reg.create_group("İlk", TabGroupColor::Blue);
+        let g2 = reg.create_group("İkinci", TabGroupColor::Teal);
+        assert!(reg.assign_tab(10, g1));
+        assert!(reg.assign_tab(20, g2));
+        assert!(reg.toggle_collapse(g1));
+        assert_eq!(reg.group_index.len(), 2);
+
+        // Missing group_mut keeps index valid.
+        assert!(reg.group_mut(999).is_none());
+        assert_eq!(reg.group_index.len(), 2);
+
+        // Mutating id through group_mut invalidates group_index so lookup/assign/sidebar stay accurate.
+        let new_id = 42u32;
+        reg.group_mut(g1).unwrap().id = new_id;
+        assert!(reg.group_index.is_empty());
+        assert!(reg.group(g1).is_none());
+        assert_eq!(reg.group(new_id).unwrap().title, "İlk");
+        assert!(!reg.assign_tab(30, g1));
+        assert!(reg.assign_tab(30, new_id));
+        assert_eq!(reg.group_for_tab(30).unwrap().id, new_id);
+
+        // Un-reassigned tab 10 no longer resolves to stale g1; newly assigned tab 30 uses new_id.
+        let stale_entries = reg.sidebar_entries(&[10, 20, 30], Some(20));
+        assert_eq!(
+            stale_entries,
+            vec![
+                SidebarEntry { index: Some(0), tab_id: Some(10), header: None },
+                SidebarEntry { index: None, tab_id: None, header: Some(g2) },
+                SidebarEntry { index: Some(1), tab_id: Some(20), header: None },
+                SidebarEntry { index: None, tab_id: None, header: Some(new_id) },
+            ]
+        );
+
+        assert!(reg.assign_tab(10, new_id));
+        let list = reg.sidebar(&[10, 20, 30], Some(20), VERTICAL_SIDEBAR_WIDTH, 86.0, 400.0, 0.0);
+        assert_eq!(list.rows.len(), 3);
+        assert_eq!(list.rows[0].header, Some(new_id));
+        assert_eq!(list.rows[1].header, Some(g2));
+        assert_eq!(list.rows[2].tab_id, Some(20));
+
+        assert!(reg.toggle_collapse(new_id));
+        let expanded = reg.sidebar_entries(&[10, 20, 30], Some(20));
+        assert_eq!(expanded.len(), 5);
+        assert_eq!(expanded[1].tab_id, Some(10));
+        assert_eq!(expanded[4].tab_id, Some(30));
+
+        let g3 = reg.create_group("Üçüncü", TabGroupColor::Amber);
+        assert_ne!(g3, new_id);
+        assert_eq!(reg.group(g3).unwrap().title, "Üçüncü");
     }
 }

@@ -22,6 +22,7 @@ pub const FAVICON_MAX_IN_FLIGHT: usize = 16;
 const FAVICON_WORKER_THREADS: usize = 2;
 
 pub type FaviconFetchResult = (u32, String, Option<Arc<Pixmap>>);
+pub type FaviconNotifier = Arc<dyn Fn() + Send + Sync>;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const ICO_MAGIC: &[u8; 4] = b"\x00\x00\x01\x00";
@@ -229,10 +230,20 @@ pub fn decode_favicon_png_or_ico(bytes: &[u8]) -> Option<Pixmap> {
     None
 }
 
-/// Host bazlı sınırlı LRU favicon önbelleği (başarısızlıklar için kısa TTL negatif önbellekli).
+struct LruNode {
+    key: Arc<str>,
+    value: Arc<Pixmap>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Host bazlı sınırlı O(1) true-LRU favicon önbelleği (başarısızlıklar için kısa TTL negatif önbellekli).
 pub struct FaviconCache {
-    order: VecDeque<String>,
-    entries: HashMap<String, Arc<Pixmap>>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    entries: HashMap<Arc<str>, usize>,
     failed_order: VecDeque<String>,
     failed_entries: HashMap<String, Instant>,
     capacity: usize,
@@ -247,7 +258,10 @@ impl Default for FaviconCache {
 impl FaviconCache {
     pub fn new() -> Self {
         Self {
-            order: VecDeque::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             entries: HashMap::new(),
             failed_order: VecDeque::new(),
             failed_entries: HashMap::new(),
@@ -274,25 +288,84 @@ impl FaviconCache {
         }
     }
 
-    /// LRU sırasını değiştirmeden ve doğrusal liste yürüyüşü yapmadan önbellekten okur.
-    pub fn peek(&self, host: &str) -> Option<Arc<Pixmap>> {
-        let key = Self::normalize_host_cow(host);
-        self.entries.get(key.as_ref()).cloned()
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes[idx].as_mut() {
+            Some(node) => (node.prev.take(), node.next.take()),
+            None => return,
+        };
+        match prev {
+            Some(p) => {
+                if let Some(p_node) = self.nodes[p].as_mut() {
+                    p_node.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(n_node) = self.nodes[n].as_mut() {
+                    n_node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
     }
 
+    fn push_back_idx(&mut self, idx: usize) {
+        let prev_tail = self.tail;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = prev_tail;
+            node.next = None;
+        } else {
+            return;
+        }
+        match prev_tail {
+            Some(t) => {
+                if let Some(t_node) = self.nodes[t].as_mut() {
+                    t_node.next = Some(idx);
+                }
+            }
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn move_to_back(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_back_idx(idx);
+    }
+
+    fn pop_front(&mut self) -> Option<LruNode> {
+        let idx = self.head?;
+        self.unlink(idx);
+        let node = self.nodes[idx].take()?;
+        self.free.push(idx);
+        Some(node)
+    }
+
+    #[cfg(test)]
+    fn mru_key(&self) -> Option<&str> {
+        self.tail
+            .and_then(|idx| self.nodes.get(idx)?.as_ref())
+            .map(|n| n.key.as_ref())
+    }
+
+    /// LRU sırasını değiştirmeden ve tahsis yapmadan önbellekten okur.
+    pub fn peek(&self, host: &str) -> Option<Arc<Pixmap>> {
+        let key = Self::normalize_host_cow(host);
+        let &idx = self.entries.get(key.as_ref())?;
+        self.nodes.get(idx)?.as_ref().map(|n| Arc::clone(&n.value))
+    }
+
+    /// O(1) gerçek LRU erişimi: eşleşen girdiyi MRU ucuna taşır.
     pub fn get(&mut self, host: &str) -> Option<Arc<Pixmap>> {
         let key = Self::normalize_host_cow(host);
-        let key_str = key.as_ref();
-        let value = self.entries.get(key_str).cloned()?;
-        if self.order.back().map(String::as_str) != Some(key_str) {
-            if let Some(pos) = self.order.iter().position(|k| k == key_str) {
-                if let Some(owned) = self.order.remove(pos) {
-                    self.order.push_back(owned);
-                }
-            } else {
-                self.order.push_back(key.into_owned());
-            }
-        }
+        let &idx = self.entries.get(key.as_ref())?;
+        let value = self.nodes.get(idx)?.as_ref().map(|n| Arc::clone(&n.value))?;
+        self.move_to_back(idx);
         Some(value)
     }
 
@@ -304,15 +377,38 @@ impl FaviconCache {
         if self.failed_entries.remove(&key).is_some() {
             Self::remove_from_order(&mut self.failed_order, &key);
         }
-        if self.entries.contains_key(&key) {
-            Self::remove_from_order(&mut self.order, &key);
-        } else if self.entries.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+        if let Some(&idx) = self.entries.get(key.as_str()) {
+            if self.nodes.get(idx).is_some_and(Option::is_some) {
+                if let Some(Some(node)) = self.nodes.get_mut(idx) {
+                    node.value = pixmap;
+                }
+                self.move_to_back(idx);
+                return;
+            }
+            self.entries.remove(key.as_str());
+        }
+        if self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.pop_front() {
+                self.entries.remove(oldest.key.as_ref());
             }
         }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, pixmap);
+        let arc_key: Arc<str> = Arc::from(key);
+        let node = LruNode {
+            key: Arc::clone(&arc_key),
+            value: pixmap,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.push_back_idx(idx);
+        self.entries.insert(arc_key, idx);
     }
 
     pub fn insert_failure(&mut self, host: &str) {
@@ -321,7 +417,10 @@ impl FaviconCache {
 
     pub(crate) fn insert_failure_at(&mut self, host: &str, now: Instant, ttl: Duration) {
         let key = Self::normalize_host(host);
-        if key.is_empty() || self.capacity == 0 || ttl.is_zero() || self.entries.contains_key(&key)
+        if key.is_empty()
+            || self.capacity == 0
+            || ttl.is_zero()
+            || self.entries.contains_key(key.as_str())
         {
             return;
         }
@@ -375,7 +474,10 @@ impl FaviconCache {
     }
 
     pub fn clear(&mut self) {
-        self.order.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
         self.entries.clear();
         self.failed_order.clear();
         self.failed_entries.clear();
@@ -473,32 +575,47 @@ impl Drop for FaviconInFlightGuard {
 }
 
 /// Görev başarısız olsa, paniklese veya iptal edilse bile bekleme kaydının temizlenmesi için
-/// sonuç kuyruğuna mutlaka bir kayıt (hata durumunda `None`) yazar ve sayacı sonra düşürür.
+/// sonuç kuyruğuna mutlaka bir kayıt (hata durumunda `None`) yazar, kilidi bırakır, sayacı düşürür
+/// ve ardından (silahsizlandırılmadıysa) uyandırıcıyı çağırır.
 struct FaviconCompletionGuard {
     tab_id: u32,
     host: String,
     results: Arc<Mutex<Vec<FaviconFetchResult>>>,
+    on_complete: Option<FaviconNotifier>,
     finished: bool,
-    _in_flight: FaviconInFlightGuard,
+    in_flight: Option<FaviconInFlightGuard>,
 }
 
 impl FaviconCompletionGuard {
+    fn push_and_notify(&mut self, icon: Option<Arc<Pixmap>>) {
+        let entry = (self.tab_id, std::mem::take(&mut self.host), icon);
+        {
+            let mut out = self.results.lock().unwrap_or_else(|p| p.into_inner());
+            out.push(entry);
+        }
+        // Release the in-flight slot and results lock before waking the event loop.
+        self.in_flight.take();
+        if let Some(notify) = self.on_complete.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify()));
+        }
+    }
+
     fn complete(mut self, icon: Option<Arc<Pixmap>>) {
         self.finished = true;
-        let mut out = self.results.lock().unwrap_or_else(|p| p.into_inner());
-        out.push((self.tab_id, std::mem::take(&mut self.host), icon));
+        self.push_and_notify(icon);
     }
 
     fn disarm(mut self) {
         self.finished = true;
+        self.on_complete = None;
     }
 }
 
 impl Drop for FaviconCompletionGuard {
     fn drop(&mut self) {
         if !self.finished {
-            let mut out = self.results.lock().unwrap_or_else(|p| p.into_inner());
-            out.push((self.tab_id, std::mem::take(&mut self.host), None));
+            self.finished = true;
+            self.push_and_notify(None);
         }
     }
 }
@@ -616,12 +733,14 @@ impl FaviconFetcher {
         })
     }
 
-    fn spawn_with<S>(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_options<S>(
         &mut self,
         tab_id: u32,
         host: String,
         url: String,
         results: Arc<Mutex<Vec<FaviconFetchResult>>>,
+        on_complete: Option<FaviconNotifier>,
         now: Instant,
         start_worker: S,
     ) -> bool
@@ -652,8 +771,9 @@ impl FaviconFetcher {
             tab_id,
             host,
             results,
+            on_complete,
             finished: false,
-            _in_flight: in_flight_guard,
+            in_flight: Some(in_flight_guard),
         };
         match jobs.try_send((completion, url)) {
             Ok(()) => {
@@ -663,6 +783,7 @@ impl FaviconFetcher {
             Err(std::sync::mpsc::TrySendError::Full((guard, _))) => {
                 // Worker yaşıyor ama kanal geçici olarak dolu: kanalı kapatma ve
                 // host için sahte negatif önbellek sonucu üretme.
+                self.record_worker_ready();
                 guard.disarm();
                 false
             }
@@ -675,6 +796,41 @@ impl FaviconFetcher {
         }
     }
 
+    #[cfg(test)]
+    fn spawn_with<S>(
+        &mut self,
+        tab_id: u32,
+        host: String,
+        url: String,
+        results: Arc<Mutex<Vec<FaviconFetchResult>>>,
+        now: Instant,
+        start_worker: S,
+    ) -> bool
+    where
+        S: FnOnce(&Self) -> Option<std::sync::mpsc::SyncSender<(FaviconCompletionGuard, String)>>,
+    {
+        self.spawn_with_options(tab_id, host, url, results, None, now, start_worker)
+    }
+
+    pub fn spawn_with_notifier(
+        &mut self,
+        tab_id: u32,
+        host: String,
+        url: String,
+        results: Arc<Mutex<Vec<FaviconFetchResult>>>,
+        on_complete: FaviconNotifier,
+    ) -> bool {
+        self.spawn_with_options(
+            tab_id,
+            host,
+            url,
+            results,
+            Some(on_complete),
+            Instant::now(),
+            Self::start_worker,
+        )
+    }
+
     pub fn spawn(
         &mut self,
         tab_id: u32,
@@ -682,7 +838,15 @@ impl FaviconFetcher {
         url: String,
         results: Arc<Mutex<Vec<FaviconFetchResult>>>,
     ) -> bool {
-        self.spawn_with(tab_id, host, url, results, Instant::now(), Self::start_worker)
+        self.spawn_with_options(
+            tab_id,
+            host,
+            url,
+            results,
+            None,
+            Instant::now(),
+            Self::start_worker,
+        )
     }
 }
 
@@ -906,9 +1070,56 @@ mod tests {
         assert!(cache.peek("site1.example").is_some());
 
         // MRU ucundaki kayıt üzerinde get() sırayı değiştirmeden dönmeli.
-        let mru_before = cache.order.back().cloned();
+        let mru_before = cache.mru_key().map(str::to_owned);
         assert!(cache.get("AFTER-PEEK.EXAMPLE.").is_some());
-        assert_eq!(cache.order.back().cloned(), mru_before);
+        assert_eq!(cache.mru_key().map(str::to_owned), mru_before);
+    }
+
+    #[test]
+    fn lru_cache_o1_promotions_overwrites_and_slot_reuse() {
+        let mut cache = FaviconCache::new();
+        let make_icon = |r: u8| {
+            let mut p = Pixmap::new(1, 1).unwrap();
+            p.fill(tiny_skia::Color::from_rgba8(r, 0, 0, 255));
+            Arc::new(p)
+        };
+
+        for i in 0..MAX_CACHED_FAVICONS {
+            cache.insert(&format!("h{i}.example"), make_icon(i as u8));
+        }
+        assert_eq!(cache.nodes.len(), MAX_CACHED_FAVICONS);
+        assert_eq!(cache.free.len(), 0);
+
+        // Promote head (h0), middle (h64), and tail (h127 -> unchanged).
+        assert!(cache.get("h0.example").is_some());
+        assert_eq!(cache.mru_key(), Some("h0.example"));
+        assert!(cache.get("H64.EXAMPLE.").is_some());
+        assert_eq!(cache.mru_key(), Some("h64.example"));
+        assert!(cache.get("h64.example").is_some());
+        assert_eq!(cache.mru_key(), Some("h64.example"));
+
+        // Overwrite existing entry updates pixel and promotes without evicting h1.
+        cache.insert("h1.example", make_icon(250));
+        assert_eq!(cache.mru_key(), Some("h1.example"));
+        assert_eq!(cache.peek("h1.example").unwrap().pixel(0, 0).unwrap().red(), 250);
+        assert!(cache.peek("h2.example").is_some());
+        assert_eq!(cache.len(), MAX_CACHED_FAVICONS);
+
+        // peek() on LRU (h2) does not promote it; next insert evicts h2 and reuses its slot.
+        assert!(cache.peek("h2.example").is_some());
+        cache.insert("new.example", make_icon(251));
+        assert!(cache.peek("h2.example").is_none());
+        assert!(cache.peek("h3.example").is_some());
+        assert_eq!(cache.nodes.len(), MAX_CACHED_FAVICONS);
+        assert_eq!(cache.free.len(), 0);
+
+        // clear() resets list links and slot pool completely.
+        cache.clear();
+        assert!(cache.is_empty());
+        assert!(cache.head.is_none());
+        assert!(cache.tail.is_none());
+        assert!(cache.nodes.is_empty());
+        assert!(cache.free.is_empty());
     }
 
     #[test]
@@ -1021,8 +1232,9 @@ mod tests {
             tab_id: 7,
             host: "panic.example".to_string(),
             results: Arc::clone(&results),
+            on_complete: None,
             finished: false,
-            _in_flight: FaviconInFlightGuard(Arc::clone(&in_flight)),
+            in_flight: Some(FaviconInFlightGuard(Arc::clone(&in_flight))),
         };
         let handle = FaviconFetcher::spawn_with_guard(&rt, panic_guard, async move {
             panic!("simulated favicon worker panic");
@@ -1043,8 +1255,9 @@ mod tests {
             tab_id: 8,
             host: "failed.example".to_string(),
             results: Arc::clone(&results),
+            on_complete: None,
             finished: false,
-            _in_flight: FaviconInFlightGuard(Arc::clone(&in_flight)),
+            in_flight: Some(FaviconInFlightGuard(Arc::clone(&in_flight))),
         };
         let handle = FaviconFetcher::spawn_with_guard(&rt, none_guard, async move { None });
         rt.block_on(handle).unwrap();
@@ -1064,8 +1277,9 @@ mod tests {
                 tab_id: 9,
                 host: "dropped.example".to_string(),
                 results: Arc::clone(&results),
+                on_complete: None,
                 finished: false,
-                _in_flight: FaviconInFlightGuard(Arc::clone(&in_flight)),
+                in_flight: Some(FaviconInFlightGuard(Arc::clone(&in_flight))),
             };
         }
         assert_eq!(in_flight.load(Ordering::Acquire), 0);
@@ -1074,6 +1288,137 @@ mod tests {
         assert_eq!(out[0].0, 9);
         assert_eq!(out[0].1, "dropped.example");
         assert!(out[0].2.is_none());
+    }
+
+    #[test]
+    fn favicon_notifier_fires_after_push_and_unlock_and_skips_disarmed_or_failed_send() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+
+        // Notifier locks `results` directly: succeeds only if result is queued,
+        // mutex is unlocked, and in_flight is decremented before notification.
+        let make_notifier = |expected_host: &'static str, wakes: &Arc<AtomicUsize>, results: &Arc<Mutex<Vec<FaviconFetchResult>>>, in_flight: &Arc<AtomicUsize>| -> FaviconNotifier {
+            let wakes = Arc::clone(wakes);
+            let results = Arc::clone(results);
+            let in_flight = Arc::clone(in_flight);
+            Arc::new(move || {
+                assert_eq!(in_flight.load(Ordering::Acquire), 0);
+                let mut out = results.try_lock().expect("results lock must be released before notify");
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].1, expected_host);
+                out.clear();
+                wakes.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+
+        // 1) Normal completion wakes once after push & unlock.
+        in_flight.store(1, Ordering::Release);
+        let guard = FaviconCompletionGuard {
+            tab_id: 1,
+            host: "ok.example".to_string(),
+            results: Arc::clone(&results),
+            on_complete: Some(make_notifier("ok.example", &wakes, &results, &in_flight)),
+            finished: false,
+            in_flight: Some(FaviconInFlightGuard(Arc::clone(&in_flight))),
+        };
+        guard.complete(None);
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+        // 2) Worker task panic wakes once via Drop after queuing None.
+        in_flight.store(1, Ordering::Release);
+        let panic_guard = FaviconCompletionGuard {
+            tab_id: 2,
+            host: "panic.example".to_string(),
+            results: Arc::clone(&results),
+            on_complete: Some(make_notifier("panic.example", &wakes, &results, &in_flight)),
+            finished: false,
+            in_flight: Some(FaviconInFlightGuard(Arc::clone(&in_flight))),
+        };
+        let handle = FaviconFetcher::spawn_with_guard(&rt, panic_guard, async move {
+            panic!("boom");
+        });
+        assert!(rt.block_on(handle).unwrap_err().is_panic());
+        assert_eq!(wakes.load(Ordering::Acquire), 2);
+
+        // 3) Queued guard dropped when worker exits early wakes once.
+        in_flight.store(1, Ordering::Release);
+        {
+            let _dropped = FaviconCompletionGuard {
+                tab_id: 3,
+                host: "drop.example".to_string(),
+                results: Arc::clone(&results),
+                on_complete: Some(make_notifier("drop.example", &wakes, &results, &in_flight)),
+                finished: false,
+                in_flight: Some(FaviconInFlightGuard(Arc::clone(&in_flight))),
+            };
+        }
+        assert_eq!(wakes.load(Ordering::Acquire), 3);
+
+        // 4) Disarmed guard, launch failure, full channel, and disconnected channel never wake.
+        let never_wakes = Arc::new(AtomicUsize::new(0));
+        let never_notify: FaviconNotifier = {
+            let never_wakes = Arc::clone(&never_wakes);
+            Arc::new(move || {
+                never_wakes.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+        in_flight.store(1, Ordering::Release);
+        let disarmed = FaviconCompletionGuard {
+            tab_id: 4,
+            host: "disarm.example".to_string(),
+            results: Arc::clone(&results),
+            on_complete: Some(Arc::clone(&never_notify)),
+            finished: false,
+            in_flight: Some(FaviconInFlightGuard(Arc::clone(&in_flight))),
+        };
+        disarmed.disarm();
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        assert!(results.lock().unwrap().is_empty());
+
+        let mut fetcher = FaviconFetcher::new(1);
+        let t0 = Instant::now();
+        assert!(!fetcher.spawn_with_options(
+            5,
+            "fail.example".to_string(),
+            "https://fail.example/favicon.ico".to_string(),
+            Arc::clone(&results),
+            Some(Arc::clone(&never_notify)),
+            t0,
+            |_| None,
+        ));
+        let t1 = t0 + Duration::from_secs(1);
+        let (full_tx, full_rx) = std::sync::mpsc::sync_channel(0);
+        assert!(!fetcher.spawn_with_options(
+            6,
+            "full.example".to_string(),
+            "https://full.example/favicon.ico".to_string(),
+            Arc::clone(&results),
+            Some(Arc::clone(&never_notify)),
+            t1,
+            |_| Some(full_tx.clone()),
+        ));
+        drop(full_rx);
+        fetcher.jobs.take();
+        assert!(!fetcher.spawn_with_options(
+            7,
+            "disc.example".to_string(),
+            "https://disc.example/favicon.ico".to_string(),
+            Arc::clone(&results),
+            Some(Arc::clone(&never_notify)),
+            t1,
+            |_| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                drop(rx);
+                Some(tx)
+            },
+        ));
+        assert_eq!(never_wakes.load(Ordering::Acquire), 0);
+        assert!(results.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1195,6 +1540,9 @@ mod tests {
         ));
         assert_eq!(launches, 4);
         assert!(fetcher.has_worker());
+        assert!(!fetcher.init_failed());
+        assert_eq!(fetcher.consecutive_failures, 0);
+        assert!(fetcher.retry_after.is_none());
         assert_eq!(fetcher.in_flight_count(), 0);
         assert!(results.lock().unwrap().is_empty());
         drop(full_rx);
@@ -1224,5 +1572,38 @@ mod tests {
         assert_eq!(FaviconFetcher::compute_retry_backoff(2), Duration::from_secs(2));
         assert_eq!(FaviconFetcher::compute_retry_backoff(7), FAVICON_RETRY_MAX_BACKOFF);
         assert_eq!(FaviconFetcher::compute_retry_backoff(100), FAVICON_RETRY_MAX_BACKOFF);
+    }
+
+    #[test]
+    fn panicking_notifier_on_drop_releases_permit_and_queues_failure() {
+        let in_flight = Arc::new(AtomicUsize::new(1));
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let called = Arc::new(AtomicUsize::new(0));
+        let notify: FaviconNotifier = {
+            let called = Arc::clone(&called);
+            Arc::new(move || {
+                called.fetch_add(1, Ordering::AcqRel);
+                panic!("simulated notifier panic");
+            })
+        };
+
+        {
+            let _dropped = FaviconCompletionGuard {
+                tab_id: 11,
+                host: "notify-panic.example".to_string(),
+                results: Arc::clone(&results),
+                on_complete: Some(notify),
+                finished: false,
+                in_flight: Some(FaviconInFlightGuard(Arc::clone(&in_flight))),
+            };
+        }
+
+        assert_eq!(called.load(Ordering::Acquire), 1);
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        let out = results.lock().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 11);
+        assert_eq!(out[0].1, "notify-panic.example");
+        assert!(out[0].2.is_none());
     }
 }
