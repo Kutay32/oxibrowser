@@ -1,4 +1,8 @@
-/// Browser UI - winit + softbuffer ile pencere yönetimi
+//! Browser UI - winit + softbuffer ile pencere yönetimi
+#[cfg(test)]
+#[path = "ui_bench.rs"]
+mod ui_bench;
+
 use crate::browser::{Browser, CookieItem, NavigationTarget, DEFAULT_ZOOM_PERCENT};
 use crate::chrome_menu::{
     self, MenuAction, MenuPopupState, BOOKMARKS_BAR_HEIGHT, POPUP_MENU_HEIGHT, POPUP_MENU_WIDTH,
@@ -135,6 +139,7 @@ enum ZoomChange {
 enum AppEvent {
     A11y(accesskit::ActionRequest),
     InstanceMailbox,
+    FaviconReady,
     WebViewBrowserProcessExited {
         tab_id: u32,
         instance_id: u64,
@@ -1161,6 +1166,10 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
             AppEvent::A11y(request) => request,
             AppEvent::InstanceMailbox => {
                 self.instance_wake_pending = true;
+                return;
+            }
+            AppEvent::FaviconReady => {
+                // about_to_wait drains queued results under the shutting_down guard.
                 return;
             }
             AppEvent::WebViewBrowserProcessExited {
@@ -2936,8 +2945,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         } else if !loading_anim_active {
             self.anim_last_frame = None;
         }
-        let background_wait = crate::hw_accel::background_poll_wait(
-            !self.pending_favicon_hosts.is_empty(),
+        let background_wait = favicon_idle_background_wait(
             self.ubol_install_running,
             !self.cws_installs_in_flight.is_empty(),
         );
@@ -4374,12 +4382,13 @@ impl BrowserApp {
         self.sidebar_anim.value().clamp(0.0, VERTICAL_SIDEBAR_WIDTH)
     }
 
-    fn sync_a11y_tree(
+    fn apply_a11y_tree_update(
         &mut self,
         chrome: &ChromeSnapshot,
         tab_layout: &tab_drag::TabStripLayout,
         logical_width: f32,
         logical_height: f32,
+        prepared_tabs: Option<Vec<crate::a11y::A11yTabSnapshot>>,
     ) {
         let toolbar_y = TAB_STRIP_HEIGHT as f64;
         let lw = logical_width as f64;
@@ -4429,29 +4438,10 @@ impl BrowserApp {
             )
         };
         let tab_scroll = build_horizontal_a11y_scroll_controls(chrome.vertical_tabs, tab_layout);
-        let vertical_ctx = if chrome.vertical_tabs {
-            let ids: Vec<u32> = chrome.tabs.iter().map(|t| t.id).collect();
-            let active_id = ids.get(chrome.active_tab_index).copied();
-            let entries = self.tab_groups.sidebar_entries(&ids, active_id);
-            let list_top = top + 42.0;
-            let list_bottom = logical_height.max(list_top);
-            let content_h = (list_bottom - list_top).max(0.0);
-            let safe_scroll = TabGroupRegistry::resolve_sidebar_scroll(
-                &entries,
-                active_id,
-                content_h,
-                self.sidebar_scroll_y,
-                false,
-            );
-            Some((entries, list_top, list_bottom, safe_scroll))
-        } else {
-            None
-        };
-
-        let unchanged = {
+        let existing_tabs = {
             let guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
             let snap = &guard.snapshot;
-            snap.scale == self.scale_factor
+            let meta_unchanged = snap.scale == self.scale_factor
                 && snap.menu_focused == self.menu_focused
                 && snap.window_title == window_title
                 && snap.url_value == url_value
@@ -4464,48 +4454,17 @@ impl BrowserApp {
                 && snap.new_tab_bounds == new_tab_bounds
                 && snap.menu_bounds == menu_bounds
                 && snap.tablist_bounds == tablist_bounds
-                && guard.tab_scroll == tab_scroll
-                && match &vertical_ctx {
-                    Some((entries, list_top, list_bottom, safe_scroll)) => {
-                        a11y_tabs_match_vertical(
-                            &snap.tabs,
-                            &chrome.tabs,
-                            chrome.active_tab_index,
-                            &self.tab_groups,
-                            entries,
-                            width,
-                            *list_top,
-                            *list_bottom,
-                            *safe_scroll,
-                        )
-                    }
-                    None => a11y_tabs_match_horizontal(
-                        &snap.tabs,
-                        &chrome.tabs,
-                        chrome.active_tab_index,
-                        tab_layout,
-                    ),
-                }
-        };
-        if unchanged {
-            return;
-        }
-
-        let tabs = match vertical_ctx {
-            Some((entries, list_top, list_bottom, safe_scroll)) => {
-                build_vertical_a11y_tabs_from_entries(
-                    &chrome.tabs,
-                    chrome.active_tab_index,
-                    &self.tab_groups,
-                    &entries,
-                    width,
-                    list_top,
-                    list_bottom,
-                    safe_scroll,
-                )
+                && guard.tab_scroll == tab_scroll;
+            if meta_unchanged && prepared_tabs.is_none() {
+                return;
             }
-            None => build_horizontal_a11y_tabs(&chrome.tabs, chrome.active_tab_index, tab_layout),
+            if prepared_tabs.is_none() {
+                Some(snap.tabs.clone())
+            } else {
+                None
+            }
         };
+        let tabs = prepared_tabs.or(existing_tabs).unwrap_or_default();
         let next_state = crate::a11y::ChromeA11yState {
             snapshot: crate::a11y::ChromeA11ySnapshot {
                 scale: self.scale_factor,
@@ -5454,6 +5413,7 @@ impl BrowserApp {
             .unwrap_or_else(|p| p.into_inner())
             .drain(..)
             .collect();
+        let mut notifier: Option<favicon_cache::FaviconNotifier> = None;
         for (tab_id, source_url, url) in requests {
             let host = {
                 let browser = self.lock_browser();
@@ -5474,11 +5434,18 @@ impl BrowserApp {
             {
                 continue;
             }
-            if self.favicon_fetcher.spawn(
+            let on_complete = Arc::clone(notifier.get_or_insert_with(|| {
+                let proxy = self.a11y_proxy.clone();
+                Arc::new(move || {
+                    let _ = proxy.send_event(AppEvent::FaviconReady);
+                })
+            }));
+            if self.favicon_fetcher.spawn_with_notifier(
                 tab_id,
                 host.clone(),
                 url,
                 self.pending_favicon_results.clone(),
+                on_complete,
             ) {
                 self.pending_favicon_hosts.insert(host);
             } else if self.favicon_fetcher.init_failed() {
@@ -8938,7 +8905,33 @@ impl BrowserApp {
         let layout = self.layer_layout();
         let top_chrome = layout.top_chrome_height;
         let split_active_flag = self.split_view.active;
-        let (frame, chrome, scroll_offset, max_scroll, page_background) = {
+        let fullscreen_active = self.fullscreen.is_active();
+        let logical_width = width as f32 / scale;
+        let logical_height = height as f32 / scale;
+
+        let now = Instant::now();
+        let dt = self
+            .anim_last_frame
+            .map(|last| now.duration_since(last).as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.001, 0.050);
+        self.anim_last_frame = Some(now);
+
+        let prev_sidebar_w = self.sidebar_anim.value();
+        let _sidebar_still_animating = self.sidebar_anim.advance(dt);
+        let sidebar_w = self.current_sidebar_width();
+
+        let (
+            frame,
+            chrome,
+            active_tab_id,
+            tab_layout,
+            sidebar_list,
+            pending_a11y_tabs,
+            scroll_offset,
+            max_scroll,
+            page_background,
+        ) = {
             let ui = self.ui.clone();
             let mut browser = ui.lock().unwrap_or_else(|p| p.into_inner());
             let chrome_px = (top_chrome * scale).round() as u32;
@@ -8949,7 +8942,64 @@ impl BrowserApp {
                 browser.viewport_height = page_height as f32;
             }
             self.advance_scroll_animation(&mut browser);
-            let mut chrome = ChromeSnapshot::from_browser(&browser);
+            let active_tab_id = browser.active_tab_id();
+            let tab_layout = horizontal_tab_layout(
+                browser.tabs.len(),
+                browser.active_tab,
+                logical_width,
+                self.tab_scroll_first,
+                self.tab_scroll_follow_active,
+            );
+            self.tab_scroll_first = tab_layout.first_index;
+            self.tab_scroll_follow_active = false;
+
+            let vertical_tabs = browser.profile.data.settings.vertical_tabs;
+            let tab_ids: Option<Vec<u32>> =
+                if vertical_tabs || (!fullscreen_active && sidebar_w >= 60.0) {
+                    Some(browser.tabs.iter().map(|t| t.id).collect())
+                } else {
+                    None
+                };
+            let sidebar_list = if let Some(ref ids) = tab_ids {
+                if vertical_tabs {
+                    let follow = self.sidebar_scroll_follow_active;
+                    let content_h = (logical_height - (top_chrome + 42.0)).max(0.0);
+                    let list = self.tab_groups.sidebar_with_options(
+                        ids,
+                        active_tab_id,
+                        sidebar_w,
+                        top_chrome,
+                        logical_height,
+                        self.sidebar_scroll_y,
+                        follow,
+                    );
+                    self.sidebar_scroll_y = list.scroll;
+                    if follow && !fullscreen_active && content_h > 0.0 {
+                        self.sidebar_scroll_follow_active = false;
+                    }
+                    Some(list)
+                } else {
+                    // Closing transition: match the previously visible scroll without mutating follow state.
+                    Some(self.tab_groups.sidebar(
+                        ids,
+                        active_tab_id,
+                        sidebar_w,
+                        top_chrome,
+                        logical_height,
+                        self.sidebar_scroll_y,
+                    ))
+                }
+            } else {
+                None
+            };
+
+            let mut chrome = ChromeSnapshot::from_browser_visible(
+                &browser,
+                &tab_layout,
+                sidebar_list.as_ref(),
+                !fullscreen_active,
+                sidebar_w,
+            );
             chrome.is_maximized = self.is_maximized;
             chrome.split_view_active = split_active_flag;
             if chrome.url_bar_focused {
@@ -8957,12 +9007,36 @@ impl BrowserApp {
                 chrome.url_selection = self.url_input.selection_range();
                 chrome.url_cursor_char = self.url_input.cursor;
             }
+            let pending_a11y_tabs = prepare_a11y_tabs_update(
+                &self.a11y_snapshot,
+                &browser.tabs,
+                chrome.active_tab_index,
+                vertical_tabs,
+                &self.tab_groups,
+                tab_ids.as_deref(),
+                active_tab_id,
+                &tab_layout,
+                sidebar_w,
+                top_chrome,
+                logical_height,
+                self.sidebar_scroll_y,
+            );
             let scroll_offset = browser.scroll_offset;
             let max_scroll = browser.max_scroll_offset();
             let page_background = browser.canvas_background_color();
 
             let frame = self.page_render_cache.prepare(&browser, width, page_height, page_background);
-            (frame, chrome, scroll_offset, max_scroll, page_background)
+            (
+                frame,
+                chrome,
+                active_tab_id,
+                tab_layout,
+                sidebar_list,
+                pending_a11y_tabs,
+                scroll_offset,
+                max_scroll,
+                page_background,
+            )
         };
         // Pikselleri yalnızca önbellek boşsa, tarayıcı kilidi bırakıldıktan sonra çiz.
         let page_pixmap = self.page_render_cache.rasterize(frame);
@@ -8988,84 +9062,26 @@ impl BrowserApp {
         }
 
         let has_active_webview = self.active_webview().is_some();
-        let active_tab_id = self.lock_browser().active_tab_id();
         let has_page_pixmap = page_pixmap.is_some();
-
-        let now = Instant::now();
-        let dt = self
-            .anim_last_frame
-            .map(|last| now.duration_since(last).as_secs_f32())
-            .unwrap_or(1.0 / 60.0)
-            .clamp(0.001, 0.050);
-        self.anim_last_frame = Some(now);
-
-        let prev_sidebar_w = self.sidebar_anim.value();
-        let _sidebar_still_animating = self.sidebar_anim.advance(dt);
-        let sidebar_w = self.current_sidebar_width();
         if (sidebar_w - prev_sidebar_w).abs() > 0.25 {
             self.update_webview_bounds();
         }
 
-        let logical_width = width as f32 / scale;
-        let logical_height = height as f32 / scale;
-        let sidebar_list = if chrome.vertical_tabs {
-            let ids: Vec<_> = chrome.tabs.iter().map(|t| t.id).collect();
-            let follow = self.sidebar_scroll_follow_active;
-            let content_h = (logical_height - (top_chrome + 42.0)).max(0.0);
-            let list = self.tab_groups.sidebar_with_options(
-                &ids,
-                active_tab_id,
-                sidebar_w,
-                top_chrome,
-                logical_height,
-                self.sidebar_scroll_y,
-                follow,
-            );
-            self.sidebar_scroll_y = list.scroll;
-            if follow && !self.fullscreen.is_active() && content_h > 0.0 {
-                self.sidebar_scroll_follow_active = false;
-            }
-            Some(list)
+        let mut tab_favicons: Vec<Option<Arc<Pixmap>>> = if fullscreen_active {
+            Vec::new()
         } else {
-            None
+            vec![None; chrome.tabs.len()]
         };
-
-        let tab_layout = horizontal_tab_layout(
-            chrome.tabs.len(),
-            chrome.active_tab_index,
-            logical_width,
-            self.tab_scroll_first,
-            self.tab_scroll_follow_active,
+        populate_visible_tab_favicons(
+            &mut tab_favicons,
+            &chrome.tabs,
+            chrome.vertical_tabs,
+            &tab_layout,
+            sidebar_list.as_ref(),
+            !fullscreen_active,
+            sidebar_w,
+            &self.favicon_cache,
         );
-        self.tab_scroll_first = tab_layout.first_index;
-        self.tab_scroll_follow_active = false;
-
-        let mut tab_favicons: Vec<Option<Arc<Pixmap>>> = vec![None; chrome.tabs.len()];
-        if !self.fullscreen.is_active() {
-            if chrome.vertical_tabs {
-                if sidebar_w >= 60.0 {
-                    if let Some(ref list) = sidebar_list {
-                        for row in &list.rows {
-                            if let Some(idx) = row.index {
-                                if let Some(t) = chrome.tabs.get(idx) {
-                                    if !t.incognito && !t.host.is_empty() {
-                                        tab_favicons[idx] = self.favicon_cache.peek(&t.host);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                for slot in &tab_layout.slots {
-                    if let Some(t) = chrome.tabs.get(slot.index) {
-                        if !t.incognito && !t.host.is_empty() {
-                            tab_favicons[slot.index] = self.favicon_cache.peek(&t.host);
-                        }
-                    }
-                }
-            }
-        }
 
         let Some(pixmap) = &mut self.pixmap else {
             return;
@@ -9217,23 +9233,26 @@ impl BrowserApp {
                 );
             }
         }
-        if !self.fullscreen.is_active() && sidebar_w > 1.0 {
-            draw_vertical_sidebar(
-                pixmap,
-                &chrome,
-                &tab_favicons,
-                &self.tab_groups,
-                active_tab_id,
-                sidebar_w,
-                top_chrome,
-                logical_height,
-                self.sidebar_scroll_y,
-                self.hovered_vertical_tab,
-                self.hovered_vertical_close,
-                self.hovered_mute_tab,
-                scale,
-                &palette,
-            );
+        if !fullscreen_active && sidebar_w > 1.0 {
+            if let Some(ref list) = sidebar_list {
+                draw_vertical_sidebar(
+                    pixmap,
+                    &chrome,
+                    &tab_favicons,
+                    &self.tab_groups,
+                    list,
+                    sidebar_w,
+                    top_chrome,
+                    logical_height,
+                    self.hovered_vertical_tab,
+                    self.hovered_vertical_close,
+                    self.hovered_mute_tab,
+                    scale,
+                    &palette,
+                );
+            } else {
+                draw_vertical_sidebar_bg(pixmap, sidebar_w, top_chrome, logical_height, scale, &palette);
+            }
         }
         if !self.fullscreen.is_active() {
             if let Some((_, _, div_x)) = self.split_view.compute_split_bounds(
@@ -9324,7 +9343,13 @@ impl BrowserApp {
                 }
             }
         }
-        self.sync_a11y_tree(&chrome, &tab_layout, logical_width, logical_height);
+        self.apply_a11y_tree_update(
+            &chrome,
+            &tab_layout,
+            logical_width,
+            logical_height,
+            pending_a11y_tabs,
+        );
         self.needs_redraw = false;
     }
 }
@@ -9414,8 +9439,118 @@ fn extract_tab_host_fast(raw: &str) -> String {
     }
 }
 
+fn favicon_idle_background_wait(
+    ubol_install_running: bool,
+    cws_installs_pending: bool,
+) -> Option<std::time::Duration> {
+    crate::hw_accel::background_poll_wait(false, ubol_install_running, cws_installs_pending)
+}
+
+fn display_tab_title(raw: &str) -> &str {
+    if raw.trim().is_empty() {
+        "Yeni Sekme"
+    } else {
+        raw
+    }
+}
+
+fn compute_visible_tab_flags(
+    tab_count: usize,
+    vertical_tabs: bool,
+    tab_layout: &tab_drag::TabStripLayout,
+    sidebar_list: Option<&crate::tab_groups::Sidebar>,
+    draw_chrome: bool,
+    sidebar_w: f32,
+) -> Vec<bool> {
+    let mut visible = vec![false; tab_count];
+    if !draw_chrome {
+        return visible;
+    }
+    if !vertical_tabs {
+        for slot in &tab_layout.slots {
+            if let Some(flag) = visible.get_mut(slot.index) {
+                *flag = true;
+            }
+        }
+    }
+    if sidebar_w >= 60.0 {
+        if let Some(list) = sidebar_list {
+            for row in &list.rows {
+                if let Some(idx) = row.index {
+                    if let Some(flag) = visible.get_mut(idx) {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+    }
+    visible
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_visible_tab_favicons(
+    tab_favicons: &mut [Option<Arc<Pixmap>>],
+    tabs: &[TabInfo],
+    vertical_tabs: bool,
+    tab_layout: &tab_drag::TabStripLayout,
+    sidebar_list: Option<&crate::tab_groups::Sidebar>,
+    draw_chrome: bool,
+    sidebar_w: f32,
+    favicon_cache: &FaviconCache,
+) {
+    if !draw_chrome {
+        return;
+    }
+    if !vertical_tabs {
+        for slot in &tab_layout.slots {
+            if let Some(t) = tabs.get(slot.index) {
+                if !t.incognito && !t.host.is_empty() {
+                    if let Some(dst) = tab_favicons.get_mut(slot.index) {
+                        *dst = favicon_cache.peek(&t.host);
+                    }
+                }
+            }
+        }
+    }
+    if sidebar_w >= 60.0 {
+        if let Some(list) = sidebar_list {
+            for row in &list.rows {
+                if let Some(idx) = row.index {
+                    if tab_favicons.get(idx).is_some_and(Option::is_none) {
+                        if let Some(t) = tabs.get(idx) {
+                            if !t.incognito && !t.host.is_empty() {
+                                if let Some(dst) = tab_favicons.get_mut(idx) {
+                                    *dst = favicon_cache.peek(&t.host);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl ChromeSnapshot {
-    fn from_browser(browser: &Browser) -> Self {
+    fn from_browser_visible(
+        browser: &Browser,
+        tab_layout: &tab_drag::TabStripLayout,
+        sidebar_list: Option<&crate::tab_groups::Sidebar>,
+        draw_chrome: bool,
+        sidebar_w: f32,
+    ) -> Self {
+        let visible = compute_visible_tab_flags(
+            browser.tabs.len(),
+            browser.profile.data.settings.vertical_tabs,
+            tab_layout,
+            sidebar_list,
+            draw_chrome,
+            sidebar_w,
+        );
+        Self::from_browser_with_visibility(browser, &visible)
+    }
+
+    fn from_browser_with_visibility(browser: &Browser, visible: &[bool]) -> Self {
         let active_tab = browser.tabs.get(browser.active_tab);
         let title = active_tab
             .map(|tab| tab.title.as_str())
@@ -9444,15 +9579,20 @@ impl ChromeSnapshot {
         let tabs = browser
             .tabs
             .iter()
-            .map(|tab| {
-                let host = extract_tab_host_fast(&tab.url);
+            .enumerate()
+            .map(|(idx, tab)| {
+                let is_visible = visible.get(idx).copied().unwrap_or(false);
+                let (title, host) = if is_visible {
+                    (
+                        display_tab_title(&tab.title).to_string(),
+                        extract_tab_host_fast(&tab.url),
+                    )
+                } else {
+                    (String::new(), String::new())
+                };
                 TabInfo {
                     id: tab.id,
-                    title: if tab.title.trim().is_empty() {
-                        "Yeni Sekme".to_string()
-                    } else {
-                        tab.title.clone()
-                    },
+                    title,
                     host,
                     loading: tab.loading,
                     incognito: tab.incognito,
@@ -10759,9 +10899,34 @@ fn horizontal_a11y_tab_bounds(
     }
 }
 
-fn a11y_tabs_match_horizontal(
+trait TabMeta {
+    fn tab_id(&self) -> u32;
+    fn tab_title(&self) -> &str;
+}
+
+impl TabMeta for TabInfo {
+    fn tab_id(&self) -> u32 {
+        self.id
+    }
+
+    fn tab_title(&self) -> &str {
+        &self.title
+    }
+}
+
+impl TabMeta for crate::browser::Tab {
+    fn tab_id(&self) -> u32 {
+        self.id
+    }
+
+    fn tab_title(&self) -> &str {
+        display_tab_title(&self.title)
+    }
+}
+
+fn a11y_tabs_match_horizontal<T: TabMeta>(
     existing: &[crate::a11y::A11yTabSnapshot],
-    tabs: &[TabInfo],
+    tabs: &[T],
     active_tab_index: usize,
     tab_layout: &tab_drag::TabStripLayout,
 ) -> bool {
@@ -10776,10 +10941,10 @@ fn a11y_tabs_match_horizontal(
         let slot = tab_layout.slots.get(slot_cursor).filter(|s| s.index == idx);
         let bounds = horizontal_a11y_tab_bounds(idx, slot, tab_layout);
         if prev.is_group
-            || prev.id != tab.id
+            || prev.id != tab.tab_id()
             || prev.selected != (idx == active_tab_index)
             || prev.bounds != bounds
-            || prev.title != tab.title
+            || prev.title != tab.tab_title()
         {
             return false;
         }
@@ -10787,8 +10952,8 @@ fn a11y_tabs_match_horizontal(
     true
 }
 
-fn build_horizontal_a11y_tabs(
-    tabs: &[TabInfo],
+fn build_horizontal_a11y_tabs<T: TabMeta>(
+    tabs: &[T],
     active_tab_index: usize,
     tab_layout: &tab_drag::TabStripLayout,
 ) -> Vec<crate::a11y::A11yTabSnapshot> {
@@ -10801,8 +10966,8 @@ fn build_horizontal_a11y_tabs(
         let slot = tab_layout.slots.get(slot_cursor).filter(|s| s.index == idx);
         let bounds = horizontal_a11y_tab_bounds(idx, slot, tab_layout);
         out.push(crate::a11y::A11yTabSnapshot {
-            id: tab.id,
-            title: tab.title.clone(),
+            id: tab.tab_id(),
+            title: tab.tab_title().to_string(),
             is_group: false,
             selected: idx == active_tab_index,
             bounds,
@@ -10837,10 +11002,62 @@ fn vertical_a11y_row_bounds(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn a11y_tabs_match_vertical(
+fn a11y_tabs_match_vertical_ungrouped<T: TabMeta>(
     existing: &[crate::a11y::A11yTabSnapshot],
-    tabs: &[TabInfo],
+    tabs: &[T],
+    active_tab_index: usize,
+    sidebar_w: f32,
+    list_top: f32,
+    list_bottom: f32,
+    safe_scroll: f32,
+) -> bool {
+    if existing.len() != tabs.len() {
+        return false;
+    }
+    let pad_x = 6.0_f32;
+    let slot_w = (sidebar_w - pad_x * 2.0).max(0.0);
+    for (idx, (prev, tab)) in existing.iter().zip(tabs.iter()).enumerate() {
+        let bounds = vertical_a11y_row_bounds(idx, pad_x, slot_w, list_top, list_bottom, safe_scroll);
+        if prev.is_group
+            || prev.id != tab.tab_id()
+            || prev.selected != (idx == active_tab_index)
+            || prev.bounds != bounds
+            || prev.title != tab.tab_title()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_vertical_a11y_tabs_ungrouped<T: TabMeta>(
+    tabs: &[T],
+    active_tab_index: usize,
+    sidebar_w: f32,
+    list_top: f32,
+    list_bottom: f32,
+    safe_scroll: f32,
+) -> Vec<crate::a11y::A11yTabSnapshot> {
+    let pad_x = 6.0_f32;
+    let slot_w = (sidebar_w - pad_x * 2.0).max(0.0);
+    let mut out = Vec::with_capacity(tabs.len());
+    for (idx, tab) in tabs.iter().enumerate() {
+        let bounds = vertical_a11y_row_bounds(idx, pad_x, slot_w, list_top, list_bottom, safe_scroll);
+        out.push(crate::a11y::A11yTabSnapshot {
+            id: tab.tab_id(),
+            is_group: false,
+            title: tab.tab_title().to_string(),
+            selected: idx == active_tab_index,
+            bounds,
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn a11y_tabs_match_vertical<T: TabMeta>(
+    existing: &[crate::a11y::A11yTabSnapshot],
+    tabs: &[T],
     active_tab_index: usize,
     tab_groups: &TabGroupRegistry,
     entries: &[crate::tab_groups::SidebarEntry],
@@ -10874,10 +11091,10 @@ fn a11y_tabs_match_vertical(
                 };
                 existing_idx += 1;
                 if prev.is_group
-                    || prev.id != tab.id
+                    || prev.id != tab.tab_id()
                     || prev.selected != (idx == active_tab_index)
                     || prev.bounds != bounds
-                    || prev.title != tab.title
+                    || prev.title != tab.tab_title()
                 {
                     return false;
                 }
@@ -10888,8 +11105,8 @@ fn a11y_tabs_match_vertical(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_vertical_a11y_tabs_from_entries(
-    tabs: &[TabInfo],
+fn build_vertical_a11y_tabs_from_entries<T: TabMeta>(
+    tabs: &[T],
     active_tab_index: usize,
     tab_groups: &TabGroupRegistry,
     entries: &[crate::tab_groups::SidebarEntry],
@@ -10914,9 +11131,9 @@ fn build_vertical_a11y_tabs_from_entries(
         } else if let Some(idx) = entry.index {
             if let Some(tab) = tabs.get(idx) {
                 out.push(crate::a11y::A11yTabSnapshot {
-                    id: tab.id,
+                    id: tab.tab_id(),
                     is_group: false,
-                    title: tab.title.clone(),
+                    title: tab.tab_title().to_string(),
                     selected: idx == active_tab_index,
                     bounds,
                 });
@@ -10924,6 +11141,121 @@ fn build_vertical_a11y_tabs_from_entries(
         }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_a11y_tabs_update(
+    a11y_snapshot: &Arc<Mutex<crate::a11y::ChromeA11yState>>,
+    tabs: &[crate::browser::Tab],
+    active_tab_index: usize,
+    vertical_tabs: bool,
+    tab_groups: &TabGroupRegistry,
+    tab_ids: Option<&[u32]>,
+    active_tab_id: Option<u32>,
+    tab_layout: &tab_drag::TabStripLayout,
+    sidebar_w: f32,
+    top_chrome: f32,
+    logical_height: f32,
+    sidebar_scroll_y: f32,
+) -> Option<Vec<crate::a11y::A11yTabSnapshot>> {
+    let list_top = top_chrome + 42.0;
+    let list_bottom = logical_height.max(list_top);
+    let content_h = (list_bottom - list_top).max(0.0);
+    let vertical_grouped = vertical_tabs && !tab_groups.groups().is_empty();
+    let owned_ids;
+    let entries = if vertical_grouped {
+        let ids = match tab_ids {
+            Some(ids) => ids,
+            None => {
+                owned_ids = tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+                &owned_ids
+            }
+        };
+        Some(tab_groups.sidebar_entries(ids, active_tab_id))
+    } else {
+        None
+    };
+    let safe_scroll = if vertical_tabs {
+        match &entries {
+            Some(entries) => TabGroupRegistry::resolve_sidebar_scroll(
+                entries,
+                active_tab_id,
+                content_h,
+                sidebar_scroll_y,
+                false,
+            ),
+            None => {
+                let max_scroll =
+                    (tabs.len() as f32 * crate::tab_groups::VERTICAL_TAB_HEIGHT - content_h).max(0.0);
+                let s = if sidebar_scroll_y.is_finite() {
+                    sidebar_scroll_y
+                } else {
+                    0.0
+                };
+                s.clamp(0.0, max_scroll)
+            }
+        }
+    } else {
+        0.0
+    };
+
+    let unchanged = {
+        let guard = a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        let existing = &guard.snapshot.tabs;
+        if vertical_tabs {
+            match &entries {
+                Some(entries) => a11y_tabs_match_vertical(
+                    existing,
+                    tabs,
+                    active_tab_index,
+                    tab_groups,
+                    entries,
+                    sidebar_w,
+                    list_top,
+                    list_bottom,
+                    safe_scroll,
+                ),
+                None => a11y_tabs_match_vertical_ungrouped(
+                    existing,
+                    tabs,
+                    active_tab_index,
+                    sidebar_w,
+                    list_top,
+                    list_bottom,
+                    safe_scroll,
+                ),
+            }
+        } else {
+            a11y_tabs_match_horizontal(existing, tabs, active_tab_index, tab_layout)
+        }
+    };
+    if unchanged {
+        return None;
+    }
+    Some(if vertical_tabs {
+        match &entries {
+            Some(entries) => build_vertical_a11y_tabs_from_entries(
+                tabs,
+                active_tab_index,
+                tab_groups,
+                entries,
+                sidebar_w,
+                list_top,
+                list_bottom,
+                safe_scroll,
+            ),
+            None => build_vertical_a11y_tabs_ungrouped(
+                tabs,
+                active_tab_index,
+                sidebar_w,
+                list_top,
+                list_bottom,
+                safe_scroll,
+            ),
+        }
+    } else {
+        build_horizontal_a11y_tabs(tabs, active_tab_index, tab_layout)
+    })
 }
 
 #[cfg(test)]
@@ -11545,20 +11877,11 @@ fn draw_tab_strip(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_vertical_sidebar(
+fn draw_vertical_sidebar_bg(
     pixmap: &mut Pixmap,
-    chrome: &ChromeSnapshot,
-    tab_favicons: &[Option<Arc<Pixmap>>],
-    tab_groups: &TabGroupRegistry,
-    active_tab_id: Option<u32>,
     sidebar_w: f32,
     top_chrome: f32,
     logical_height: f32,
-    scroll_y: f32,
-    hovered_tab: Option<usize>,
-    hovered_close: Option<usize>,
-    hovered_mute: Option<usize>,
     scale: f32,
     palette: &ThemePalette,
 ) {
@@ -11575,14 +11898,34 @@ fn draw_vertical_sidebar(
         sh,
         palette.toolbar_border,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vertical_sidebar(
+    pixmap: &mut Pixmap,
+    chrome: &ChromeSnapshot,
+    tab_favicons: &[Option<Arc<Pixmap>>],
+    tab_groups: &TabGroupRegistry,
+    sidebar: &crate::tab_groups::Sidebar,
+    sidebar_w: f32,
+    top_chrome: f32,
+    logical_height: f32,
+    hovered_tab: Option<usize>,
+    hovered_close: Option<usize>,
+    hovered_mute: Option<usize>,
+    scale: f32,
+    palette: &ThemePalette,
+) {
+    draw_vertical_sidebar_bg(pixmap, sidebar_w, top_chrome, logical_height, scale, palette);
 
     if sidebar_w < 60.0 {
         return;
     }
 
-    let tab_ids: Vec<u32> = chrome.tabs.iter().map(|t| t.id).collect();
-    let list = tab_groups.sidebar(&tab_ids, active_tab_id, sidebar_w, top_chrome, logical_height, scroll_y);
-    for row in &list.rows {
+    let sx = 0.0;
+    let sy = top_chrome * scale;
+    let sw = sidebar_w * scale;
+    for row in &sidebar.rows {
         let slot = &row.slot;
         if let Some(group) = row.header.and_then(|id| tab_groups.group(id)) {
             let title = format!("{} {}", if group.collapsed { "+" } else { "−" }, group.title);
@@ -13861,11 +14204,10 @@ mod tests {
             &chrome,
             &empty_icons,
             &groups,
-            Some(2),
+            &list,
             VERTICAL_SIDEBAR_WIDTH,
             86.0,
             400.0,
-            0.0,
             Some(0),
             Some(0),
             None,
@@ -14869,6 +15211,200 @@ mod tests {
         assert_eq!(
             html_tracker.on_native_navigation_completed_with_id(Some(1), "", true, false, 210),
             None
+        );
+    }
+
+    #[test]
+    fn visible_metadata_flags_transition_favicons_and_offscreen_a11y_stay_consistent() {
+        let layout = horizontal_tab_layout(40, 39, 900.0, 0, true);
+        let ids: Vec<u32> = (1..=40).collect();
+        let mut groups = TabGroupRegistry::default();
+        let gid = groups.create_group("İş", TabGroupColor::Blue);
+        groups.assign_tab(1, gid);
+        groups.assign_tab(2, gid);
+        let sidebar = groups.sidebar(&ids, Some(40), VERTICAL_SIDEBAR_WIDTH, 86.0, 260.0, 0.0);
+        assert!(sidebar.rows.iter().any(|r| r.index == Some(0)));
+        assert!(layout.slots.iter().all(|s| s.index != 0));
+
+        // Closing transition (!vertical_tabs && sidebar_w >= 60): both horizontal slots and sidebar rows are visible.
+        let trans_flags = compute_visible_tab_flags(40, false, &layout, Some(&sidebar), true, VERTICAL_SIDEBAR_WIDTH);
+        assert!(trans_flags[0]);
+        assert!(trans_flags[39]);
+        assert!(!trans_flags[15]);
+
+        // Fullscreen hides all chrome metadata & favicon work.
+        let fs_flags = compute_visible_tab_flags(40, false, &layout, Some(&sidebar), false, VERTICAL_SIDEBAR_WIDTH);
+        assert!(fs_flags.iter().all(|&f| !f));
+
+        // Opening transition (vertical_tabs && sidebar_w < 60): neither strip nor rows are drawn.
+        let open_flags = compute_visible_tab_flags(40, true, &layout, Some(&sidebar), true, 40.0);
+        assert!(open_flags.iter().all(|&f| !f));
+
+        // Favicons respect transition visibility and keep incognito isolated.
+        let mut cache = FaviconCache::new();
+        let icon = Arc::new(Pixmap::new(1, 1).unwrap());
+        cache.insert("site.example", Arc::clone(&icon));
+        let tabs: Vec<TabInfo> = (0..40)
+            .map(|i| TabInfo {
+                id: (i + 1) as u32,
+                title: String::new(),
+                host: "site.example".to_string(),
+                loading: false,
+                incognito: i == 1,
+                pinned: false,
+                audible: false,
+                muted: false,
+            })
+            .collect();
+        let mut favs = vec![None; 40];
+        populate_visible_tab_favicons(
+            &mut favs,
+            &tabs,
+            false,
+            &layout,
+            Some(&sidebar),
+            true,
+            VERTICAL_SIDEBAR_WIDTH,
+            &cache,
+        );
+        assert!(favs[0].is_some()); // visible in closing sidebar
+        assert!(favs[1].is_none()); // incognito stays isolated
+        assert!(favs[39].is_some()); // visible in horizontal strip
+        assert!(favs[15].is_none()); // offscreen skipped
+
+        // Offscreen a11y reads real titles from browser::Tab (including empty -> "Yeni Sekme") and detects changes.
+        let mut raw_tabs: Vec<crate::browser::Tab> = (0..40)
+            .map(|i| crate::browser::Tab {
+                id: (i + 1) as u32,
+                title: if i == 0 { String::new() } else { format!("Başlık {i}") },
+                url: format!("https://site{i}.example/"),
+                history: vec![format!("https://site{i}.example/")],
+                history_pos: 0,
+                zoom_percent: DEFAULT_ZOOM_PERCENT,
+                loading: false,
+                incognito: false,
+                pinned: false,
+                group_id: (i < 2).then_some(gid),
+                audible: false,
+                muted: false,
+                favicon_url: None,
+            })
+            .collect();
+        let a11y_state = Arc::new(Mutex::new(crate::a11y::ChromeA11yState {
+            snapshot: crate::a11y::ChromeA11ySnapshot {
+                scale: 1.0,
+                menu_focused: false,
+                window_title: "OxiBrowser".to_string(),
+                url_value: String::new(),
+                url_focused: false,
+                url_bounds: (0.0, 0.0, 0.0, 0.0),
+                tabs: Vec::new(),
+                back_bounds: (0.0, 0.0, 0.0, 0.0),
+                forward_bounds: (0.0, 0.0, 0.0, 0.0),
+                reload_bounds: (0.0, 0.0, 0.0, 0.0),
+                home_bounds: (0.0, 0.0, 0.0, 0.0),
+                new_tab_bounds: (0.0, 0.0, 0.0, 0.0),
+                menu_bounds: (0.0, 0.0, 0.0, 0.0),
+                tablist_bounds: (0.0, 0.0, 0.0, 0.0),
+            },
+            tab_scroll: crate::a11y::A11yTabScrollControls::default(),
+        }));
+        let built_h = prepare_a11y_tabs_update(
+            &a11y_state,
+            &raw_tabs,
+            39,
+            false,
+            &groups,
+            None,
+            Some(40),
+            &layout,
+            0.0,
+            CHROME_HEIGHT,
+            600.0,
+            0.0,
+        )
+        .expect("initial horizontal a11y tabs");
+        assert_eq!(built_h.len(), 40);
+        assert_eq!(built_h[0].title, "Yeni Sekme");
+        assert_eq!(built_h[15].title, "Başlık 15");
+        a11y_state.lock().unwrap().snapshot.tabs = built_h;
+        assert!(prepare_a11y_tabs_update(
+            &a11y_state,
+            &raw_tabs,
+            39,
+            false,
+            &groups,
+            None,
+            Some(40),
+            &layout,
+            0.0,
+            CHROME_HEIGHT,
+            600.0,
+            0.0,
+        )
+        .is_none());
+        raw_tabs[0].title = "Güncellendi".to_string();
+        let updated_h = prepare_a11y_tabs_update(
+            &a11y_state,
+            &raw_tabs,
+            39,
+            false,
+            &groups,
+            None,
+            Some(40),
+            &layout,
+            0.0,
+            CHROME_HEIGHT,
+            600.0,
+            0.0,
+        )
+        .expect("offscreen title update must refresh a11y");
+        assert_eq!(updated_h[0].title, "Güncellendi");
+
+        let vertical = |tabs: &[crate::browser::Tab], registry: &TabGroupRegistry, scroll| {
+            prepare_a11y_tabs_update(
+                &a11y_state, tabs, 39, true, registry, Some(&ids), Some(40), &layout,
+                VERTICAL_SIDEBAR_WIDTH, CHROME_HEIGHT, 260.0, scroll,
+            )
+        };
+        let plain = TabGroupRegistry::default();
+        let ungrouped = vertical(&raw_tabs, &plain, 0.0).unwrap();
+        assert_eq!(ungrouped.len(), 40);
+        a11y_state.lock().unwrap().snapshot.tabs = ungrouped;
+        assert!(vertical(&raw_tabs, &plain, 0.0).is_none());
+        assert!(vertical(&raw_tabs, &plain, 34.0).is_some());
+
+        let expanded = vertical(&raw_tabs, &groups, 0.0).unwrap();
+        assert_eq!(expanded.len(), 41);
+        assert!(expanded[0].is_group && expanded[0].selected);
+        a11y_state.lock().unwrap().snapshot.tabs = expanded;
+        assert!(vertical(&raw_tabs, &groups, 0.0).is_none());
+        groups.toggle_collapse(gid);
+        let collapsed = vertical(&raw_tabs, &groups, 0.0).unwrap();
+        assert_eq!(collapsed.len(), 39);
+        assert!(collapsed[0].is_group && !collapsed[0].selected);
+        a11y_state.lock().unwrap().snapshot.tabs = collapsed;
+        raw_tabs[35].title = "Dikey".to_string();
+        let changed = vertical(&raw_tabs, &groups, 0.0).unwrap();
+        assert_eq!(changed.iter().find(|t| t.id == 36).unwrap().title, "Dikey");
+    }
+
+    #[test]
+    fn favicon_idle_background_wait_skips_favicon_and_preserves_installers() {
+        let now = Instant::now();
+        let idle = favicon_idle_background_wait(false, false);
+        assert_eq!(idle, None);
+        assert_eq!(
+            crate::hw_accel::next_wait_deadline(now, &[idle, None, None, None, None, None]),
+            None
+        );
+        assert_eq!(
+            favicon_idle_background_wait(true, false),
+            Some(crate::hw_accel::BACKGROUND_POLL_INTERVAL)
+        );
+        assert_eq!(
+            favicon_idle_background_wait(false, true),
+            Some(crate::hw_accel::BACKGROUND_POLL_INTERVAL)
         );
     }
 }
