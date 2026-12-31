@@ -2,6 +2,7 @@ pub mod a11y;
 pub mod adblock;
 pub mod autofill;
 pub mod autofill_banner;
+pub mod bookmarks_html;
 pub mod browser;
 pub mod chrome_import;
 pub mod chrome_menu;

@@ -1128,8 +1128,10 @@ mod tests {
 
     fn bm(title: &str, url: &str) -> Bookmark {
         Bookmark {
+            id: 0,
             title: title.to_string(),
             url: url.to_string(),
+            folder: String::new(),
             created_at: 1,
         }
     }

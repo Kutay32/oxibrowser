@@ -1321,6 +1321,305 @@ pub fn pick_folder_dialog(initial_dir: Option<&std::path::Path>) -> Option<std::
     }
 }
 
+/// Dışa aktarılacak yer imi HTML dosya yolunu doğrular.
+pub fn validate_bookmark_export_path(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("Dosya yolu boş olamaz.".to_string());
+    }
+    if path.to_string_lossy().contains('\0') {
+        return Err("Dosya yolu geçersiz karakter içeriyor.".to_string());
+    }
+    if !path.is_absolute() {
+        return Err("Dışa aktarma yolu mutlak olmalıdır.".to_string());
+    }
+    if path.is_dir() {
+        return Err("Seçilen yol bir dosya değil, klasör.".to_string());
+    }
+    let Some(parent) = path.parent() else {
+        return Err("Hedef üst klasör bulunamadı.".to_string());
+    };
+    if !parent.is_dir() {
+        return Err("Hedef klasör mevcut değil.".to_string());
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+fn build_zenity_save_args(
+    title: &str,
+    default_filename: &str,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        std::ffi::OsString::from("--file-selection"),
+        std::ffi::OsString::from("--save"),
+        std::ffi::OsString::from("--confirm-overwrite"),
+        std::ffi::OsString::from(format!("--title={title}")),
+        std::ffi::OsString::from(format!("--filename={default_filename}")),
+        std::ffi::OsString::from("--file-filter=HTML dosyaları | *.html *.htm"),
+    ]
+}
+
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+fn build_kdialog_save_args(
+    title: &str,
+    default_filename: &str,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        std::ffi::OsString::from("--getsavefilename"),
+        std::ffi::OsString::from(default_filename),
+        std::ffi::OsString::from("*.html *.htm|HTML dosyaları"),
+        std::ffi::OsString::from("--title"),
+        std::ffi::OsString::from(title),
+    ]
+}
+
+#[cfg(any(all(unix, not(target_os = "ios"), not(target_os = "android")), test))]
+fn build_kdialog_overwrite_confirm_args(
+    title: &str,
+    target_path: &std::path::Path,
+) -> Vec<std::ffi::OsString> {
+    let prompt = format!(
+        "{} zaten var. Üzerine yazılsın mı?",
+        target_path.display()
+    );
+    vec![
+        std::ffi::OsString::from("--yesno"),
+        std::ffi::OsString::from(prompt),
+        std::ffi::OsString::from("--title"),
+        std::ffi::OsString::from(title),
+    ]
+}
+
+/// Yerel "Farklı Kaydet" diyalogu (üzerine yazma onaylı).
+/// Windows: `IFileSaveDialog` + `FOS_OVERWRITEPROMPT` + sahip pencere (`owner`).
+/// Not: `COMDLG_FILTERSPEC`/`SetFileTypes` için `Win32_UI_Shell_Common` özelliği gerekir;
+/// bağımlılık eklenmediği için `SetDefaultExtension` ile uzantı ayarlanır.
+/// macOS: `osascript` `choose file name`, Linux: `zenity --save --confirm-overwrite` /
+/// `kdialog --getsavefilename` (hedef varsa açık `--yesno` üzerine yazma onayı).
+pub fn save_file_dialog(
+    owner: Option<&winit::window::Window>,
+    title: &str,
+    default_filename: &str,
+    default_ext: &str,
+) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            FileSaveDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+            FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+        };
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = hr.is_ok();
+            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                return None;
+            }
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+            let _com = ComGuard(should_uninit);
+
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut opts = dialog.GetOptions().unwrap_or_default();
+            opts |= FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+            dialog.SetOptions(opts).ok()?;
+            let title_h = HSTRING::from(title);
+            let _ = dialog.SetTitle(&title_h);
+            let file_h = HSTRING::from(default_filename);
+            let _ = dialog.SetFileName(&file_h);
+            if !default_ext.is_empty() {
+                let ext_h = HSTRING::from(default_ext.trim_start_matches('.'));
+                let _ = dialog.SetDefaultExtension(&ext_h);
+            }
+            let owner_hwnd = owner
+                .and_then(raw_hwnd_isize)
+                .map(|raw| HWND(raw as *mut core::ffi::c_void));
+            if dialog.Show(owner_hwnd).is_err() {
+                return None;
+            }
+            let result = dialog.GetResult().ok()?;
+            let pwstr = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let selected = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            selected.map(std::path::PathBuf::from)
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (owner, default_ext);
+        const SCRIPT: &str = "on run argv\n\
+set chosen to choose file name with prompt (item 1 of argv) default name (item 2 of argv)\n\
+return POSIX path of chosen\n\
+end run";
+        let args = vec![
+            std::ffi::OsString::from("-e"),
+            std::ffi::OsString::from(SCRIPT),
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from(title),
+            std::ffi::OsString::from(default_filename),
+        ];
+        match unix_cmd::run_picker("/usr/bin/osascript", &args, MAX_PICKER_OUTPUT_BYTES) {
+            unix_cmd::PickerRun::Selected(out) => parse_picker_folder_output(&out),
+            unix_cmd::PickerRun::CanceledOrFailed | unix_cmd::PickerRun::NotFound => None,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        let _ = (owner, default_ext);
+        let zenity_args = build_zenity_save_args(title, default_filename);
+        match unix_cmd::run_picker("zenity", &zenity_args, MAX_PICKER_OUTPUT_BYTES) {
+            unix_cmd::PickerRun::Selected(out) => return parse_picker_folder_output(&out),
+            unix_cmd::PickerRun::CanceledOrFailed => return None,
+            unix_cmd::PickerRun::NotFound => {}
+        }
+        let kdialog_args = build_kdialog_save_args(title, default_filename);
+        let selected = match unix_cmd::run_picker("kdialog", &kdialog_args, MAX_PICKER_OUTPUT_BYTES)
+        {
+            unix_cmd::PickerRun::Selected(out) => parse_picker_folder_output(&out)?,
+            unix_cmd::PickerRun::CanceledOrFailed | unix_cmd::PickerRun::NotFound => return None,
+        };
+        if selected.exists() {
+            let confirm_args = build_kdialog_overwrite_confirm_args(title, &selected);
+            if !matches!(
+                unix_cmd::run_picker("kdialog", &confirm_args, MAX_PICKER_OUTPUT_BYTES),
+                unix_cmd::PickerRun::Selected(_)
+            ) {
+                return None;
+            }
+        }
+        Some(selected)
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "ios"), not(target_os = "android")))))]
+    {
+        let _ = (owner, title, default_filename, default_ext);
+        None
+    }
+}
+
+/// Yerel "Dosya Aç" diyalogu (yalnızca mevcut dosya seçilir).
+/// Windows'ta sahip pencere (`owner`) modal bağ olarak iletilir.
+pub fn open_file_dialog(
+    owner: Option<&winit::window::Window>,
+    title: &str,
+) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+            FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+        };
+
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = hr.is_ok();
+            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                return None;
+            }
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+            let _com = ComGuard(should_uninit);
+
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut opts = dialog.GetOptions().unwrap_or_default();
+            opts |= FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+            dialog.SetOptions(opts).ok()?;
+            let title_h = HSTRING::from(title);
+            let _ = dialog.SetTitle(&title_h);
+            let owner_hwnd = owner
+                .and_then(raw_hwnd_isize)
+                .map(|raw| HWND(raw as *mut core::ffi::c_void));
+            if dialog.Show(owner_hwnd).is_err() {
+                return None;
+            }
+            let result = dialog.GetResult().ok()?;
+            let pwstr = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let selected = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            selected.map(std::path::PathBuf::from)
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = owner;
+        const SCRIPT: &str = "on run argv\n\
+set chosen to choose file with prompt (item 1 of argv) of type {\"public.html\"}\n\
+return POSIX path of chosen\n\
+end run";
+        let args = vec![
+            std::ffi::OsString::from("-e"),
+            std::ffi::OsString::from(SCRIPT),
+            std::ffi::OsString::from("--"),
+            std::ffi::OsString::from(title),
+        ];
+        match unix_cmd::run_picker("/usr/bin/osascript", &args, MAX_PICKER_OUTPUT_BYTES) {
+            unix_cmd::PickerRun::Selected(out) => {
+                parse_picker_folder_output(&out).filter(|p| p.is_file())
+            }
+            unix_cmd::PickerRun::CanceledOrFailed | unix_cmd::PickerRun::NotFound => None,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        let _ = owner;
+        let zenity_args = vec![
+            std::ffi::OsString::from("--file-selection"),
+            std::ffi::OsString::from(format!("--title={title}")),
+            std::ffi::OsString::from("--file-filter=HTML dosyaları | *.html *.htm"),
+        ];
+        match unix_cmd::run_picker("zenity", &zenity_args, MAX_PICKER_OUTPUT_BYTES) {
+            unix_cmd::PickerRun::Selected(out) => {
+                return parse_picker_folder_output(&out).filter(|p| p.is_file());
+            }
+            unix_cmd::PickerRun::CanceledOrFailed => return None,
+            unix_cmd::PickerRun::NotFound => {}
+        }
+        let kdialog_args = vec![
+            std::ffi::OsString::from("--getopenfilename"),
+            std::ffi::OsString::from("."),
+            std::ffi::OsString::from("*.html *.htm|HTML dosyaları"),
+            std::ffi::OsString::from("--title"),
+            std::ffi::OsString::from(title),
+        ];
+        match unix_cmd::run_picker("kdialog", &kdialog_args, MAX_PICKER_OUTPUT_BYTES) {
+            unix_cmd::PickerRun::Selected(out) => {
+                parse_picker_folder_output(&out).filter(|p| p.is_file())
+            }
+            unix_cmd::PickerRun::CanceledOrFailed | unix_cmd::PickerRun::NotFound => None,
+        }
+    }
+    #[cfg(not(any(windows, all(unix, not(target_os = "ios"), not(target_os = "android")))))]
+    {
+        let _ = (owner, title);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1583,5 +1882,33 @@ mod tests {
             unix_io_poll_interval(Duration::from_millis(25), Duration::from_millis(3)),
             Duration::from_millis(3)
         );
+    }
+
+    #[test]
+    fn validate_bookmark_export_path_rejects_unsafe_paths_and_accepts_html() {
+        let dir = std::env::temp_dir();
+        assert!(validate_bookmark_export_path(std::path::Path::new("")).is_err());
+        assert!(validate_bookmark_export_path(std::path::Path::new("relative.html")).is_err());
+        assert!(validate_bookmark_export_path(&dir).is_err());
+        let ok_path = dir.join("oxibrowser-phase50-export-check.html");
+        assert_eq!(validate_bookmark_export_path(&ok_path).unwrap(), ok_path);
+        let missing_parent = dir.join("nonexistent-dir-oxi-phase50-987654").join("bm.html");
+        assert!(validate_bookmark_export_path(&missing_parent).is_err());
+
+        let z_args = build_zenity_save_args("Dışa Aktar", "bm.html");
+        assert!(z_args.iter().any(|a| a == "--confirm-overwrite"));
+        assert!(z_args
+            .iter()
+            .any(|a| a.to_string_lossy().contains("*.html *.htm")));
+        let k_args = build_kdialog_save_args("Dışa Aktar", "bm.html");
+        assert!(k_args.iter().any(|a| a == "--getsavefilename"));
+        assert!(k_args
+            .iter()
+            .any(|a| a.to_string_lossy().contains("*.html *.htm")));
+        let kc_args = build_kdialog_overwrite_confirm_args("Dışa Aktar", &ok_path);
+        assert!(kc_args.iter().any(|a| a == "--yesno"));
+        assert!(kc_args
+            .iter()
+            .any(|a| a.to_string_lossy().contains("oxibrowser-phase50-export-check.html")));
     }
 }
