@@ -1283,6 +1283,92 @@ impl PaletteCache {
         self.history_build_count
     }
 
+    fn ensure_index(
+        &mut self,
+        browser: &crate::browser::Browser,
+    ) {
+        let bookmarks = &browser.profile.data.bookmarks;
+        let history = &browser.profile.data.history;
+        let hist_len = history.len().min(100);
+        let bm_at = |i: usize| (bookmarks[i].title.as_str(), bookmarks[i].url.as_str());
+        let hist_at = |i: usize| {
+            let h = &history[history.len() - 1 - i];
+            (h.title.as_str(), h.url.as_str())
+        };
+        let (bm_rev, hist_rev) = browser.search_data_revision();
+        let owner_id = Some(browser.search_data_owner_id());
+        let owner_changed = self.browser_id != owner_id;
+        let bm_rebuild = owner_changed
+            || self.index.is_none()
+            || self.bookmarks_rev != bm_rev
+            || self.bookmarks_len != bookmarks.len();
+        let hist_rebuild = bm_rebuild
+            || self.history_rev != hist_rev
+            || self.history_total_len != history.len();
+        if bm_rebuild || hist_rebuild {
+            let idx = self.index.get_or_insert_with(PaletteIndex::default);
+            if bm_rebuild {
+                idx.rebuild_bookmarks(bookmarks.len(), &bm_at);
+                self.bookmarks_rev = bm_rev;
+                self.bookmarks_len = bookmarks.len();
+                #[cfg(test)]
+                {
+                    self.bookmark_build_count = self.bookmark_build_count.saturating_add(1);
+                }
+            }
+            if hist_rebuild {
+                idx.rebuild_history(hist_len, &hist_at, &bm_at);
+                self.history_rev = hist_rev;
+                self.history_total_len = history.len();
+                #[cfg(test)]
+                {
+                    self.history_build_count = self.history_build_count.saturating_add(1);
+                }
+            }
+            self.browser_id = owner_id;
+            #[cfg(test)]
+            {
+                self.build_count = self.build_count.saturating_add(1);
+            }
+        }
+    }
+
+    fn filter_indexed_items(
+        &mut self,
+        needle: &str,
+        browser: &crate::browser::Browser,
+        open_tabs: &[(u32, &str, &str)],
+        cap: usize,
+    ) -> Vec<CommandItem> {
+        if cap == 0 || needle.is_empty() {
+            return Vec::new();
+        }
+        self.ensure_index(browser);
+        let bookmarks = &browser.profile.data.bookmarks;
+        let history = &browser.profile.data.history;
+        let bm_at = |i: usize| (bookmarks[i].title.as_str(), bookmarks[i].url.as_str());
+        let hist_at = |i: usize| {
+            let h = &history[history.len() - 1 - i];
+            (h.title.as_str(), h.url.as_str())
+        };
+        self.index
+            .as_ref()
+            .map(|idx| {
+                idx.filter_parsed(
+                    needle,
+                    open_tabs,
+                    &bm_at,
+                    &hist_at,
+                    cap,
+                    &mut self.title_buf,
+                    &mut self.sec_buf,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    // Reference ordering for the legacy palette equivalence tests.
+    #[cfg(test)]
     pub(crate) fn filter_for_browser(
         &mut self,
         query: &str,
@@ -1307,65 +1393,12 @@ impl PaletteCache {
             actions.truncate(cap);
         } else {
             let remaining = cap - actions.len();
-            let (tabs_only, needle) = parse_query_mode(query.trim(), &mut self.query_buf);
+            let mut lowered = String::new();
+            let (tabs_only, needle) = parse_query_mode(query.trim(), &mut lowered);
             if tabs_only || needle.is_empty() {
                 actions.extend(filter_quick_and_tabs_parsed(tabs_only, needle, &tabs, remaining));
             } else {
-                let bookmarks = &browser.profile.data.bookmarks;
-                let history = &browser.profile.data.history;
-                let hist_len = history.len().min(100);
-                let bm_at = |i: usize| (bookmarks[i].title.as_str(), bookmarks[i].url.as_str());
-                let hist_at = |i: usize| {
-                    let h = &history[history.len() - 1 - i];
-                    (h.title.as_str(), h.url.as_str())
-                };
-                let (bm_rev, hist_rev) = browser.search_data_revision();
-                let owner_id = Some(browser.search_data_owner_id());
-                let owner_changed = self.browser_id != owner_id;
-                let bm_rebuild = owner_changed
-                    || self.index.is_none()
-                    || self.bookmarks_rev != bm_rev
-                    || self.bookmarks_len != bookmarks.len();
-                let hist_rebuild = bm_rebuild
-                    || self.history_rev != hist_rev
-                    || self.history_total_len != history.len();
-                if bm_rebuild || hist_rebuild {
-                    let idx = self.index.get_or_insert_with(PaletteIndex::default);
-                    if bm_rebuild {
-                        idx.rebuild_bookmarks(bookmarks.len(), &bm_at);
-                        self.bookmarks_rev = bm_rev;
-                        self.bookmarks_len = bookmarks.len();
-                        #[cfg(test)]
-                        {
-                            self.bookmark_build_count = self.bookmark_build_count.saturating_add(1);
-                        }
-                    }
-                    if hist_rebuild {
-                        idx.rebuild_history(hist_len, &hist_at, &bm_at);
-                        self.history_rev = hist_rev;
-                        self.history_total_len = history.len();
-                        #[cfg(test)]
-                        {
-                            self.history_build_count = self.history_build_count.saturating_add(1);
-                        }
-                    }
-                    self.browser_id = owner_id;
-                    #[cfg(test)]
-                    {
-                        self.build_count = self.build_count.saturating_add(1);
-                    }
-                }
-                if let Some(ref idx) = self.index {
-                    actions.extend(idx.filter_parsed(
-                        needle,
-                        &tabs,
-                        &bm_at,
-                        &hist_at,
-                        remaining,
-                        &mut self.title_buf,
-                        &mut self.sec_buf,
-                    ));
-                }
+                actions.extend(self.filter_indexed_items(needle, browser, &tabs, remaining));
             }
         }
         let active_pinned = browser.active_tab().is_some_and(|t| t.pinned);
@@ -1525,17 +1558,18 @@ impl PaletteCache {
     ) -> Vec<CommandItem> {
         let window_id = browser.window_owner_id();
         let active_id = browser.active_tab_id();
-        browser.mru_tab_ids_into(&mut self.mru_buf);
+        let visited_len = browser.mru_tab_ids_with_visited_len(&mut self.mru_buf);
         let mut items = Vec::with_capacity(self.mru_buf.len());
         for (rank, &tab_id) in self.mru_buf.iter().enumerate() {
             if let Some(tab) = browser.tab(tab_id) {
+                let mru_rank = (rank < visited_len).then_some(rank);
                 items.push(Self::build_rich_tab_item(
                     browser,
                     tab,
                     window_id,
                     active_id,
                     sleeping_ids,
-                    Some(rank),
+                    mru_rank,
                     (self.mru_buf.len().saturating_sub(rank)).min(u16::MAX as usize) as u16,
                 ));
             }
@@ -1564,10 +1598,10 @@ impl PaletteCache {
 
         let window_id = browser.window_owner_id();
         let active_id = browser.active_tab_id();
-        browser.mru_tab_ids_into(&mut self.mru_buf);
+        let visited_len = browser.mru_tab_ids_with_visited_len(&mut self.mru_buf);
         self.mru_rank_map.clear();
-        self.mru_rank_map.reserve(self.mru_buf.len());
-        for (rank, &tab_id) in self.mru_buf.iter().enumerate() {
+        self.mru_rank_map.reserve(visited_len);
+        for (rank, &tab_id) in self.mru_buf.iter().take(visited_len).enumerate() {
             self.mru_rank_map.insert(tab_id, rank);
         }
 
@@ -1715,46 +1749,43 @@ impl PaletteCache {
                         tab_top.push(score, (idx, mru_rank));
                     }
                 }
-                let mut merged = self.filter_for_browser(query, browser, remaining);
-                merged.retain(|item| !matches!(item.action, CommandAction::SwitchTab(_)));
-                // Filter out group commands already added above.
-                let group_len = actions.len();
-                merged.drain(0..group_len.min(merged.len()));
-                let mut rich_tabs: Vec<CommandItem> = tab_top
-                    .items
-                    .into_iter()
-                    .map(|(raw_score, (idx, rank))| {
-                        let tab = &browser.tabs[idx];
-                        // Map rich tab tier (1..=10) into command palette band (140..=540)
-                        // while preserving tie-break order.
-                        let tier = raw_score / 64;
-                        let mapped = match tier {
-                            10 => 540,
-                            9 => 520,
-                            8 => 500,
-                            7 => 440,
-                            6 => 420,
-                            5 => 400,
-                            4 => 340,
-                            3 => 320,
-                            2 => 300,
-                            _ => 240,
-                        };
-                        Self::build_rich_tab_item(
-                            browser,
-                            tab,
-                            window_id,
-                            active_id,
-                            sleeping_ids,
-                            rank,
-                            mapped,
-                        )
-                    })
-                    .collect();
-                merged.append(&mut rich_tabs);
-                merged.sort_by(|a, b| b.score.cmp(&a.score));
+                let non_tabs = self.filter_indexed_items(needle_str, browser, &[], remaining);
+                let mut merged: Vec<(u16, u16, CommandItem)> =
+                    Vec::with_capacity(non_tabs.len() + tab_top.items.len());
+                for item in non_tabs {
+                    let score = item.score;
+                    merged.push((score, 0, item));
+                }
+                for (raw_score, (idx, rank)) in tab_top.items {
+                    let tab = &browser.tabs[idx];
+                    let tier = raw_score / 64;
+                    let tie = raw_score % 64;
+                    let mapped = match tier {
+                        10 => 540,
+                        9 => 520,
+                        8 => 500,
+                        7 => 440,
+                        6 => 420,
+                        5 => 400,
+                        4 => 340,
+                        3 => 320,
+                        2 => 300,
+                        _ => 240,
+                    };
+                    let item = Self::build_rich_tab_item(
+                        browser,
+                        tab,
+                        window_id,
+                        active_id,
+                        sleeping_ids,
+                        rank,
+                        mapped,
+                    );
+                    merged.push((mapped, tie, item));
+                }
+                merged.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
                 merged.truncate(remaining);
-                actions.extend(merged);
+                actions.extend(merged.into_iter().map(|(_, _, item)| item));
             }
         }
 
@@ -3084,6 +3115,80 @@ mod tests {
         assert_eq!(extract_tab_domain("HTTPS://Example.COM:8080/path?q=1"), "example.com");
         assert_eq!(extract_tab_domain("about:settings"), "");
         assert_eq!(extract_tab_domain("file:///C:/temp/a.html"), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_47_general_palette_keeps_bookmarks_preserves_tie_breaks_and_skips_unvisited_badges() {
+        use crate::browser::{Bookmark, Browser, HistoryEntry, ProfileStore};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-phase47-pal-fixes-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = Browser::with_profile(ProfileStore::load_from_path(dir.join("p.json")));
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let id = b.new_tab(&format!("https://docs{i}.example/"));
+            b.tab_mut(id).unwrap().title = format!("Ortak {i}");
+            ids.push(id);
+        }
+        b.profile.data.bookmarks.push(Bookmark {
+            title: "Ortak Yer İmi".to_string(),
+            url: "https://bm-ortak.example/".to_string(),
+            created_at: 1,
+        });
+        b.profile.data.history.push(HistoryEntry {
+            title: "Ortak Geçmiş".to_string(),
+            url: "https://hist-ortak.example/".to_string(),
+            visited_at: 2,
+        });
+        // Add an unvisited tab by simulating restored session with no MRU history.
+        let mut unvisited_b = Browser::with_profile(ProfileStore::load_from_path(dir.join("u.json")));
+        unvisited_b.profile.data.settings.restore_session = true;
+        unvisited_b.profile.data.settings.ctrl_tab_mru = false;
+        let s1 = unvisited_b.new_tab("https://s1.example/");
+        let s2 = unvisited_b.new_tab("https://s2.example/");
+        let s3 = unvisited_b.new_tab("https://s3.example/");
+        unvisited_b.persist_session();
+        unvisited_b.profile.flush().unwrap();
+        let mut restored = Browser::with_profile(ProfileStore::load_from_path(dir.join("u.json")));
+        restored.restore_session_or_welcome(None);
+        let mut cache = PaletteCache::new();
+        let restored_tabs = cache.filter_for_browser_tabs_rich("@sekme ", &restored, None, MAX_TAB_SEARCH_ITEMS);
+        assert_eq!(restored_tabs.len(), 3);
+        assert!(restored_tabs.iter().all(|it| it.badge != "Önceki" && it.badge != "Son"));
+        assert!(restored_tabs.iter().filter(|it| it.action != CommandAction::SwitchTab(s3)).all(|it| it.tab_meta.as_ref().unwrap().mru_rank.is_none()));
+        assert!(restored.previous_active_tab_id().is_none());
+        let _ = (s1, s2);
+
+        // General palette with many matching tabs still preserves recency tie-breaks
+        // (ids[2] rank 1 bonus 30 > ids[9] rank 2 bonus 26 > active ids[5] rank 0 bonus 1)
+        // and does not starve bookmarks when query matches a group name + bookmark.
+        assert!(b.switch_to_tab_id(ids[2]));
+        assert!(b.switch_to_tab_id(ids[5]));
+        let general = cache.filter_for_browser_tabs_rich("ortak", &b, None, PALETTE_MAX_ITEMS);
+        assert_eq!(general[0].action, CommandAction::SwitchTab(ids[2]));
+        assert_eq!(general[1].action, CommandAction::SwitchTab(ids[9]));
+        let gid = b.tab_groups.create_group("OrtakGrup", crate::tab_groups::TabGroupColor::Teal);
+        assert!(b.tab_groups.assign_tab(ids[0], gid));
+        b.tab_mut(ids[0]).unwrap().group_id = Some(gid);
+        // Only 2 tabs match "hedef" by title + 1 bookmark by exact title; bookmark must remain visible.
+        b.tab_mut(ids[1]).unwrap().title = "hedef bir".to_string();
+        b.tab_mut(ids[3]).unwrap().title = "hedef iki".to_string();
+        b.profile.data.bookmarks.push(Bookmark {
+            title: "hedef".to_string(),
+            url: "https://bm-hedef.example/".to_string(),
+            created_at: 3,
+        });
+        let with_bm = cache.filter_for_browser_tabs_rich("hedef", &b, None, PALETTE_MAX_ITEMS);
+        assert!(with_bm.iter().any(|it| it.badge == "Yer İmi" && it.title == "hedef"));
+        assert!(with_bm.iter().any(|it| it.action == CommandAction::SwitchTab(ids[1])));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2835,10 +2835,10 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
 
                     // Global kısayollar (AltGr ve normal yazma asla yutulmaz)
                     match event.physical_key {
-                        PhysicalKey::Code(KeyCode::Tab) if primary && is_shift => {
+                        PhysicalKey::Code(KeyCode::Tab) if primary && is_shift && !is_alt => {
                             self.handle_ctrl_tab_shortcut(false);
                         }
-                        PhysicalKey::Code(KeyCode::Tab) if primary => {
+                        PhysicalKey::Code(KeyCode::Tab) if primary && !is_alt => {
                             self.handle_ctrl_tab_shortcut(true);
                         }
                         PhysicalKey::Code(KeyCode::Digit1) if primary && !is_shift && !is_alt => {
@@ -5402,6 +5402,7 @@ impl BrowserApp {
             browser.tab_groups.clone()
         };
         self.tab_groups = groups;
+        self.reconcile_palette_after_tab_change();
         self.request_redraw();
     }
 
@@ -5934,15 +5935,46 @@ impl BrowserApp {
         }
         let prev_len = self.palette_items.len();
         if self.palette_mru_cycle {
-            let live_ids: Vec<u32> = self.lock_browser().tabs.iter().map(|t| t.id).collect();
-            let live_set: HashSet<u32> = live_ids.iter().copied().collect();
-            if let Some(ref mut cycle) = self.tab_cycle {
+            let (live_ids, fresh_items) = {
+                let browser = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+                let live_ids: Vec<u32> = browser.tabs.iter().map(|t| t.id).collect();
+                let sleeping: HashSet<u32> = browser
+                    .tabs
+                    .iter()
+                    .filter(|tab| !self.webviews.contains_key(&tab.id))
+                    .map(|tab| tab.id)
+                    .collect();
+                let fresh = self
+                    .palette_cache
+                    .mru_items_for_browser(&browser, Some(&sleeping));
+                (live_ids, fresh)
+            };
+            let mut fresh_by_id: HashMap<u32, CommandItem> = fresh_items
+                .into_iter()
+                .filter_map(|item| match item.action {
+                    CommandAction::SwitchTab(id) => Some((id, item)),
+                    _ => None,
+                })
+                .collect();
+            let next_items = if let Some(ref mut cycle) = self.tab_cycle {
                 cycle.prune(&live_ids);
-            }
-            self.palette_items.retain(|item| match item.action {
-                CommandAction::SwitchTab(id) => live_set.contains(&id),
-                _ => false,
-            });
+                let mut ordered = Vec::with_capacity(fresh_by_id.len());
+                for &id in &cycle.candidates {
+                    if let Some(item) = fresh_by_id.remove(&id) {
+                        ordered.push(item);
+                    }
+                }
+                for &id in &live_ids {
+                    if let Some(item) = fresh_by_id.remove(&id) {
+                        cycle.candidates.push(id);
+                        ordered.push(item);
+                    }
+                }
+                ordered
+            } else {
+                Vec::new()
+            };
+            self.palette_items = next_items;
             if self.palette_items.is_empty() {
                 self.cancel_palette_and_restore_focus();
                 return;
@@ -6225,7 +6257,37 @@ impl BrowserApp {
         self.palette_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
         self.sync_nchittest_geometry();
         crate::win_focus::focus_parent_window(&popup);
+        if self.palette_mru_cycle && Self::is_primary_modifier_down_live() == Some(false) {
+            self.commit_tab_cycle();
+            return;
+        }
         popup.request_redraw();
+    }
+
+    fn is_primary_modifier_down_live() -> Option<bool> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+            let down = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0;
+            Some(down)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn scroll_palette_by_steps(&mut self, delta_rows: isize) {
+        if delta_rows == 0 {
+            return;
+        }
+        let max_scroll = self.palette_items.len().saturating_sub(PALETTE_MAX_ITEMS);
+        let next = (self.palette_scroll_offset as isize + delta_rows)
+            .clamp(0, max_scroll as isize) as usize;
+        if next != self.palette_scroll_offset {
+            self.palette_scroll_offset = next;
+            self.palette_needs_redraw = true;
+        }
     }
 
     fn handle_palette_window_event(&mut self, event: WindowEvent) {
@@ -6241,8 +6303,48 @@ impl BrowserApp {
                     self.commit_tab_cycle();
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scale = self
+                    .palette_window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f64)
+                    .unwrap_or(self.scale_factor);
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        if y == 0.0 {
+                            0
+                        } else {
+                            let rounded = (-y).round() as isize;
+                            if rounded == 0 {
+                                if y > 0.0 { -1 } else { 1 }
+                            } else {
+                                rounded
+                            }
+                        }
+                    }
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        if pos.y == 0.0 {
+                            0
+                        } else {
+                            let denom = (scale * command_palette::PALETTE_ROW_HEIGHT as f64).max(1.0);
+                            let rounded = (-pos.y / denom).round() as isize;
+                            if rounded == 0 {
+                                if pos.y > 0.0 { -1 } else { 1 }
+                            } else {
+                                rounded
+                            }
+                        }
+                    }
+                };
+                self.scroll_palette_by_steps(steps);
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                let first_cursor_sample =
+                    self.palette_cursor_pos.x < 0.0 || self.palette_cursor_pos.y < 0.0;
                 self.palette_cursor_pos = position;
+                if first_cursor_sample {
+                    return;
+                }
                 let scale = self
                     .palette_window
                     .as_ref()
@@ -6329,21 +6431,10 @@ impl BrowserApp {
                             self.set_palette_selection(Some(next));
                         }
                     }
-                    PhysicalKey::Code(KeyCode::Tab) if primary && !is_alt => {
-                        if self.palette_mru_cycle {
-                            self.step_mru_tab_cycle(!is_shift);
-                        } else if !self.palette_items.is_empty() {
-                            let len = self.palette_items.len();
-                            let next = match (self.palette_selected, is_shift) {
-                                (Some(i), false) => (i + 1) % len,
-                                (None, false) => 0,
-                                (Some(0) | None, true) => len - 1,
-                                (Some(i), true) => i - 1,
-                            };
-                            self.set_palette_selection(Some(next));
-                        }
+                    PhysicalKey::Code(KeyCode::Tab) if !is_alt && self.palette_mru_cycle => {
+                        self.step_mru_tab_cycle(!is_shift);
                     }
-                    PhysicalKey::Code(KeyCode::Tab) if !primary && !is_alt => {
+                    PhysicalKey::Code(KeyCode::Tab) if !is_alt => {
                         if !self.palette_items.is_empty() {
                             let len = self.palette_items.len();
                             let next = match (self.palette_selected, is_shift) {
@@ -9177,13 +9268,10 @@ impl BrowserApp {
         })();
         let target = {
             let mut b = self.lock_browser();
-            let previous = b.active_tab_id();
-            if !b.switch_to_tab_id(id) { return true; }
-            let target = b.finish_cookie_page(result);
-            if let Some(prev) = previous.filter(|&p| p != id) {
-                b.switch_to_tab_id(prev);
-                b.persist_session_ui();
-            }
+            let Some(target) = b.with_temp_active_tab(id, |br| br.finish_cookie_page(result)) else {
+                return true;
+            };
+            b.persist_session_ui();
             target
         };
         apply_navigation_target(view, target);
@@ -9289,35 +9377,33 @@ impl BrowserApp {
     ) -> Option<(NavigationTarget, Option<Option<PathBuf>>, Option<bool>)> {
         let normalized_preview = input.trim();
         let prev_active = browser.active_tab_id();
-        if !browser.switch_to_tab_id(tab_id) {
-            return None;
-        }
-        let prev_vertical = browser.profile.data.settings.vertical_tabs;
-        let prev_ubol = browser.profile.data.settings.adblock_ubol_enabled;
-        let prev_exts = browser.profile.data.extensions.clone();
-        let target = browser.plan_navigation(input);
-        let next_vertical = browser.profile.data.settings.vertical_tabs;
-        let ext_changed = browser.profile.data.settings.adblock_ubol_enabled != prev_ubol
-            || browser.profile.data.extensions != prev_exts
-            || normalized_preview.starts_with("about:action/ext-")
-            || normalized_preview == "about:adblock-toggle";
-        let ext_dir = ext_changed.then(|| {
-            crate::extensions::sync_all_active_extensions(
-                &browser.profile_dir(),
-                browser.profile.data.settings.adblock_ubol_enabled,
-                &browser.profile.data.extensions,
-            )
-        });
+        let (target, ext_dir, vt_change) = browser.with_temp_active_tab(tab_id, |br| {
+            let prev_vertical = br.profile.data.settings.vertical_tabs;
+            let prev_ubol = br.profile.data.settings.adblock_ubol_enabled;
+            let prev_exts = br.profile.data.extensions.clone();
+            let target = br.plan_navigation(input);
+            let next_vertical = br.profile.data.settings.vertical_tabs;
+            let ext_changed = br.profile.data.settings.adblock_ubol_enabled != prev_ubol
+                || br.profile.data.extensions != prev_exts
+                || normalized_preview.starts_with("about:action/ext-")
+                || normalized_preview == "about:adblock-toggle";
+            let ext_dir = ext_changed.then(|| {
+                crate::extensions::sync_all_active_extensions(
+                    &br.profile_dir(),
+                    br.profile.data.settings.adblock_ubol_enabled,
+                    &br.profile.data.extensions,
+                )
+            });
+            let vt_change = (prev_vertical != next_vertical).then_some(next_vertical);
+            (target, ext_dir, vt_change)
+        })?;
         let is_profile_error_action = normalized_preview.eq_ignore_ascii_case("about:profile-retry")
             || normalized_preview.eq_ignore_ascii_case("about:profile-exit-request")
             || normalized_preview.eq_ignore_ascii_case("about:profile-exit-confirm")
             || normalized_preview.eq_ignore_ascii_case("about:profile-exit-cancel");
-        if let Some(prev) = prev_active.filter(|&p| p != tab_id) {
-            if browser.switch_to_tab_id(prev) && !is_profile_error_action {
-                browser.persist_session_ui();
-            }
+        if prev_active.is_some_and(|p| p != tab_id) && !is_profile_error_action {
+            browser.persist_session_ui();
         }
-        let vt_change = (prev_vertical != next_vertical).then_some(next_vertical);
         Some((target, ext_dir, vt_change))
     }
 
@@ -9371,6 +9457,7 @@ impl BrowserApp {
         self.sync_webviews();
         self.tab_scroll_follow_active = true;
         self.sidebar_scroll_follow_active = true;
+        self.reconcile_palette_after_tab_change();
         self.refresh_autofill_banner_force();
         self.request_redraw();
     }
@@ -9387,6 +9474,7 @@ impl BrowserApp {
         self.sync_webviews();
         self.tab_scroll_follow_active = true;
         self.sidebar_scroll_follow_active = true;
+        self.reconcile_palette_after_tab_change();
         self.refresh_autofill_banner_force();
         self.request_redraw();
     }
@@ -9451,6 +9539,7 @@ impl BrowserApp {
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
             self.sidebar_scroll_follow_active = true;
+            self.reconcile_palette_after_tab_change();
             self.refresh_autofill_banner_force();
             self.request_redraw();
         }
@@ -9630,6 +9719,7 @@ impl BrowserApp {
         }
         self.tab_scroll_follow_active = true;
         self.sidebar_scroll_follow_active = true;
+        self.reconcile_palette_after_tab_change();
         self.refresh_autofill_banner_force();
         self.request_redraw();
     }
@@ -9705,6 +9795,10 @@ impl BrowserApp {
             let owner_id = expected_owner_id.unwrap_or_else(|| browser.window_owner_id());
             let res = browser.switch_to_tab_id_for_window(owner_id, tab_id);
             if !res.found {
+                drop(browser);
+                if focus_if_unchanged {
+                    self.focus_active_webview();
+                }
                 return false;
             }
             let was_url_focused = browser.url_bar_focused || self.focus_target == FocusTarget::UrlBar;
@@ -9722,15 +9816,18 @@ impl BrowserApp {
             };
             (res, updated_groups, was_url_focused)
         };
+        let left_find_bar = self.focus_target == FocusTarget::FindBar;
         if left_url_editor {
             self.close_omnibox();
             self.focus_target = FocusTarget::WebPage;
             self.url_input.anchor = None;
+        } else if left_find_bar {
+            self.focus_target = FocusTarget::WebPage;
         }
         if let Some(groups) = updated_groups {
             self.tab_groups = groups;
         }
-        if result.active_changed || result.group_expanded || left_url_editor {
+        if result.active_changed || result.group_expanded || left_url_editor || left_find_bar {
             self.set_focused_toolbar_btn(None);
             if self.webview_recovery.is_exhausted() {
                 self.webview_recovery.request_manual_retry();
@@ -10637,6 +10734,7 @@ impl BrowserApp {
             self.sync_webviews();
             self.tab_scroll_follow_active = true;
             self.sidebar_scroll_follow_active = true;
+            self.reconcile_palette_after_tab_change();
             self.refresh_autofill_banner_force();
             self.request_redraw();
         }
@@ -12665,6 +12763,7 @@ fn shortcut_forwarder_script() -> &'static str {
     } else if (e.key === 'F11') {
       action = 'fullscreen';
     } else if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      window.__oxiCtrlTabPending = false;
       // WebView modal'larını bozmamak için preventDefault() çağrılmaz.
       try {
         window.ipc.postMessage(JSON.stringify({ kind: 'shortcut', action: 'exit-fullscreen' }));
@@ -12680,10 +12779,10 @@ fn shortcut_forwarder_script() -> &'static str {
       action = 'find';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'r') {
       action = 'reload';
-    } else if (primary && e.shiftKey && k === 'tab') {
+    } else if (primary && e.shiftKey && !e.altKey && k === 'tab') {
       window.__oxiCtrlTabPending = true;
       action = 'prev-tab';
-    } else if (primary && k === 'tab') {
+    } else if (primary && !e.altKey && k === 'tab') {
       window.__oxiCtrlTabPending = true;
       action = 'next-tab';
     } else if (primary && !e.shiftKey && !e.altKey && k >= '1' && k <= '9') {
@@ -12708,6 +12807,9 @@ fn shortcut_forwarder_script() -> &'static str {
       } catch (_) {}
     }
   }, true);
+  window.addEventListener('blur', function () {
+    window.__oxiCtrlTabPending = false;
+  });
 })();
 "#
 }
@@ -18328,8 +18430,11 @@ mod tests {
 
     #[test]
     fn phase_47_tab_cycle_state_keeps_identity_across_close_and_rejects_wrong_window() {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("oxi-p47-cycle-{}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oxi-p47-cycle-{}-{nonce}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let mut b1 = Browser::with_profile(crate::browser::ProfileStore::load_from_path(
             dir.join("p1.json"),
@@ -18372,6 +18477,8 @@ mod tests {
         let js = shortcut_forwarder_script();
         assert!(js.contains("__oxiCtrlTabPending"));
         assert!(js.contains("ctrl-tab-commit"));
+        assert!(js.contains("addEventListener('blur'"));
+        assert!(js.contains("primary && !e.altKey && k === 'tab'"));
         assert!(allow_internal_navigation(Some("about:settings"), "about:action/toggle-ctrl-tab-mru"));
         assert!(!allow_internal_navigation(Some("https://evil.example/"), "about:action/toggle-ctrl-tab-mru"));
 
@@ -18380,8 +18487,11 @@ mod tests {
 
     #[test]
     fn phase_47_horizontal_and_vertical_switch_reveal_collapsed_group_and_stay_consistent() {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("oxi-p47-layout-{}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oxi-p47-layout-{}-{nonce}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let mut b = Browser::with_profile(crate::browser::ProfileStore::load_from_path(
             dir.join("layout.json"),
@@ -18421,6 +18531,43 @@ mod tests {
         assert_eq!(b.current_url, "https://s3.example/3");
         assert_eq!(b.url_bar_text, "https://s3.example/3");
         assert_eq!(b.page_title, "Tab 3");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_47_background_nav_preserves_mru_and_collapsed_group() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oxi-p47-bg-{}-{nonce}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut b = Browser::with_profile(crate::browser::ProfileStore::load_from_path(
+            dir.join("bg.json"),
+        ));
+        let t1 = b.new_tab("https://one.example/");
+        let t2 = b.new_tab("about:settings");
+        let t3 = b.new_tab("https://three.example/");
+        let gid = b.tab_groups.create_group("Arka Plan", TabGroupColor::Teal);
+        assert!(b.tab_groups.assign_tab(t2, gid));
+        b.tab_mut(t2).unwrap().group_id = Some(gid);
+        assert!(b.tab_groups.toggle_collapse(gid));
+        assert!(b.switch_to_tab_id(t1));
+        assert!(b.switch_to_tab_id(t3));
+        let mru_before = b.mru_tab_ids();
+
+        let res = BrowserApp::navigate_background_tab_in_browser(
+            &mut b,
+            t2,
+            "about:action/set-theme/dark",
+        );
+        assert!(res.is_some());
+        assert_eq!(b.active_tab_id(), Some(t3));
+        assert_eq!(b.previous_active_tab_id(), Some(t1));
+        assert_eq!(b.mru_tab_ids(), mru_before);
+        assert!(b.tab_groups.group(gid).unwrap().collapsed);
+        assert_eq!(b.profile.data.settings.theme_mode, crate::theme::ThemeMode::Dark);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

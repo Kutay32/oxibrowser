@@ -153,6 +153,9 @@ cargo run -- https://example.com
 
 - `about:sync` üzerinden yerel yedeği önizleyip yalnızca yer imleri ve geçmişi ya da sekmeleri de içe aktarabilirsiniz. Parolalar yedeklenmez.
 - `Ctrl+K` paletinde “Aktif sekmeyi grupla” ile başlayın. `grup ad Araştırma`, `grup ekle Araştırma`, `grup renk mor` ve `grup çıkar` komutları etkin sekmeyi veya grubunu düzenler.
+- `Ctrl+Shift+K` veya araç çubuğundaki sekme arama düğmesiyle açık sekmeleri başlığa, alan adına ya da grup adına göre bulun. Oklarla seçip `Enter` ile geçin. `Esc` seçimi iptal eder. Seçtiğiniz sekme daraltılmış bir gruptaysa grup açılır.
+- Önceki etkin sekmeye dönmek için `Ctrl+Shift+K` ardından `Enter` kullanın. Aynı eylemi `Ctrl+K` paletinde “önceki etkin” yazarak da bulabilirsiniz.
+- `Ctrl+Tab` ve `Ctrl+Shift+Tab` normalde sekme sırasını izler. Son kullanım sırasını açmak veya kapatmak için `Ctrl+K` paletinde “Ctrl+Tab” arayın. Bu modda Ctrl basılıyken Tab ile ilerleyin, Ctrl’ü bırakarak seçimi tamamlayın.
 - `F10` menüyü açar. Ok tuşlarıyla seçip Enter ile çalıştırın. Esc menü düğmesine döner.
 - Windows'ta `about:permissions` ile kamera, mikrofon, bildirim ve konumu siteye göre ayarlayabilirsiniz. Gizli tercihler son gizli sekmeyle kapanır.
 

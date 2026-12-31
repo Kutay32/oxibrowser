@@ -1498,11 +1498,11 @@ impl Browser {
         self.search_owner_id
     }
 
-    pub fn mru_tab_ids_into(&self, out: &mut Vec<u32>) {
+    pub fn mru_tab_ids_with_visited_len(&self, out: &mut Vec<u32>) -> usize {
         out.clear();
         out.reserve(self.tabs.len());
         if self.tabs.is_empty() {
-            return;
+            return 0;
         }
         let use_set = self.tabs.len() > 16;
         let open_ids: Option<std::collections::HashSet<u32>> =
@@ -1510,9 +1510,11 @@ impl Browser {
         let mut seen: Option<std::collections::HashSet<u32>> =
             use_set.then(|| std::collections::HashSet::with_capacity(self.tabs.len()));
         if let Some(active_id) = self.active_tab_id() {
-            out.push(active_id);
-            if let Some(ref mut s) = seen {
-                s.insert(active_id);
+            if self.tab_mru.contains(&active_id) {
+                out.push(active_id);
+                if let Some(ref mut s) = seen {
+                    s.insert(active_id);
+                }
             }
         }
         for &id in &self.tab_mru {
@@ -1531,6 +1533,16 @@ impl Browser {
                 out.push(id);
             }
         }
+        let visited_len = out.len();
+        if let Some(active_id) = self.active_tab_id() {
+            let is_new = match &mut seen {
+                Some(s) => s.insert(active_id),
+                None => !out.contains(&active_id),
+            };
+            if is_new {
+                out.push(active_id);
+            }
+        }
         for tab in &self.tabs {
             let is_new = match &mut seen {
                 Some(s) => s.insert(tab.id),
@@ -1540,6 +1552,11 @@ impl Browser {
                 out.push(tab.id);
             }
         }
+        visited_len
+    }
+
+    pub fn mru_tab_ids_into(&self, out: &mut Vec<u32>) {
+        let _ = self.mru_tab_ids_with_visited_len(out);
     }
 
     pub fn mru_tab_ids(&self) -> Vec<u32> {
@@ -1554,6 +1571,48 @@ impl Browser {
             .iter()
             .copied()
             .find(|&id| Some(id) != active_id && self.tabs.iter().any(|t| t.id == id))
+    }
+
+    fn expand_active_tab_group(&mut self) -> bool {
+        let Some((id, group_id)) = self.active_tab().map(|t| (t.id, t.group_id)) else {
+            return false;
+        };
+        let by_tab = self.tab_groups.expand_group_for_tab(id);
+        let by_field = group_id.is_some_and(|gid| self.tab_groups.expand_group(gid));
+        by_tab || by_field
+    }
+
+    pub(crate) fn with_temp_active_tab<R>(
+        &mut self,
+        tab_id: u32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Option<R> {
+        let prev_idx = self.active_tab;
+        let prev_id = self.active_tab_id();
+        let prev_url = self.current_url.clone();
+        let prev_url_bar = self.url_bar_text.clone();
+        let prev_title = self.page_title.clone();
+        let prev_loading = self.loading;
+        let target_idx = self.tabs.iter().position(|t| t.id == tab_id)?;
+        self.active_tab = target_idx;
+        self.sync_active_tab_globals_without_mru();
+        let out = f(self);
+        if let Some(id) = prev_id {
+            if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
+                self.active_tab = pos;
+                self.sync_active_tab_globals_without_mru();
+            } else {
+                self.active_tab = prev_idx.min(self.tabs.len().saturating_sub(1));
+                self.sync_active_tab_globals_without_mru();
+            }
+        } else {
+            self.active_tab = prev_idx.min(self.tabs.len().saturating_sub(1));
+            self.current_url = prev_url;
+            self.url_bar_text = prev_url_bar;
+            self.page_title = prev_title;
+            self.loading = prev_loading;
+        }
+        Some(out)
     }
 
     fn record_tab_mru(&mut self, id: u32) {
@@ -1919,6 +1978,11 @@ impl Browser {
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);
+            if initial_url.is_some() {
+                if let Some(restored_active_id) = self.active_tab_id() {
+                    self.record_tab_mru(restored_active_id);
+                }
+            }
         } else {
             self.tab_mru.clear();
         }
@@ -1930,6 +1994,7 @@ impl Browser {
             self.new_tab(&home);
         }
 
+        self.expand_active_tab_group();
         self.sync_active_tab_to_globals();
     }
 
@@ -2034,6 +2099,7 @@ impl Browser {
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
+        self.expand_active_tab_group();
         self.sync_active_tab_to_globals();
         self.persist_session_internal();
         true
@@ -4603,8 +4669,24 @@ impl Browser {
             }
         }
         let new_count = tabs.len() - self.tabs.len();
+        let mut next_mru = Vec::new();
         if !tabs.is_empty() {
-            Self::store_session(&mut staged.data, &tabs, active, &groups, &self.tab_mru);
+            if let Some(active_tab) = tabs.get(active) {
+                let _ = groups.expand_group_for_tab(active_tab.id);
+                if let Some(gid) = active_tab.group_id {
+                    let _ = groups.expand_group(gid);
+                }
+            }
+            Self::sanitize_session_tab_mru(&mut next_mru, &tabs, &self.tab_mru, true);
+            if let Some(active_id) = tabs.get(active).map(|t| t.id) {
+                if next_mru.first() != Some(&active_id) {
+                    if let Some(pos) = next_mru.iter().position(|&id| id == active_id) {
+                        next_mru.remove(pos);
+                    }
+                    next_mru.insert(0, active_id);
+                }
+            }
+            Self::store_session(&mut staged.data, &tabs, active, &groups, &next_mru);
         }
         staged.save()?;
         let bm_len_changed = self.profile.data.bookmarks.len() != staged.data.bookmarks.len();
@@ -4620,8 +4702,8 @@ impl Browser {
         self.tabs = tabs;
         self.active_tab = active;
         self.next_tab_id = next_id;
-        let prev_mru = self.tab_mru.clone();
-        Self::sanitize_session_tab_mru(&mut self.tab_mru, &self.tabs, &prev_mru, true);
+        self.tab_mru = next_mru;
+        self.expand_active_tab_group();
         self.sync_active_tab_to_globals();
         Ok(format!("{added} yer imi ve geçmiş kaydı, {new_count} sekme eklendi."))
     }
@@ -5027,9 +5109,8 @@ impl Browser {
         }
     }
 
-    fn sync_active_tab_to_globals(&mut self) {
+    fn sync_active_tab_globals_without_mru(&mut self) {
         if let Some(tab) = self.active_tab() {
-            let id = tab.id;
             let url = tab.url.clone();
             let title = tab.title.clone();
             let loading = tab.loading;
@@ -5037,6 +5118,12 @@ impl Browser {
             self.url_bar_text = url;
             self.page_title = title;
             self.loading = loading;
+        }
+    }
+
+    fn sync_active_tab_to_globals(&mut self) {
+        if let Some(id) = self.active_tab_id() {
+            self.sync_active_tab_globals_without_mru();
             self.record_tab_mru(id);
         } else {
             self.tab_mru.clear();
@@ -5525,9 +5612,13 @@ impl Browser {
             let removed = self.tabs.remove(index);
             self.tab_mru.retain(|&existing| existing != removed.id);
             self.shield.clear_tab(removed.id);
+            if index < self.active_tab {
+                self.active_tab -= 1;
+            }
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
+            self.expand_active_tab_group();
             if let Some(id) = self.active_tab_id() {
                 self.record_tab_mru(id);
             }
@@ -5539,6 +5630,7 @@ impl Browser {
     pub fn switch_to_next_tab(&mut self) {
         if self.tabs.len() > 1 {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
+            self.expand_active_tab_group();
             if let Some(id) = self.active_tab_id() {
                 self.record_tab_mru(id);
             }
@@ -12220,5 +12312,63 @@ mod tests {
         restored.profile.flush().unwrap();
         let disk_json = std::fs::read_to_string(&guard.path).unwrap();
         assert!(!disk_json.contains("session_tab_mru"));
+    }
+
+    #[test]
+    fn phase_47_temp_active_tab_restore_initial_url_and_group_reveal_on_close() {
+        let guard = TempProfileGuard::new("phase47_review_fixes");
+        let mut b = guard.browser();
+        let t1 = b.new_tab("https://one.example/");
+        let t2 = b.new_tab("https://two.example/");
+        let t3 = b.new_tab("https://three.example/");
+        let gid = b.tab_groups.create_group("Gizli Grup", crate::tab_groups::TabGroupColor::Rose);
+        assert!(b.tab_groups.assign_tab(t2, gid));
+        b.tab_mut(t2).unwrap().group_id = Some(gid);
+        assert!(b.tab_groups.toggle_collapse(gid));
+
+        assert!(b.switch_to_tab_id(t1));
+        assert!(b.switch_to_tab_id(t3));
+        let mru_before = b.mru_tab_ids();
+        // with_temp_active_tab must not pollute MRU or expand collapsed group t2.
+        let url_seen = b.with_temp_active_tab(t2, |br| br.current_url.clone()).unwrap();
+        assert_eq!(url_seen, "https://two.example/");
+        assert_eq!(b.active_tab_id(), Some(t3));
+        assert_eq!(b.mru_tab_ids(), mru_before);
+        assert!(b.tab_groups.group(gid).unwrap().collapsed);
+        assert!(b.with_temp_active_tab(9999, |_| ()).is_none());
+
+        // Legacy close_tab(index) before active_tab keeps active tab identity in MRU.
+        assert!(b.switch_to_tab_id(t3));
+        b.close_tab(0); // removes t1 before active t3; t2 remains the previous visited tab
+        assert_eq!(b.active_tab_id(), Some(t3));
+        assert_eq!(b.previous_active_tab_id(), Some(t2));
+        // Closing active t3 now falls back to t2 and reveals its collapsed group.
+        assert!(b.close_tab_by_id(t3));
+        assert_eq!(b.active_tab_id(), Some(t2));
+        assert!(!b.tab_groups.group(gid).unwrap().collapsed);
+
+        // restore_session_or_welcome with initial_url records restored active tab as previous MRU.
+        let r_guard = TempProfileGuard::new("phase47_restore_cli");
+        let mut r_save = r_guard.browser();
+        let rt1 = r_save.new_tab("https://saved1.example/");
+        let rt2 = r_save.new_tab("https://saved2.example/");
+        let r_gid = r_save.tab_groups.create_group("Daraltılmış", crate::tab_groups::TabGroupColor::Blue);
+        assert!(r_save.tab_groups.assign_tab(rt2, r_gid));
+        r_save.tab_mut(rt2).unwrap().group_id = Some(r_gid);
+        assert!(r_save.tab_groups.toggle_collapse(r_gid));
+        assert!(r_save.switch_to_tab_id(rt1));
+        r_save.profile.data.settings.restore_session = true;
+        r_save.profile.data.settings.ctrl_tab_mru = false;
+        r_save.persist_session();
+        r_save.profile.flush().unwrap();
+
+        let mut r_load = Browser::with_profile(ProfileStore::load_from_path(r_guard.path.clone()));
+        r_load.restore_session_or_welcome(Some("https://cli.example/"));
+        assert_eq!(r_load.previous_active_tab_id(), Some(rt1));
+        let mut mru_buf = Vec::new();
+        let visited_len = r_load.mru_tab_ids_with_visited_len(&mut mru_buf);
+        assert_eq!(visited_len, 2); // cli + saved1 visited; saved2 is unvisited
+        assert_eq!(mru_buf[1], rt1);
+        assert_eq!(mru_buf[2], rt2);
     }
 }

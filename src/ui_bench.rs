@@ -426,7 +426,9 @@ fn benchmark_quick_panels() {
 fn summarize_ns(case: &str, n: usize, mut samples: Vec<u128>) {
     samples.sort_unstable();
     let p50 = samples[samples.len() / 2];
-    let p95_idx = ((samples.len() * 95).div_ceil(100)).saturating_sub(1).min(samples.len() - 1);
+    let p95_idx = ((samples.len() * 95).div_ceil(100))
+        .saturating_sub(1)
+        .min(samples.len() - 1);
     let p95 = samples[p95_idx];
     let max = *samples.last().unwrap();
     println!(
