@@ -12,6 +12,7 @@ pub struct PlatformCapabilities {
     pub taskbar_aware_snap: bool,
     pub extension_toolbar_popup: bool,
     pub webview_permissions_handler: bool,
+    pub media_control_backend: &'static str,
 }
 
 pub fn current_capabilities() -> PlatformCapabilities {
@@ -25,6 +26,7 @@ pub fn current_capabilities() -> PlatformCapabilities {
             taskbar_aware_snap: true,
             extension_toolbar_popup: true,
             webview_permissions_handler: true,
+            media_control_backend: "WebView2 DOM / Video PiP (kullanıcı tıklaması gerekebilir)",
         }
     }
     #[cfg(target_os = "macos")]
@@ -37,6 +39,7 @@ pub fn current_capabilities() -> PlatformCapabilities {
             taskbar_aware_snap: false,
             extension_toolbar_popup: false,
             webview_permissions_handler: false,
+            media_control_backend: "WKWebView DOM / Video PiP (desteğe bağlı)",
         }
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -49,6 +52,7 @@ pub fn current_capabilities() -> PlatformCapabilities {
             taskbar_aware_snap: false,
             extension_toolbar_popup: false,
             webview_permissions_handler: false,
+            media_control_backend: "WebKitGTK DOM / Video PiP (desteğe bağlı)",
         }
     }
     #[cfg(not(any(windows, all(unix, not(target_os = "ios"), not(target_os = "android")))))]
@@ -61,6 +65,7 @@ pub fn current_capabilities() -> PlatformCapabilities {
             taskbar_aware_snap: false,
             extension_toolbar_popup: false,
             webview_permissions_handler: false,
+            media_control_backend: "Desteklenmiyor",
         }
     }
 }
@@ -87,5 +92,6 @@ mod tests {
         assert!(!caps.clipboard_backend.is_empty());
         assert!(!caps.show_in_folder_backend.is_empty());
         assert!(!caps.folder_picker_backend.is_empty());
+        assert!(!caps.media_control_backend.is_empty());
     }
 }

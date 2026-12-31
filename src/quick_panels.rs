@@ -6,7 +6,8 @@
 
 use crate::browser::{DownloadItem, DownloadState};
 use crate::icons::draw_icon;
-use crate::navbar::{NavRect, QuickAction};
+use crate::media_controls::MEDIA_PANEL_WIDTH;
+use crate::navbar::{NavControl, NavRect, QuickAction};
 use crate::render::{draw_ui_text, fill_rounded_rect, fit_text_exact, stroke_rounded_rect};
 use crate::theme::{contrast_text_on, ThemeMode, ThemePalette};
 use crate::types::{Color, TextAlign};
@@ -34,13 +35,23 @@ const DIVIDER_H: f32 = 1.0;
 pub enum QuickPanelKind {
     Downloads,
     Settings,
+    Media,
 }
 
 impl QuickPanelKind {
-    pub const fn quick_action(self) -> QuickAction {
+    pub const fn nav_control(self) -> NavControl {
         match self {
-            Self::Downloads => QuickAction::Downloads,
-            Self::Settings => QuickAction::Settings,
+            Self::Downloads => NavControl::QuickAccess(QuickAction::Downloads),
+            Self::Settings => NavControl::QuickAccess(QuickAction::Settings),
+            Self::Media => NavControl::Media,
+        }
+    }
+
+    pub const fn quick_action(self) -> Option<QuickAction> {
+        match self {
+            Self::Downloads => Some(QuickAction::Downloads),
+            Self::Settings => Some(QuickAction::Settings),
+            Self::Media => None,
         }
     }
 
@@ -48,6 +59,7 @@ impl QuickPanelKind {
         match self {
             Self::Downloads => "İndirilenler",
             Self::Settings => "Hızlı Ayarlar",
+            Self::Media => "Medya kontrolleri",
         }
     }
 
@@ -55,6 +67,7 @@ impl QuickPanelKind {
         match self {
             Self::Downloads => DOWNLOADS_PANEL_WIDTH,
             Self::Settings => SETTINGS_PANEL_WIDTH,
+            Self::Media => MEDIA_PANEL_WIDTH,
         }
     }
 
@@ -62,6 +75,7 @@ impl QuickPanelKind {
         match self {
             Self::Downloads => "about:downloads",
             Self::Settings => "about:settings",
+            Self::Media => "",
         }
     }
 }
@@ -154,6 +168,11 @@ pub enum QuickPanelAction {
     PickDownloadDir,
     ResetDownloadDir,
     OpenFullSettings,
+    MediaSelect(usize),
+    MediaReturn(usize),
+    MediaPlayPause(usize),
+    MediaMute(usize),
+    MediaPip(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,6 +189,11 @@ pub enum QuickPanelTarget {
     PickDownloadDir,
     ResetDownloadDir,
     OpenFullSettings,
+    MediaSelect(usize),
+    MediaReturn(usize),
+    MediaPlayPause(usize),
+    MediaMute(usize),
+    MediaPip(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -824,6 +848,17 @@ pub fn layout_for(
     match kind {
         QuickPanelKind::Downloads => downloads_layout(downloads, scroll_offset),
         QuickPanelKind::Settings => settings_layout(settings),
+        QuickPanelKind::Media => QuickPanelLayout {
+            width: MEDIA_PANEL_WIDTH,
+            height: 160.0,
+            content_height: 0.0,
+            rows: Vec::new(),
+            viewport: None,
+            scroll_offset: 0.0,
+            max_scroll: 0.0,
+            items: Vec::new(),
+            focus_targets: Vec::new(),
+        },
     }
 }
 
@@ -858,6 +893,11 @@ pub fn resolve_target_action(
         QuickPanelTarget::PickDownloadDir => Some(QuickPanelAction::PickDownloadDir),
         QuickPanelTarget::ResetDownloadDir => Some(QuickPanelAction::ResetDownloadDir),
         QuickPanelTarget::OpenFullSettings => Some(QuickPanelAction::OpenFullSettings),
+        QuickPanelTarget::MediaSelect(i) => Some(QuickPanelAction::MediaSelect(i)),
+        QuickPanelTarget::MediaReturn(i) => Some(QuickPanelAction::MediaReturn(i)),
+        QuickPanelTarget::MediaPlayPause(i) => Some(QuickPanelAction::MediaPlayPause(i)),
+        QuickPanelTarget::MediaMute(i) => Some(QuickPanelAction::MediaMute(i)),
+        QuickPanelTarget::MediaPip(i) => Some(QuickPanelAction::MediaPip(i)),
     }
 }
 
@@ -883,6 +923,7 @@ pub fn initial_focus_target(
             ThemeMode::Light => QuickPanelTarget::ThemeLight,
             ThemeMode::Dark => QuickPanelTarget::ThemeDark,
         }),
+        QuickPanelKind::Media => Some(QuickPanelTarget::Close),
     }
 }
 

@@ -24,6 +24,7 @@ pub mod input;
 pub mod instance;
 pub mod js;
 pub mod layout;
+pub mod media_controls;
 pub mod navbar;
 pub mod net;
 pub mod omnibox;
