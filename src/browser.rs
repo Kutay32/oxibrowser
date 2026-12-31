@@ -9373,6 +9373,9 @@ mod tests {
         let key_a_before = browser.profile.data.downloads[0].action_key(0);
         let key_b_before = browser.profile.data.downloads[1].action_key(1);
         let t0 = Instant::now();
+        // Use the same clock origin regardless of profile flush latency.
+        browser.download_live_by_op.get_mut(&op_a).unwrap().estimator =
+            Some(DownloadSpeedEstimator::new(t0, 1024 * 1024));
         let total_a = 10 * 1024 * 1024_u64;
         assert!(browser.update_native_download_progress(op_a, 1024 * 1024, Some(total_a), t0));
         // Unstable initial sample: speed may appear after >=200ms, ETA waits for stability.

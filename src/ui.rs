@@ -4452,6 +4452,9 @@ fn map_webview2_interrupt_reason(
 /// `Rc<RefCell<_>>` ile tutulur; COM nesneleri iş parçacıkları arasında taşınamaz.
 #[cfg(windows)]
 struct NativeDownloadEntry {
+    uri: String,
+    target: PathBuf,
+    saw_bytes: bool,
     op_id: u64,
     tab_id: u32,
     instance_id: u64,
@@ -4654,6 +4657,40 @@ fn install_native_download_handler(
                 PathBuf::new()
             }
         };
+        // WebView2 can replace the COM wrapper during a transport retry without
+        // completing the old wrapper. Never merge by URL or filename alone.
+        // Only stop a unique same-view restart after a verified counter reset.
+        let candidates: Vec<_> = registry.borrow().ops.values()
+            .filter(|e| e.tab_id == tab_id && e.instance_id == instance_id
+                && e.env_generation == env_generation && e.uri == uri
+                && e.saw_bytes && !e.cancel_requested)
+            .map(|e| (e.op_id, e.op.clone(), e.target.clone())).collect();
+        let (_, total) = read_download_byte_counts(&op);
+        let mut resets = candidates.into_iter().filter(|(_, old, target)| {
+            let mut bytes = -1;
+            unsafe { old.BytesReceived(&mut bytes) }.is_ok() && bytes == 0
+                && read_download_byte_counts(old).1 == total
+                && matches!(target.try_exists(), Ok(false))
+        });
+        if let (Some((id, _, _)), None) = (resets.next(), resets.next()) {
+            // The original HTTP method is unknown. Do not accept a replacement
+            // download or leave the superseded operation in progress.
+            let old = registry.borrow_mut().take(id);
+            if let Some(entry) = old {
+                entry.detach_and_drop();
+                let canceled = unsafe { args.SetCancel(true) };
+                let changed = browser_arc.lock().ok().is_some_and(|mut browser| {
+                    browser.record_native_download_finished(
+                        id, None, false, DownloadInterruptReason::Interrupted, None, total,
+                    )
+                });
+                if changed {
+                    throttle.borrow_mut().record_immediate(id, Instant::now());
+                    let _ = dl_proxy.send_event(AppEvent::DownloadsLiveUpdated);
+                }
+                return canceled;
+            }
+        }
         let started = {
             let Ok(mut browser) = browser_arc.lock() else {
                 unsafe {
@@ -4679,7 +4716,7 @@ fn install_native_download_handler(
         };
 
         let mut bytes_token_raw = 0_i64;
-        let bytes_token = if !incognito {
+        let bytes_token = {
             let reg_b = registry.clone();
             let browser_b = browser_arc.clone();
             let throttle_b = throttle.clone();
@@ -4693,6 +4730,14 @@ fn install_native_download_handler(
                         return Ok(());
                     }
                     let (received, total) = read_download_byte_counts(&op_ref);
+                    if received > 0 {
+                        if let Some(entry) = reg_b.borrow_mut().ops.get_mut(&op_id) {
+                            entry.saw_bytes = true;
+                        }
+                    }
+                    if incognito {
+                        return Ok(());
+                    }
                     let now = Instant::now();
                     let changed = browser_b
                         .lock()
@@ -4708,8 +4753,6 @@ fn install_native_download_handler(
             unsafe { op.add_BytesReceivedChanged(&bytes_handler, &mut bytes_token_raw) }
                 .ok()
                 .map(|()| bytes_token_raw)
-        } else {
-            None
         };
 
         let reg_s = registry.clone();
@@ -4790,6 +4833,9 @@ fn install_native_download_handler(
         }
 
         registry.borrow_mut().insert(NativeDownloadEntry {
+            uri,
+            target: target.clone(),
+            saw_bytes: false,
             op_id,
             tab_id,
             instance_id,
