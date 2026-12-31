@@ -48,7 +48,7 @@ pub fn is_safe_bookmark_url(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("about:")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MenuAction {
     NewTab,
     ReopenClosedTab,
@@ -135,6 +135,112 @@ const FOOTER_ITEMS: &[(MenuAction, &str, &str)] = &[
     (MenuAction::Settings, "settings", "Ayarlar"),
     (MenuAction::About, "info", "Hakkında"),
 ];
+
+/// Menü eylemi için yerleşim sırasından bağımsız kararlı kimlik numarası döndürür.
+pub const fn menu_action_index(action: MenuAction) -> u64 {
+    match action {
+        MenuAction::NewTab => 1,
+        MenuAction::ReopenClosedTab => 2,
+        MenuAction::IncognitoTab => 3,
+        MenuAction::Profile => 4,
+        MenuAction::Vault => 5,
+        MenuAction::History => 6,
+        MenuAction::Downloads => 7,
+        MenuAction::BookmarksBarToggle => 8,
+        MenuAction::Extensions => 9,
+        MenuAction::ClearData => 10,
+        MenuAction::ZoomOut => 11,
+        MenuAction::ZoomReset => 12,
+        MenuAction::ZoomIn => 13,
+        MenuAction::Fullscreen => 14,
+        MenuAction::SnapLeft => 15,
+        MenuAction::SnapRight => 16,
+        MenuAction::ToggleTheme => 17,
+        MenuAction::ToggleVerticalTabs => 18,
+        MenuAction::ToggleSplitView => 19,
+        MenuAction::TogglePinTab => 20,
+        MenuAction::CommandPalette => 21,
+        MenuAction::Find => 22,
+        MenuAction::Security => 23,
+        MenuAction::Shield => 24,
+        MenuAction::Performance => 25,
+        MenuAction::Cookies => 26,
+        MenuAction::Exit => 27,
+        MenuAction::Settings => 28,
+        MenuAction::About => 29,
+    }
+}
+
+/// Çizim ve erişilebilirlik için tek kaynak menü etiketi, kısayolu ve açık/kapalı durumu üretir.
+pub fn menu_action_meta(action: MenuAction, state: &MenuPopupState) -> (String, String, Option<bool>) {
+    if let Some(&(_, _, label)) = TOP_TILES.iter().find(|&&(a, _, _)| a == action) {
+        let shortcut = match action {
+            MenuAction::NewTab => "Ctrl+T",
+            MenuAction::ReopenClosedTab => "Ctrl+Shift+T",
+            MenuAction::IncognitoTab => "Ctrl+Shift+N",
+            _ => "",
+        };
+        return (label.to_string(), shortcut.to_string(), None);
+    }
+    if let Some(&(_, _, label, shortcut, _)) = GROUP1_ROWS.iter().find(|&&(a, _, _, _, _)| a == action) {
+        let toggle = (action == MenuAction::BookmarksBarToggle).then_some(state.bookmarks_bar_open);
+        let full_label = if action == MenuAction::Downloads && state.active_download_count > 0 {
+            format!("{label} ({} aktif)", state.active_download_count)
+        } else {
+            label.to_string()
+        };
+        return (full_label, shortcut.to_string(), toggle);
+    }
+    if let Some(&(_, _, label, shortcut, _)) = GROUP2_ROWS.iter().find(|&&(a, _, _, _, _)| a == action) {
+        let toggle = (action == MenuAction::TogglePinTab).then_some(state.active_tab_pinned);
+        return (label.to_string(), shortcut.to_string(), toggle);
+    }
+    if let Some(&(_, _, label)) = FOOTER_ITEMS.iter().find(|&&(a, _, _)| a == action) {
+        let shortcut = if action == MenuAction::Settings { "Ctrl+," } else { "" };
+        return (label.to_string(), shortcut.to_string(), None);
+    }
+    match action {
+        MenuAction::Profile => {
+            let status = if state.user_signed_in {
+                "Oturum açıldı"
+            } else {
+                "Misafir"
+            };
+            (
+                format!("Profil: {} ({status})", state.user_display_name),
+                String::new(),
+                None,
+            )
+        }
+        MenuAction::ZoomOut => ("Uzaklaştır".to_string(), "Ctrl+-".to_string(), None),
+        MenuAction::ZoomReset => (
+            format!("Yakınlaştırmayı sıfırla (%{})", state.zoom_percent),
+            "Ctrl+0".to_string(),
+            None,
+        ),
+        MenuAction::ZoomIn => ("Yakınlaştır".to_string(), "Ctrl++".to_string(), None),
+        MenuAction::Fullscreen => ("Tam ekran".to_string(), "F11".to_string(), None),
+        MenuAction::SnapLeft => ("Sola yasla".to_string(), String::new(), None),
+        MenuAction::SnapRight => ("Sağa yasla".to_string(), String::new(), None),
+        MenuAction::ToggleTheme => (
+            format!("Tema: {}", state.theme_mode.label_tr()),
+            String::new(),
+            None,
+        ),
+        MenuAction::ToggleVerticalTabs => (
+            "Dikey sekmeler".to_string(),
+            String::new(),
+            Some(state.vertical_tabs),
+        ),
+        MenuAction::ToggleSplitView => (
+            "Bölünmüş görünüm".to_string(),
+            String::new(),
+            Some(state.split_view_active),
+        ),
+        MenuAction::CommandPalette => ("Sekme arama".to_string(), "Ctrl+Shift+K".to_string(), None),
+        _ => (String::new(), String::new(), None),
+    }
+}
 
 /// Açılır menüdeki tüm tıklanabilir bölgeleri (çizim ve hit-test tek kaynak) döndürür.
 pub fn keyboard_action(current: Option<MenuAction>, forward: bool) -> Option<MenuAction> {
@@ -1094,7 +1200,7 @@ pub fn layout_bookmarks_bar_visible(
     let mut overflow_start: Option<usize> = None;
     if let Some((start_idx, _)) = first_safe {
         for (idx, bm) in bookmarks.iter().enumerate().skip(start_idx) {
-            if !is_safe_bookmark_url(&bm.url) {
+            if !is_safe_bookmark_url(&bm.url) || chips.iter().any(|chip| chip.url == bm.url) {
                 continue;
             }
             let (label, w) = bookmark_bar_label_and_width(bm);
@@ -1286,6 +1392,46 @@ pub fn overflow_menu_row_hit(
     None
 }
 
+/// Taşma menüsündeki görünür bir yer imi satırının yerel mantıksal dikdörtgenini döndürür.
+pub fn overflow_item_rect(
+    idx: usize,
+    total_items: usize,
+    scroll: usize,
+    max_visible_rows: usize,
+) -> Option<(f32, f32, f32, f32)> {
+    if idx >= total_items {
+        return None;
+    }
+    let visible = overflow_menu_visible_rows(total_items, max_visible_rows);
+    let max_scroll = total_items.saturating_sub(visible);
+    let scroll = scroll.min(max_scroll);
+    if idx < scroll || idx >= scroll + visible {
+        return None;
+    }
+    let row = idx - scroll;
+    let ry = OVERFLOW_HEADER_H + row as f32 * OVERFLOW_ROW_H;
+    Some((6.0, ry + 2.0, OVERFLOW_MENU_WIDTH - 12.0, OVERFLOW_ROW_H - 4.0))
+}
+
+/// Taşma menüsündeki "Tüm yer imlerini yönet..." alt düğmesinin yerel dikdörtgenini döndürür.
+pub fn overflow_manage_all_rect(total_items: usize, max_visible_rows: usize) -> (f32, f32, f32, f32) {
+    let visible = overflow_menu_visible_rows(total_items, max_visible_rows);
+    let list_bottom = OVERFLOW_HEADER_H + visible.max(1) as f32 * OVERFLOW_ROW_H;
+    let footer_y = list_bottom + 5.0;
+    (6.0, footer_y + 2.0, OVERFLOW_MENU_WIDTH - 12.0, OVERFLOW_FOOTER_H - 4.0)
+}
+
+/// Taşma menüsü klavye gezinmesi (yer imleri + son satırda "Tüm yer imlerini yönet...").
+pub fn keyboard_overflow_step(current: Option<usize>, total_items: usize, forward: bool) -> Option<usize> {
+    let count = total_items.checked_add(1)?;
+    Some(match current {
+        Some(i) if forward => (i.min(count - 1) + 1) % count,
+        Some(i) => (i.min(count - 1) + count - 1) % count,
+        None if forward => 0,
+        None => count - 1,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_bookmarks_overflow_menu(
     pixmap: &mut Pixmap,
@@ -1449,6 +1595,29 @@ pub fn draw_bookmarks_bar_chips(
     scale: f32,
     palette: &crate::theme::ThemePalette,
 ) {
+    draw_bookmarks_bar_chips_with_focus(
+        pixmap,
+        width,
+        bar_y,
+        chips,
+        hovered_url,
+        None,
+        scale,
+        palette,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bookmarks_bar_chips_with_focus(
+    pixmap: &mut Pixmap,
+    width: u32,
+    bar_y: f32,
+    chips: &[BookmarksBarChip],
+    hovered_url: Option<&str>,
+    focused_url: Option<&str>,
+    scale: f32,
+    palette: &crate::theme::ThemePalette,
+) {
     fill_solid_rect(
         pixmap,
         0.0,
@@ -1468,16 +1637,17 @@ pub fn draw_bookmarks_bar_chips(
 
     for chip in chips {
         let is_hover = hovered_url == Some(chip.url.as_str());
+        let is_focus = focused_url == Some(chip.url.as_str());
         let is_vault = chip.url == "about:vault";
         let bg = if is_vault || chip.is_overflow {
-            if is_hover {
+            if is_hover || is_focus {
                 palette.btn_hover_bg
             } else if is_vault {
                 palette.accent_soft
             } else {
                 palette.popup_hover_bg
             }
-        } else if is_hover {
+        } else if is_hover || is_focus {
             palette.popup_hover_bg
         } else {
             palette.toolbar_bg
@@ -1496,6 +1666,18 @@ pub fn draw_bookmarks_bar_chips(
             11.0 * scale,
             bg,
         );
+        if is_focus {
+            stroke_rounded_rect(
+                pixmap,
+                chip.x * scale,
+                chip.y * scale,
+                chip.w * scale,
+                chip.h * scale,
+                11.0 * scale,
+                1.5 * scale,
+                palette.url_bar_focus_border,
+            );
+        }
         crate::render::draw_ui_text(
             pixmap,
             &chip.label,
@@ -1572,6 +1754,52 @@ mod tests {
         assert!(zoom);
         assert_eq!(selected, first);
         assert_eq!(keyboard_action(first, false), keyboard_action(None, false));
+    }
+
+    #[test]
+    fn menu_action_ids_and_overflow_rects_match_hit_testing() {
+        use std::collections::HashSet;
+        let rects = popup_hit_rects();
+        let ids: HashSet<u64> = rects.iter().map(|r| menu_action_index(r.action)).collect();
+        assert_eq!(ids.len(), rects.len());
+
+        let state = MenuPopupState {
+            user_display_name: "Kutay".to_string(),
+            user_avatar_color: 0x4285F4,
+            user_signed_in: true,
+            zoom_percent: 150,
+            bookmarks_bar_open: true,
+            theme_mode: crate::theme::ThemeMode::Dark,
+            vertical_tabs: true,
+            split_view_active: false,
+            active_tab_pinned: true,
+            active_download_count: 3,
+            overflow_quick_actions: Vec::new(),
+            hovered: None,
+        };
+        let (dl_label, dl_sc, dl_toggle) = menu_action_meta(MenuAction::Downloads, &state);
+        assert!(dl_label.contains("3 aktif"));
+        assert_eq!(dl_sc, "Ctrl+J");
+        assert_eq!(dl_toggle, None);
+        assert_eq!(menu_action_meta(MenuAction::BookmarksBarToggle, &state).2, Some(true));
+        assert_eq!(menu_action_meta(MenuAction::TogglePinTab, &state).2, Some(true));
+        assert_eq!(menu_action_meta(MenuAction::ToggleVerticalTabs, &state).2, Some(true));
+        assert_eq!(menu_action_meta(MenuAction::ToggleSplitView, &state).2, Some(false));
+
+        let (rx, ry, rw, rh) = overflow_item_rect(2, 5, 1, 3).unwrap();
+        assert_eq!(
+            overflow_menu_row_hit(rx + rw * 0.5, ry + rh * 0.5, 5, 1, 3),
+            Some(OverflowMenuHit::Bookmark(2))
+        );
+        assert!(overflow_item_rect(0, 5, 1, 3).is_none());
+        let (mx, my, mw, mh) = overflow_manage_all_rect(5, 3);
+        assert_eq!(
+            overflow_menu_row_hit(mx + mw * 0.5, my + mh * 0.5, 5, 1, 3),
+            Some(OverflowMenuHit::ManageAll)
+        );
+        assert_eq!(keyboard_overflow_step(None, 3, true), Some(0));
+        assert_eq!(keyboard_overflow_step(None, 3, false), Some(3));
+        assert_eq!(keyboard_overflow_step(Some(3), 3, true), Some(0));
     }
 
     #[test]
@@ -1662,6 +1890,14 @@ mod tests {
             hit_test_bookmarks_bar(20.0, bar_y + 15.0, bar_y, 1200.0, &[]),
             Some("about:vault".to_string())
         );
+    }
+
+    #[test]
+    fn duplicate_bookmark_urls_have_one_visible_focus_target() {
+        let url = "https://rust-lang.org";
+        let bookmarks = [bm("Rust", url), bm("Rust (copy)", url)];
+        let items = bookmarks_bar_items(93.0, 1200.0, &bookmarks);
+        assert_eq!(items.iter().filter(|item| item.1 == url).count(), 1);
     }
 
     #[test]

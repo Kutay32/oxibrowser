@@ -6,6 +6,9 @@
 use accesskit::{Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
 use std::collections::HashSet;
 
+pub mod panels;
+pub use panels::*;
+
 pub const WINDOW_ROOT_ID: u64 = 1;
 pub const TABLIST_ID: u64 = 2;
 pub const BTN_BACK_ID: u64 = 3;

@@ -2,11 +2,15 @@
 use crate::layout::{BoxType, LayoutBox};
 use crate::types::*;
 use cosmic_text::{
-    Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, SwashImage,
-    Wrap,
+    Align, Attrs, Buffer, Family, FontSystem, LayoutGlyph, Metrics, Shaping, SwashCache,
+    SwashContent, SwashImage, Wrap,
 };
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+#[cfg(test)]
+use std::time::Instant;
 
 /// Render listesi öğesi
 #[derive(Debug, Clone)]
@@ -355,11 +359,300 @@ impl FitTextCache {
     }
 }
 
+const STATIC_LABEL_CACHE_DEFAULT_ENABLED: bool = true;
+const STATIC_LABEL_CACHE_MAX_ENTRIES: usize = 512;
+const STATIC_LABEL_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const STATIC_LABEL_CACHE_MAP_OVERHEAD: usize = 64;
+
+/// Yalnızca sabit kabuk etiketleri önbelleğe alınabilir; kullanıcı verisi (URL, sekme başlığı,
+/// dosya adı, parola, arama sorgusu vb.) hiçbir koşulda bu önbelleğe girmez.
+/// Dizi UTF-8 kod noktası sırasına göre artandır (`binary_search`).
+const STATIC_SHELL_LABELS: &[&str] = &[
+    "Araçlar ve işlemler",
+    "Ayarlar",
+    "Açık",
+    "Açık · sol kenar şeridi",
+    "Başarısız · tamamlanamadı",
+    "Bitenleri listeden sil",
+    "Bu medya oynatılamıyor",
+    "Bu video resim içinde resimi desteklemiyor",
+    "Ctrl+,",
+    "Ctrl+Alt+Del",
+    "Ctrl+F",
+    "Ctrl+J",
+    "Ctrl+Y",
+    "Değiştir…",
+    "Dikey sekmeler",
+    "Doldur",
+    "Dosya diskte bulunamadı",
+    "Dosya yolu kayıtlı değil",
+    "Duraklatıldı",
+    "Geçmiş",
+    "Gizli sekme indirmeleri listeye eklenmez",
+    "Görünüm ve indirme klasörü",
+    "Güvenlik ve TLS",
+    "Hakkında",
+    "Henüz indirme kaydı yok",
+    "Henüz indirme yok",
+    "Hızlı Ayarlar",
+    "Kapalı · üst sekme çubuğu",
+    "Kapat",
+    "Kasayı Aç",
+    "Kesildi",
+    "Klasörde göster",
+    "Koyu",
+    "Medya kontrolleri",
+    "OxiShield Kalkanı",
+    "OxiVault Şifre Kasası",
+    "Oynatma başladığında kontroller burada görünür",
+    "Oynatma durumu değiştirilemedi",
+    "Oynatmayı başlatmak için kaynak sekmede tıklama gerekiyor",
+    "Oynatıcı kapandı veya değişti; medya listesi güncellendi",
+    "Performans",
+    "Profiliniz",
+    "Reddet",
+    "Sayfada bul",
+    "Sayfada bul...",
+    "Sekme sessizde",
+    "Sekmeyi sabitle",
+    "Ses",
+    "Ses durumu değiştirilemedi",
+    "Ses oynuyor",
+    "Sessiz",
+    "Sistem",
+    "Sonuç yok",
+    "Tamamlandı",
+    "Tarama verilerini sil",
+    "Tema",
+    "Tüm ayarlar",
+    "Tüm indirmeler · Ctrl+J",
+    "Tüm yer imlerini yönet...",
+    "Uzantılar",
+    "Varsayılan",
+    "Video",
+    "Video henüz PiP için hazır değil",
+    "Video oynuyor",
+    "WebView2 PiP için kullanıcı tıklaması gerektiriyor; sekmeye dönüp videodan açın",
+    "Yakınlaştır",
+    "Yeni sekme",
+    "Yer imleri çubuğu",
+    "Çerez yönetimi",
+    "Çıkış",
+    "Özel",
+    "İndirdiğiniz dosyalar burada canlı görünür",
+    "İndirilenler",
+    "İndiriliyor · ilerleme bilinmiyor",
+    "İndirme klasörü",
+    "İptal",
+    "İptal edildi",
+    "Şu anda oynatılan video veya ses yok",
+];
+
+#[inline]
+fn lookup_static_shell_label(text: &str) -> Option<&'static str> {
+    STATIC_SHELL_LABELS
+        .binary_search(&text)
+        .ok()
+        .map(|idx| STATIC_SHELL_LABELS[idx])
+}
+
+#[inline]
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ShapedTextKey {
+    text: &'static str,
+    family: Option<&'static str>,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    max_width_bits: u32,
+    scale_bits: u32,
+    text_align: u8,
+}
+
+struct CachedLayoutRun {
+    line_y: f32,
+    glyphs: Vec<LayoutGlyph>,
+}
+
+struct CachedLayoutEntry {
+    runs: Vec<CachedLayoutRun>,
+    approx_bytes: usize,
+    last_used: u64,
+}
+
+struct StaticLabelLayoutCache {
+    entries: HashMap<ShapedTextKey, CachedLayoutEntry>,
+    total_bytes: usize,
+    clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
+    enabled: bool,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    bypasses: u64,
+    #[cfg(test)]
+    evictions: u64,
+}
+
+impl StaticLabelLayoutCache {
+    fn new(max_entries: usize, max_bytes: usize, enabled: bool) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+            max_entries,
+            max_bytes,
+            enabled,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+            #[cfg(test)]
+            bypasses: 0,
+            #[cfg(test)]
+            evictions: 0,
+        }
+    }
+
+    fn estimate_entry_bytes(runs: &[CachedLayoutRun]) -> usize {
+        let runs_bytes = runs.len().saturating_mul(std::mem::size_of::<CachedLayoutRun>());
+        let glyph_bytes = runs.iter().fold(0_usize, |acc, run| {
+            acc.saturating_add(run.glyphs.len().saturating_mul(std::mem::size_of::<LayoutGlyph>()))
+        });
+        std::mem::size_of::<ShapedTextKey>()
+            .saturating_add(std::mem::size_of::<CachedLayoutEntry>())
+            .saturating_add(STATIC_LABEL_CACHE_MAP_OVERHEAD)
+            .saturating_add(runs_bytes)
+            .saturating_add(glyph_bytes)
+    }
+
+    fn get(&mut self, key: &ShapedTextKey) -> Option<&[CachedLayoutRun]> {
+        if !self.enabled {
+            return None;
+        }
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.clock = self.clock.wrapping_add(1);
+            entry.last_used = self.clock;
+            #[cfg(test)]
+            {
+                self.hits = self.hits.saturating_add(1);
+            }
+            return Some(&entry.runs);
+        }
+        #[cfg(test)]
+        {
+            self.misses = self.misses.saturating_add(1);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: ShapedTextKey, mut runs: Vec<CachedLayoutRun>) {
+        if !self.enabled || self.max_entries == 0 || self.max_bytes == 0 {
+            return;
+        }
+        for run in &mut runs {
+            run.glyphs.shrink_to_fit();
+        }
+        runs.shrink_to_fit();
+        let approx_bytes = Self::estimate_entry_bytes(&runs);
+        if approx_bytes > self.max_bytes {
+            return;
+        }
+
+        if let Some(existing) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.approx_bytes);
+        }
+
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes
+        {
+            if !self.evict_oldest() {
+                return;
+            }
+        }
+
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            key,
+            CachedLayoutEntry {
+                runs,
+                approx_bytes,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let victim = self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| *key);
+        if let Some(key) = victim {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                #[cfg(test)]
+                {
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.clock = 0;
+    }
+}
+
+#[cfg(test)]
+static TEXT_ENGINE_INIT_NS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DrawTextProfile {
+    pub buffer_new_ns: u128,
+    pub shape_ns: u128,
+    pub raster_blit_ns: u128,
+    pub total_ns: u128,
+    pub glyph_count: usize,
+    pub cache_hit: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StaticLabelCacheStats {
+    pub enabled: bool,
+    pub entries: usize,
+    pub bytes: usize,
+    pub layout_glyph_size: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub bypasses: u64,
+    pub evictions: u64,
+}
+
 struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     preferred_family: Option<&'static str>,
     fit_text_cache: FitTextCache,
+    static_label_cache: StaticLabelLayoutCache,
 }
 
 impl TextEngine {
@@ -385,6 +678,11 @@ impl TextEngine {
             swash_cache,
             preferred_family,
             fit_text_cache: FitTextCache::new(FIT_TEXT_CACHE_MAX_ENTRIES),
+            static_label_cache: StaticLabelLayoutCache::new(
+                STATIC_LABEL_CACHE_MAX_ENTRIES,
+                STATIC_LABEL_CACHE_MAX_BYTES,
+                STATIC_LABEL_CACHE_DEFAULT_ENABLED,
+            ),
         }
     }
 
@@ -399,7 +697,27 @@ impl TextEngine {
 
 fn text_engine() -> &'static Mutex<TextEngine> {
     static ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
-    ENGINE.get_or_init(|| Mutex::new(TextEngine::new()))
+    ENGINE.get_or_init(|| {
+        #[cfg(test)]
+        let start = Instant::now();
+        let engine = TextEngine::new();
+        #[cfg(test)]
+        {
+            let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            TEXT_ENGINE_INIT_NS.store(elapsed.max(1), Ordering::Relaxed);
+        }
+        Mutex::new(engine)
+    })
+}
+
+#[inline]
+fn text_align_key(text_align: TextAlign) -> u8 {
+    match text_align {
+        TextAlign::Left => 0,
+        TextAlign::Center => 1,
+        TextAlign::Right => 2,
+        TextAlign::Justify => 3,
+    }
 }
 
 fn to_cosmic_align(text_align: TextAlign) -> Option<Align> {
@@ -411,7 +729,38 @@ fn to_cosmic_align(text_align: TextAlign) -> Option<Align> {
     })
 }
 
-fn draw_text(
+fn draw_cached_runs(
+    pixmap: &mut tiny_skia::Pixmap,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    runs: &[CachedLayoutRun],
+    x: f32,
+    y: f32,
+    scale: f32,
+    color: Color,
+) -> usize {
+    let mut glyph_count = 0_usize;
+    for run in runs {
+        for glyph in &run.glyphs {
+            let physical = glyph.physical((x, y + run.line_y), scale);
+            let glyph_color = glyph
+                .color_opt
+                .map_or(color, |c| Color::new(c.r(), c.g(), c.b(), c.a()));
+            let Some(image) = swash_cache
+                .get_image(font_system, physical.cache_key)
+                .as_ref()
+            else {
+                continue;
+            };
+            blit_swash_image(pixmap, image, physical.x, physical.y, glyph_color);
+            glyph_count += 1;
+        }
+    }
+    glyph_count
+}
+
+fn draw_text_with_scale(
+    engine: &Mutex<TextEngine>,
     pixmap: &mut tiny_skia::Pixmap,
     text: &str,
     x: f32,
@@ -419,6 +768,7 @@ fn draw_text(
     max_width: f32,
     font_size: f32,
     line_height: f32,
+    scale: f32,
     color: Color,
     text_align: TextAlign,
 ) {
@@ -428,6 +778,8 @@ fn draw_text(
         || !max_width.is_finite()
         || max_width <= 0.0
         || !font_size.is_finite()
+        || !scale.is_finite()
+        || scale <= 0.0
     {
         return;
     }
@@ -441,13 +793,41 @@ fn draw_text(
     let metrics = Metrics::new(font_size, line_height);
     let cosmic_align = to_cosmic_align(text_align);
 
-    let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
     let attrs = engine.preferred_attrs();
+    let family = engine.preferred_family;
     let TextEngine {
         ref mut font_system,
         ref mut swash_cache,
+        ref mut static_label_cache,
         ..
     } = *engine;
+
+    let cache_key = if static_label_cache.enabled {
+        lookup_static_shell_label(text).map(|static_text| ShapedTextKey {
+            text: static_text,
+            family,
+            font_size_bits: canonical_f32_bits(font_size),
+            line_height_bits: canonical_f32_bits(line_height),
+            max_width_bits: canonical_f32_bits(max_width),
+            scale_bits: canonical_f32_bits(scale),
+            text_align: text_align_key(text_align),
+        })
+    } else {
+        None
+    };
+
+    if let Some(key) = cache_key {
+        if let Some(runs) = static_label_cache.get(&key) {
+            draw_cached_runs(pixmap, font_system, swash_cache, runs, x, y, scale, color);
+            return;
+        }
+    } else {
+        #[cfg(test)]
+        if static_label_cache.enabled {
+            static_label_cache.bypasses = static_label_cache.bypasses.saturating_add(1);
+        }
+    }
 
     let mut buffer = Buffer::new(font_system, metrics);
     {
@@ -458,9 +838,22 @@ fn draw_text(
         borrowed.shape_until_scroll(true);
     }
 
+    if let Some(key) = cache_key {
+        let runs: Vec<CachedLayoutRun> = buffer
+            .layout_runs()
+            .map(|run| CachedLayoutRun {
+                line_y: run.line_y,
+                glyphs: run.glyphs.to_vec(),
+            })
+            .collect();
+        draw_cached_runs(pixmap, font_system, swash_cache, &runs, x, y, scale, color);
+        static_label_cache.insert(key, runs);
+        return;
+    }
+
     for run in buffer.layout_runs() {
         for glyph in run.glyphs.iter() {
-            let physical = glyph.physical((x, y + run.line_y), 1.0);
+            let physical = glyph.physical((x, y + run.line_y), scale);
             let glyph_color = glyph
                 .color_opt
                 .map_or(color, |c| Color::new(c.r(), c.g(), c.b(), c.a()));
@@ -472,6 +865,209 @@ fn draw_text(
             };
             blit_swash_image(pixmap, image, physical.x, physical.y, glyph_color);
         }
+    }
+}
+
+fn draw_text(
+    pixmap: &mut tiny_skia::Pixmap,
+    text: &str,
+    x: f32,
+    y: f32,
+    max_width: f32,
+    font_size: f32,
+    line_height: f32,
+    color: Color,
+    text_align: TextAlign,
+) {
+    draw_text_with_scale(
+        text_engine(),
+        pixmap,
+        text,
+        x,
+        y,
+        max_width,
+        font_size,
+        line_height,
+        1.0,
+        color,
+        text_align,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn text_engine_init_ns() -> u64 {
+    TEXT_ENGINE_INIT_NS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_static_label_cache_enabled(enabled: bool) {
+    let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    engine.static_label_cache.enabled = enabled;
+}
+
+#[cfg(test)]
+pub(crate) fn clear_static_label_cache() {
+    let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    engine.static_label_cache.clear();
+}
+
+#[cfg(test)]
+pub(crate) fn reset_static_label_cache_stats() {
+    let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    engine.static_label_cache.hits = 0;
+    engine.static_label_cache.misses = 0;
+    engine.static_label_cache.bypasses = 0;
+    engine.static_label_cache.evictions = 0;
+}
+
+#[cfg(test)]
+pub(crate) fn static_label_cache_stats() -> StaticLabelCacheStats {
+    let engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    cache_stats_for(&engine.static_label_cache)
+}
+
+#[cfg(test)]
+fn cache_stats_for(c: &StaticLabelLayoutCache) -> StaticLabelCacheStats {
+    StaticLabelCacheStats {
+        enabled: c.enabled,
+        entries: c.entries.len(),
+        bytes: c.total_bytes,
+        layout_glyph_size: std::mem::size_of::<LayoutGlyph>(),
+        hits: c.hits,
+        misses: c.misses,
+        bypasses: c.bypasses,
+        evictions: c.evictions,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn draw_ui_text_profiled(
+    pixmap: &mut tiny_skia::Pixmap,
+    text: &str,
+    x: f32,
+    y: f32,
+    max_width: f32,
+    font_size: f32,
+    scale: f32,
+    color: Color,
+    text_align: TextAlign,
+) -> DrawTextProfile {
+    let total_start = Instant::now();
+    if text.is_empty()
+        || !x.is_finite()
+        || !y.is_finite()
+        || !max_width.is_finite()
+        || max_width <= 0.0
+        || !font_size.is_finite()
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return DrawTextProfile::default();
+    }
+
+    let font_size = font_size.max(1.0);
+    let line_height = font_size * 1.25;
+    let metrics = Metrics::new(font_size, line_height);
+    let cosmic_align = to_cosmic_align(text_align);
+
+    let mut engine = text_engine().lock().unwrap_or_else(|e| e.into_inner());
+    let attrs = engine.preferred_attrs();
+    let family = engine.preferred_family;
+    let TextEngine {
+        ref mut font_system,
+        ref mut swash_cache,
+        ref mut static_label_cache,
+        ..
+    } = *engine;
+
+    let cache_key = if static_label_cache.enabled {
+        lookup_static_shell_label(text).map(|static_text| ShapedTextKey {
+            text: static_text,
+            family,
+            font_size_bits: canonical_f32_bits(font_size),
+            line_height_bits: canonical_f32_bits(line_height),
+            max_width_bits: canonical_f32_bits(max_width),
+            scale_bits: canonical_f32_bits(scale),
+            text_align: text_align_key(text_align),
+        })
+    } else {
+        None
+    };
+
+    if let Some(key) = cache_key {
+        if let Some(runs) = static_label_cache.get(&key) {
+            let raster_start = Instant::now();
+            let glyph_count =
+                draw_cached_runs(pixmap, font_system, swash_cache, runs, x, y, scale, color);
+            let raster_blit_ns = raster_start.elapsed().as_nanos();
+            return DrawTextProfile {
+                buffer_new_ns: 0,
+                shape_ns: 0,
+                raster_blit_ns,
+                total_ns: total_start.elapsed().as_nanos(),
+                glyph_count,
+                cache_hit: true,
+            };
+        }
+    } else if static_label_cache.enabled {
+        static_label_cache.bypasses = static_label_cache.bypasses.saturating_add(1);
+    }
+
+    let buf_start = Instant::now();
+    let mut buffer = Buffer::new(font_system, metrics);
+    let buffer_new_ns = buf_start.elapsed().as_nanos();
+
+    let shape_start = Instant::now();
+    {
+        let mut borrowed = buffer.borrow_with(font_system);
+        borrowed.set_wrap(Wrap::Word);
+        borrowed.set_size(Some(max_width), None);
+        borrowed.set_text(text, &attrs, Shaping::Advanced, cosmic_align);
+        borrowed.shape_until_scroll(true);
+    }
+    let shape_ns = shape_start.elapsed().as_nanos();
+
+    let raster_start = Instant::now();
+    let glyph_count = if let Some(key) = cache_key {
+        let runs: Vec<CachedLayoutRun> = buffer
+            .layout_runs()
+            .map(|run| CachedLayoutRun {
+                line_y: run.line_y,
+                glyphs: run.glyphs.to_vec(),
+            })
+            .collect();
+        let count = draw_cached_runs(pixmap, font_system, swash_cache, &runs, x, y, scale, color);
+        static_label_cache.insert(key, runs);
+        count
+    } else {
+        let mut count = 0_usize;
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs.iter() {
+                let physical = glyph.physical((x, y + run.line_y), scale);
+                let glyph_color = glyph
+                    .color_opt
+                    .map_or(color, |c| Color::new(c.r(), c.g(), c.b(), c.a()));
+                let Some(image) = swash_cache
+                    .get_image(font_system, physical.cache_key)
+                    .as_ref()
+                else {
+                    continue;
+                };
+                blit_swash_image(pixmap, image, physical.x, physical.y, glyph_color);
+                count += 1;
+            }
+        }
+        count
+    };
+    let raster_blit_ns = raster_start.elapsed().as_nanos();
+
+    DrawTextProfile {
+        buffer_new_ns,
+        shape_ns,
+        raster_blit_ns,
+        total_ns: total_start.elapsed().as_nanos(),
+        glyph_count,
+        cache_hit: false,
     }
 }
 
@@ -1207,5 +1803,248 @@ mod tests {
         blend_pixel(&mut linear_pm, 0, 0, light_ink, 0.5);
         let expected_r = ((light_ink.r * 0.5 + dark_bg.r * 0.5) * 255.0).round() as u8;
         assert_eq!(linear_pm.pixel(0, 0).unwrap().red(), expected_r);
+    }
+
+    #[test]
+    fn static_shell_label_allowlist_is_sorted_unique_and_non_empty() {
+        assert!(!STATIC_SHELL_LABELS.is_empty());
+        for label in STATIC_SHELL_LABELS {
+            assert!(!label.is_empty(), "empty label in STATIC_SHELL_LABELS");
+        }
+        for pair in STATIC_SHELL_LABELS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "STATIC_SHELL_LABELS not strictly sorted: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn static_label_cache_enforces_entry_and_byte_bounds_with_lru() {
+        let mut cache = StaticLabelLayoutCache::new(2, 10_000, true);
+        let mk = |text: &'static str, align: u8| ShapedTextKey {
+            text,
+            family: Some("Segoe UI"),
+            font_size_bits: 12.0_f32.to_bits(),
+            line_height_bits: 15.0_f32.to_bits(),
+            max_width_bits: 200.0_f32.to_bits(),
+            scale_bits: 1.0_f32.to_bits(),
+            text_align: align,
+        };
+        let k1 = mk("Tema", 0);
+        let k2 = mk("Ayarlar", 0);
+        let k3 = mk("İndirilenler", 0);
+        cache.insert(k1, Vec::new());
+        cache.insert(k2, Vec::new());
+        assert_eq!(cache.entries.len(), 2);
+        // Touch k1 so k2 becomes LRU victim.
+        assert!(cache.get(&k1).is_some());
+        cache.insert(k3, Vec::new());
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
+        assert_eq!(cache.evictions, 1);
+
+        // Byte-bound enforcement: a key smaller than max_bytes fits, oversized entry is rejected.
+        let tiny_limit = StaticLabelLayoutCache::estimate_entry_bytes(&[]);
+        let mut byte_cache = StaticLabelLayoutCache::new(512, tiny_limit, true);
+        byte_cache.insert(k1, Vec::new());
+        assert_eq!(byte_cache.entries.len(), 1);
+        assert!(byte_cache.total_bytes <= tiny_limit);
+        byte_cache.insert(k2, Vec::new());
+        assert_eq!(byte_cache.entries.len(), 1);
+        assert!(byte_cache.total_bytes <= tiny_limit);
+
+        let oversized_run = vec![CachedLayoutRun {
+            line_y: 0.0,
+            glyphs: Vec::new(),
+        }];
+        let mut too_small =
+            StaticLabelLayoutCache::new(512, tiny_limit.saturating_sub(1), true);
+        too_small.insert(k1, oversized_run);
+        assert_eq!(too_small.entries.len(), 0);
+        assert_eq!(too_small.total_bytes, 0);
+    }
+
+    #[test]
+    fn static_label_cache_matches_uncached_pixels_and_skips_user_text() {
+        let labels = [
+            "İndirilenler",
+            "Bitenleri listeden sil",
+            "Tüm indirmeler · Ctrl+J",
+            "İndirdiğiniz dosyalar burada canlı görünür",
+            "Klasörde göster",
+            "Değiştir…",
+            "Açık · sol kenar şeridi",
+            "Kapalı · üst sekme çubuğu",
+            "OxiVault Şifre Kasası",
+            "Güvenlik ve TLS",
+            "Şu anda oynatılan video veya ses yok",
+        ];
+
+        // Keep cache counters and on/off state independent of concurrent UI tests.
+        let engine = Mutex::new(TextEngine::new());
+        let enable = |on| engine.lock().unwrap().static_label_cache.enabled = on;
+        let stats = || cache_stats_for(&engine.lock().unwrap().static_label_cache);
+
+        for (bg, fg1, fg2) in [
+            (
+                Color::new(255, 255, 255, 255),
+                Color::new(32, 33, 36, 255),
+                Color::new(15, 118, 110, 255),
+            ),
+            (
+                Color::new(24, 24, 28, 255),
+                Color::new(240, 242, 245, 255),
+                Color::new(96, 165, 250, 255),
+            ),
+        ] {
+            for scale in [1.0_f32, 1.25, 1.5] {
+                for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+                    let w = (280.0 * scale).ceil() as u32;
+                    let h = (56.0 * scale).ceil() as u32;
+                    for label in labels {
+                        let x = 7.35 * scale;
+                        let y = 9.6 * scale;
+                        let max_w = 240.0 * scale;
+                        let font_size = 12.0 * scale;
+                        let line_h = font_size * 1.25;
+
+                        enable(false);
+                        let mut off_pm = render_to_pixmap_with_background(&[], w, h, bg);
+                        draw_text_with_scale(
+                            &engine,
+                            &mut off_pm, label, x, y, max_w, font_size, line_h, scale, fg1, align,
+                        );
+                        let mut off_alt = render_to_pixmap_with_background(&[], w, h, bg);
+                        draw_text_with_scale(
+                            &engine,
+                            &mut off_alt,
+                            label,
+                            x + 0.4,
+                            y + 0.25,
+                            max_w,
+                            font_size,
+                            line_h,
+                            scale,
+                            fg2,
+                            align,
+                        );
+
+                        enable(true);
+                        // Cache miss populates entry; second draw hits cache with different color and fractional offset.
+                        let mut on_miss = render_to_pixmap_with_background(&[], w, h, bg);
+                        draw_text_with_scale(
+                            &engine,
+                            &mut on_miss, label, x, y, max_w, font_size, line_h, scale, fg1, align,
+                        );
+                        let mut on_hit = render_to_pixmap_with_background(&[], w, h, bg);
+                        draw_text_with_scale(
+                            &engine,
+                            &mut on_hit, label, x, y, max_w, font_size, line_h, scale, fg1, align,
+                        );
+                        let mut on_alt = render_to_pixmap_with_background(&[], w, h, bg);
+                        draw_text_with_scale(
+                            &engine,
+                            &mut on_alt,
+                            label,
+                            x + 0.4,
+                            y + 0.25,
+                            max_w,
+                            font_size,
+                            line_h,
+                            scale,
+                            fg2,
+                            align,
+                        );
+
+                        assert_eq!(on_miss.data(), off_pm.data(), "miss mismatch: {label} scale={scale}");
+                        assert_eq!(on_hit.data(), off_pm.data(), "hit mismatch: {label} scale={scale}");
+                        assert_eq!(on_alt.data(), off_alt.data(), "recolor/offset mismatch: {label} scale={scale}");
+                    }
+                }
+            }
+        }
+
+        // Different line_height and max_width must not alias the same cache entry.
+        enable(true);
+        let mut off_wrap = render_to_pixmap_with_background(&[], 120, 96, Color::WHITE);
+        let mut on_wrap = render_to_pixmap_with_background(&[], 120, 96, Color::WHITE);
+        let mut on_wrap_hit = render_to_pixmap_with_background(&[], 120, 96, Color::WHITE);
+        enable(false);
+        draw_text_with_scale(
+            &engine,
+            &mut off_wrap,
+            "İndirdiğiniz dosyalar burada canlı görünür",
+            4.0,
+            4.0,
+            90.0,
+            12.0,
+            18.0,
+            1.0,
+            Color::new(32, 33, 36, 255),
+            TextAlign::Left,
+        );
+        enable(true);
+        draw_text_with_scale(
+            &engine,
+            &mut on_wrap,
+            "İndirdiğiniz dosyalar burada canlı görünür",
+            4.0,
+            4.0,
+            90.0,
+            12.0,
+            18.0,
+            1.0,
+            Color::new(32, 33, 36, 255),
+            TextAlign::Left,
+        );
+        draw_text_with_scale(
+            &engine,
+            &mut on_wrap_hit,
+            "İndirdiğiniz dosyalar burada canlı görünür",
+            4.0,
+            4.0,
+            90.0,
+            12.0,
+            18.0,
+            1.0,
+            Color::new(32, 33, 36, 255),
+            TextAlign::Left,
+        );
+        assert_eq!(on_wrap.data(), off_wrap.data());
+        assert_eq!(on_wrap_hit.data(), off_wrap.data());
+
+        // User data must NEVER be retained in the static label cache.
+        let before = stats();
+        let mut user_pm = render_to_pixmap_with_background(&[], 320, 48, Color::WHITE);
+        for user_text in [
+            "https://gizli.example/token=SUPER_SECRET_12345",
+            "Kullanıcı Parolası 98765!",
+            "Gizli Sekme Başlığı — Özel Belge.pdf",
+        ] {
+            draw_text_with_scale(
+                &engine,
+                &mut user_pm,
+                user_text,
+                6.0,
+                6.0,
+                300.0,
+                12.0,
+                18.0,
+                1.0,
+                Color::new(32, 33, 36, 255),
+                TextAlign::Left,
+            );
+        }
+        let after = stats();
+        assert_eq!(after.entries, before.entries);
+        assert_eq!(after.bytes, before.bytes);
+        assert!(after.bypasses >= before.bypasses + 3);
+        assert!(after.entries <= STATIC_LABEL_CACHE_MAX_ENTRIES);
+        assert!(after.bytes <= STATIC_LABEL_CACHE_MAX_BYTES);
     }
 }

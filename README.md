@@ -173,6 +173,12 @@ cargo run -- https://example.com
 
 **HTML dışa aktar** ile HTTP ve HTTPS bağlantılarını Netscape HTML biçiminde kaydet. **HTML içe aktar** önizlemesinde yinelenen adresleri ve iç içe klasörlerin tek seviyeye nasıl dönüştürüleceğini kontrol edip onayla. Eski sürümler klasör bilgilerini kaybedebilir. Sürüm düşürmeden önce HTML yedeği al.
 
+## Panel ve çubuklarda klavye kullanımı
+
+**F6** ile araç çubuğuna geçin. F6’ya tekrar bastığınızda odak sırayla görünür yer imlerine, varsa otomatik doldurma bildirimine ve sayfaya geçer. **Ctrl+F** ile açtığınız Bul çubuğunda **Tab** ve **Shift+Tab** ile denetimler arasında ilerleyin.
+
+İndirilenler, Hızlı Ayarlar, Medya, Komut Paleti ve ana menüde ok tuşlarıyla gezinin. **Enter** seçimi çalıştırır. **Esc** paneli kapatır ve odağı açan düğmeye geri taşır. Bu paneller denetim adlarını, rollerini ve durumlarını AccessKit üzerinden ekran okuyuculara sunar.
+
 ## Platform desteği ve sınırlamalar
 
 | Özellik | Windows | macOS | Linux | iOS |

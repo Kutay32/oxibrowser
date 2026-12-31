@@ -1,6 +1,6 @@
 //! Sayfa içi bulma çubuğu (Find Bar) durumu, geometrisi, JS arama betiği ve çizimi.
 
-use crate::render::fill_rounded_rect;
+use crate::render::{fill_rounded_rect, stroke_rounded_rect};
 use crate::types::{Color, TextAlign};
 use crate::url_input::UrlInputState;
 use tiny_skia::Pixmap;
@@ -69,12 +69,31 @@ impl FindBarState {
 }
 
 /// Find Bar tıklanabilir bölgeleri.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FindBarHit {
     Input,
     Prev,
     Next,
     Close,
+}
+
+impl FindBarHit {
+    /// Klavye Tab sırasını döndürür (çizim, fare isabeti ve erişilebilirlik tek kaynak).
+    pub const fn focus_order() -> [Self; 4] {
+        [Self::Input, Self::Prev, Self::Next, Self::Close]
+    }
+
+    pub fn step_focus(current: Option<Self>, forward: bool) -> Self {
+        let order = Self::focus_order();
+        let len = order.len();
+        let idx = match current.and_then(|c| order.iter().position(|&h| h == c)) {
+            Some(i) if forward => (i + 1) % len,
+            Some(i) => (i + len - 1) % len,
+            None if forward => 0,
+            None => len - 1,
+        };
+        order[idx]
+    }
 }
 
 /// Find Bar yerleşim dikdörtgenleri (mantıksal piksel).
@@ -265,6 +284,33 @@ pub fn draw_find_bar(
     logical_width: f32,
     palette: &crate::theme::ThemePalette,
 ) {
+    draw_find_bar_with_focus(
+        pixmap,
+        width,
+        bar_y,
+        state,
+        focused.then_some(FindBarHit::Input),
+        hovered_hit,
+        scale,
+        logical_width,
+        palette,
+    );
+}
+
+/// Find Bar şeridini belirli bir kontrolün klavye odak halkasıyla çizer.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_find_bar_with_focus(
+    pixmap: &mut Pixmap,
+    width: u32,
+    bar_y: f32,
+    state: &FindBarState,
+    focused_hit: Option<FindBarHit>,
+    hovered_hit: Option<FindBarHit>,
+    scale: f32,
+    logical_width: f32,
+    palette: &crate::theme::ThemePalette,
+) {
+    let focused = focused_hit == Some(FindBarHit::Input);
     let r = FindBarRects::compute(logical_width, bar_y);
 
     // Arka plan şeridi
@@ -426,6 +472,7 @@ pub fn draw_find_bar(
         r.prev_h * scale,
         "▲",
         hovered_hit == Some(FindBarHit::Prev),
+        focused_hit == Some(FindBarHit::Prev),
         scale,
         palette,
     );
@@ -437,6 +484,7 @@ pub fn draw_find_bar(
         r.next_h * scale,
         "▼",
         hovered_hit == Some(FindBarHit::Next),
+        focused_hit == Some(FindBarHit::Next),
         scale,
         palette,
     );
@@ -448,6 +496,7 @@ pub fn draw_find_bar(
         r.close_h * scale,
         "×",
         hovered_hit == Some(FindBarHit::Close),
+        focused_hit == Some(FindBarHit::Close),
         scale,
         palette,
     );
@@ -462,15 +511,28 @@ fn draw_bar_button(
     h: f32,
     label: &str,
     hovered: bool,
+    focused: bool,
     scale: f32,
     palette: &crate::theme::ThemePalette,
 ) {
-    let bg = if hovered {
+    let bg = if hovered || focused {
         palette.popup_hover_bg
     } else {
         palette.toolbar_bg
     };
     fill_rounded_rect(pixmap, x, y, w, h, 4.0 * scale, bg);
+    if focused {
+        stroke_rounded_rect(
+            pixmap,
+            x,
+            y,
+            w,
+            h,
+            4.0 * scale,
+            1.5 * scale,
+            palette.url_bar_focus_border,
+        );
+    }
     crate::render::draw_ui_text(
         pixmap,
         label,
@@ -597,5 +659,16 @@ mod tests {
         assert!(script.contains("if (!document.body) return;"));
         assert!(script.contains("toLocaleLowerCase('tr-TR')"));
         assert!(!script.contains("toLocaleLowerCase()"));
+    }
+
+    #[test]
+    fn focus_order_cycles_forward_and_backward() {
+        assert_eq!(FindBarHit::step_focus(None, true), FindBarHit::Input);
+        assert_eq!(FindBarHit::step_focus(None, false), FindBarHit::Close);
+        assert_eq!(FindBarHit::step_focus(Some(FindBarHit::Input), true), FindBarHit::Prev);
+        assert_eq!(FindBarHit::step_focus(Some(FindBarHit::Prev), true), FindBarHit::Next);
+        assert_eq!(FindBarHit::step_focus(Some(FindBarHit::Next), true), FindBarHit::Close);
+        assert_eq!(FindBarHit::step_focus(Some(FindBarHit::Close), true), FindBarHit::Input);
+        assert_eq!(FindBarHit::step_focus(Some(FindBarHit::Input), false), FindBarHit::Close);
     }
 }

@@ -605,3 +605,414 @@ fn benchmark_tab_search_and_switch() {
         );
     }
 }
+
+fn emit_breakdown(case: &str, n: usize, samples: &[crate::render::DrawTextProfile]) {
+    let mut buf = Vec::with_capacity(samples.len());
+    let mut shape = Vec::with_capacity(samples.len());
+    let mut raster = Vec::with_capacity(samples.len());
+    let mut total = Vec::with_capacity(samples.len());
+    let mut hits = 0_usize;
+    for s in samples {
+        buf.push(s.buffer_new_ns);
+        shape.push(s.shape_ns);
+        raster.push(s.raster_blit_ns);
+        total.push(s.total_ns);
+        if s.cache_hit {
+            hits += 1;
+        }
+    }
+    let stats = |mut v: Vec<u128>| {
+        v.sort_unstable();
+        let p50 = v[v.len() / 2] as f64 / 1_000_000.0;
+        let p95_idx = ((v.len() * 95).div_ceil(100))
+            .saturating_sub(1)
+            .min(v.len() - 1);
+        let p95 = v[p95_idx] as f64 / 1_000_000.0;
+        let max = *v.last().unwrap() as f64 / 1_000_000.0;
+        (p50, p95, max)
+    };
+    let (bp50, bp95, _) = stats(buf);
+    let (sp50, sp95, _) = stats(shape);
+    let (rp50, rp95, _) = stats(raster);
+    let (tp50, tp95, tmax) = stats(total);
+    println!(
+        "phase,{case},{n},buf_p50_ms={bp50:.4},buf_p95_ms={bp95:.4},shape_p50_ms={sp50:.4},shape_p95_ms={sp95:.4},raster_p50_ms={rp50:.4},raster_p95_ms={rp95:.4},total_p50_ms={tp50:.4},total_p95_ms={tp95:.4},total_max_ms={tmax:.4},hits={hits}/{}",
+        samples.len()
+    );
+}
+
+#[test]
+#[ignore = "cold font init, shaping/raster breakdown, and cache on/off A/B comparison"]
+fn benchmark_text_pipeline_cold_and_warm() {
+    use crate::browser::{DownloadItem, DownloadState};
+    use crate::quick_panels::*;
+    use crate::render::{
+        clear_static_label_cache, draw_ui_text_profiled, reset_static_label_cache_stats,
+        set_static_label_cache_enabled, static_label_cache_stats, text_engine_init_ns,
+    };
+
+    // 1. Cold font initialization in a fresh process: MUST run before any other render call.
+    let mut cold_pm = Pixmap::new(320, 48).unwrap();
+    let light_palette = ThemePalette::light();
+    let dark_palette = ThemePalette::dark();
+    let cold = draw_ui_text_profiled(
+        &mut cold_pm,
+        "İndirilenler",
+        8.0,
+        8.0,
+        240.0,
+        13.5,
+        1.0,
+        dark_palette.text_primary,
+        TextAlign::Left,
+    );
+    let init_ns = text_engine_init_ns();
+    assert!(init_ns > 0, "expected fresh process to measure cold FontSystem init");
+    println!(
+        "cold,first_draw,1,engine_init_ms={:.3},buf_ms={:.4},shape_ms={:.4},raster_ms={:.4},total_ms={:.3},glyphs={}",
+        init_ns as f64 / 1_000_000.0,
+        cold.buffer_new_ns as f64 / 1_000_000.0,
+        cold.shape_ns as f64 / 1_000_000.0,
+        cold.raster_blit_ns as f64 / 1_000_000.0,
+        cold.total_ns as f64 / 1_000_000.0,
+        cold.glyph_count
+    );
+
+    // 2. Warm draw_text phase breakdown: Buffer::new vs shaping vs swash raster/blit (cache OFF vs ON).
+    let static_labels = [
+        ("Hızlı Ayarlar", 13.5_f32, 220.0_f32, TextAlign::Left),
+        ("Görünüm ve indirme klasörü", 10.5, 220.0, TextAlign::Left),
+        ("Tema", 11.5, 260.0, TextAlign::Left),
+        ("Sistem", 11.5, 84.0, TextAlign::Center),
+        ("Açık", 11.5, 84.0, TextAlign::Center),
+        ("Koyu", 11.5, 84.0, TextAlign::Center),
+        ("Dikey sekmeler", 12.0, 180.0, TextAlign::Left),
+        ("Açık · sol kenar şeridi", 10.0, 180.0, TextAlign::Left),
+        ("İndirme klasörü", 12.0, 150.0, TextAlign::Left),
+        ("Özel", 9.5, 42.0, TextAlign::Center),
+        ("Değiştir…", 11.0, 80.0, TextAlign::Center),
+        ("Varsayılan", 11.0, 80.0, TextAlign::Center),
+        ("Tüm ayarlar", 12.0, 160.0, TextAlign::Left),
+        ("Ctrl+,", 10.5, 52.0, TextAlign::Right),
+        ("İndirilenler", 13.5, 220.0, TextAlign::Left),
+        ("Tamamlandı", 10.0, 120.0, TextAlign::Left),
+        ("Klasörde göster", 11.0, 94.0, TextAlign::Center),
+        ("Bitenleri listeden sil", 11.0, 120.0, TextAlign::Center),
+        ("Tüm indirmeler · Ctrl+J", 11.0, 140.0, TextAlign::Center),
+    ];
+    let user_labels = [
+        ("Tab 0042 — documentation and examples", 12.0_f32, 180.0_f32, TextAlign::Left),
+        ("Rapor.pdf", 12.0, 200.0, TextAlign::Left),
+        ("Tasarım.png", 12.0, 200.0, TextAlign::Left),
+        ("Belgeler.zip", 12.0, 200.0, TextAlign::Left),
+        ("https://site3.example/page/42", 10.0, 200.0, TextAlign::Left),
+    ];
+
+    let mut scratch = Pixmap::new(320, 64).unwrap();
+    for (mode, enabled) in [("off", false), ("on", true)] {
+        clear_static_label_cache();
+        reset_static_label_cache_stats();
+        set_static_label_cache_enabled(enabled);
+
+        let mut static_samples = Vec::with_capacity(SAMPLES * static_labels.len());
+        for i in 0..(WARMUP + SAMPLES) {
+            let mut sum = crate::render::DrawTextProfile::default();
+            let mut all_hit = true;
+            for &(lbl, fs, mw, al) in &static_labels {
+                let p = draw_ui_text_profiled(
+                    &mut scratch,
+                    lbl,
+                    8.0,
+                    8.0,
+                    mw,
+                    fs,
+                    1.0,
+                    dark_palette.text_primary,
+                    al,
+                );
+                sum.buffer_new_ns += p.buffer_new_ns;
+                sum.shape_ns += p.shape_ns;
+                sum.raster_blit_ns += p.raster_blit_ns;
+                sum.total_ns += p.total_ns;
+                sum.glyph_count += p.glyph_count;
+                all_hit &= p.cache_hit;
+            }
+            sum.cache_hit = all_hit;
+            if i >= WARMUP {
+                static_samples.push(sum);
+            }
+        }
+        // Check hit count accurately per batch call by probing one more pass.
+        let before_batch = static_label_cache_stats();
+        for &(lbl, fs, mw, al) in &static_labels {
+            let _ = draw_ui_text_profiled(
+                &mut scratch,
+                lbl,
+                8.0,
+                8.0,
+                mw,
+                fs,
+                1.0,
+                dark_palette.text_primary,
+                al,
+            );
+        }
+        let after_batch = static_label_cache_stats();
+        println!(
+            "cache,static_batch_{mode},{},entries={},bytes={},glyph_size={},hits_delta={},misses_delta={},bypasses_delta={},evictions={}",
+            static_labels.len(),
+            after_batch.entries,
+            after_batch.bytes,
+            after_batch.layout_glyph_size,
+            after_batch.hits - before_batch.hits,
+            after_batch.misses - before_batch.misses,
+            after_batch.bypasses - before_batch.bypasses,
+            after_batch.evictions
+        );
+        emit_breakdown(&format!("static_labels_batch_{mode}"), static_labels.len(), &static_samples);
+
+        let before_user = static_label_cache_stats();
+        let mut user_samples = Vec::with_capacity(SAMPLES);
+        for i in 0..(WARMUP + SAMPLES) {
+            let mut sum = crate::render::DrawTextProfile::default();
+            for &(lbl, fs, mw, al) in &user_labels {
+                let p = draw_ui_text_profiled(
+                    &mut scratch,
+                    lbl,
+                    8.0,
+                    8.0,
+                    mw,
+                    fs,
+                    1.0,
+                    light_palette.text_primary,
+                    al,
+                );
+                assert!(!p.cache_hit, "user text must never hit static label cache");
+                sum.buffer_new_ns += p.buffer_new_ns;
+                sum.shape_ns += p.shape_ns;
+                sum.raster_blit_ns += p.raster_blit_ns;
+                sum.total_ns += p.total_ns;
+                sum.glyph_count += p.glyph_count;
+            }
+            if i >= WARMUP {
+                user_samples.push(sum);
+            }
+        }
+        let after_user = static_label_cache_stats();
+        assert_eq!(after_user.entries, before_user.entries, "user text leaked into cache");
+        assert_eq!(after_user.bytes, before_user.bytes, "user text bytes leaked into cache");
+        emit_breakdown(&format!("user_labels_batch_{mode}"), user_labels.len(), &user_samples);
+    }
+
+    // 3. Full panel & tab frame A/B (cache OFF vs ON) + exact pixel checksum parity across themes/scales.
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = FixtureDir(
+        std::env::temp_dir().join(format!("oxi-p51-ab-{}-{nonce}", std::process::id())),
+    );
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut browser =
+        Browser::with_profile(ProfileStore::load_from_path(dir.0.join("profile.json")));
+    browser.new_tab("about:welcome");
+    let folder = std::path::Path::new("D:/İndirmeler");
+    let settings = build_quick_settings_snapshot(
+        crate::theme::ThemeMode::Dark,
+        true,
+        Some(folder),
+        folder,
+        None,
+    );
+    let settings_layout_v = settings_layout(&settings);
+
+    let make_downloads = |n: usize| -> Vec<DownloadItem> {
+        (0..n)
+            .map(|i| {
+                let state = match n - i {
+                    1 => DownloadState::InProgress,
+                    3 => DownloadState::Failed,
+                    _ => DownloadState::Completed,
+                };
+                let name = [
+                    "Rapor.pdf",
+                    "Tasarım.png",
+                    "Belgeler.zip",
+                    "Sunum.pdf",
+                    "Notlar.txt",
+                    "Fotoğraf.jpg",
+                ][i % 6];
+                DownloadItem {
+                    url: format!("https://example.org/{i}/{name}"),
+                    path: Some(PathBuf::from("Downloads").join(name)),
+                    started_at: i as u64,
+                    finished_at: (state != DownloadState::InProgress).then_some(i as u64 + 1),
+                    state,
+                }
+            })
+            .collect()
+    };
+
+    let (tab_browser, fav_cache) = fixture(100, dir.0.join("tabs100").join("profile.json"));
+    let active_index = tab_browser.active_tab;
+    let active_id = tab_browser.active_tab_id();
+    let first = active_index - 4;
+    let h_layout = horizontal_tab_layout(100, active_index, WIDTH, first, false);
+    let h_chrome = ChromeSnapshot::from_browser_visible(&tab_browser, &h_layout, None, true, 0.0);
+    let h_icons = favicon_hits(&fav_cache, &h_chrome, &h_layout, None, 0.0);
+    let mut v_browser = Browser::with_profile(ProfileStore::load_from_path(
+        dir.0.join("vtabs100").join("profile.json"),
+    ));
+    v_browser.tabs = tab_browser.tabs.clone();
+    v_browser.tab_groups = tab_browser.tab_groups.clone();
+    v_browser.active_tab = tab_browser.active_tab;
+    v_browser.profile.data.settings.vertical_tabs = true;
+    let v_ids: Vec<_> = v_browser.tabs.iter().map(|t| t.id).collect();
+    let v_scroll = v_browser.tab_groups.sidebar_entries(&v_ids, active_id).len() as f32
+        * VERTICAL_TAB_HEIGHT
+        * 0.5;
+    let v_list = sidebar_layout(&v_browser.tab_groups, &v_ids, active_id, v_scroll);
+    let v_chrome = ChromeSnapshot::from_browser_visible(
+        &v_browser,
+        &h_layout,
+        Some(&v_list),
+        true,
+        VERTICAL_SIDEBAR_WIDTH,
+    );
+    let v_icons = favicon_hits(
+        &fav_cache,
+        &v_chrome,
+        &h_layout,
+        Some(&v_list),
+        VERTICAL_SIDEBAR_WIDTH,
+    );
+
+    let mut off_checksums = std::collections::HashMap::<String, u64>::new();
+    for (mode, enabled) in [("off", false), ("on", true)] {
+        clear_static_label_cache();
+        reset_static_label_cache_stats();
+        set_static_label_cache_enabled(enabled);
+
+        // Settings draw across light/dark and 100%/125%/150% scale
+        for (theme_name, pal) in [("dark", &dark_palette), ("light", &light_palette)] {
+            for scale_pct in [100_u32, 125, 150] {
+                let s = scale_pct as f32 / 100.0;
+                let mut pm = Pixmap::new(
+                    (settings_layout_v.width * s).ceil() as u32,
+                    (settings_layout_v.height * s).ceil() as u32,
+                )
+                .unwrap();
+                let case_key = format!("settings_{theme_name}_{scale_pct}");
+                if theme_name == "dark" && scale_pct == 100 {
+                    measure(&format!("ab_settings_{mode}"), 1, || {
+                        draw_settings_panel(&mut pm, &settings, None, None, s, pal);
+                    });
+                } else {
+                    draw_settings_panel(&mut pm, &settings, None, None, s, pal);
+                    draw_settings_panel(&mut pm, &settings, None, None, s, pal);
+                }
+                let ck = pixel_checksum(&pm);
+                if mode == "off" {
+                    off_checksums.insert(case_key, ck);
+                } else {
+                    let expected = off_checksums[&case_key];
+                    assert_eq!(ck, expected, "pixel mismatch for {case_key}");
+                }
+            }
+        }
+
+        for n in [200_usize, 10_000] {
+            let items = make_downloads(n);
+            let downloads = build_quick_downloads_snapshot(&items, false, None, |_| true);
+            let dl_layout = downloads_layout(&downloads, 0.0);
+            let mut pm = Pixmap::new(
+                dl_layout.width.ceil() as u32,
+                dl_layout.height.ceil() as u32,
+            )
+            .unwrap();
+            let mut row_cache = None;
+            measure(&format!("ab_downloads_{mode}"), n, || {
+                draw_downloads_panel(
+                    &mut pm,
+                    &downloads,
+                    0.0,
+                    None,
+                    None,
+                    1.0,
+                    &dark_palette,
+                    &mut row_cache,
+                );
+            });
+            let ck = pixel_checksum(&pm);
+            let key = format!("downloads_{n}");
+            if mode == "off" {
+                off_checksums.insert(key, ck);
+            } else {
+                assert_eq!(ck, off_checksums[&key], "pixel mismatch for {key}");
+            }
+        }
+
+        let mut h_pm = Pixmap::new(WIDTH as u32, TAB_STRIP_HEIGHT as u32).unwrap();
+        measure(&format!("ab_horizontal_{mode}"), 100, || {
+            draw_tab_strip(
+                &mut h_pm,
+                WIDTH,
+                &h_chrome,
+                &h_layout,
+                &h_icons,
+                &tab_browser.tab_groups,
+                Some(active_index),
+                None,
+                false,
+                None,
+                None,
+                0.0,
+                0.0,
+                1.0,
+                WIDTH,
+                &light_palette,
+            );
+        });
+        let h_ck = pixel_checksum(&h_pm);
+        if mode == "off" {
+            off_checksums.insert("horizontal_100".to_string(), h_ck);
+        } else {
+            assert_eq!(h_ck, off_checksums["horizontal_100"], "pixel mismatch horizontal_100");
+        }
+
+        let mut v_pm = Pixmap::new(VERTICAL_SIDEBAR_WIDTH as u32, HEIGHT as u32).unwrap();
+        measure(&format!("ab_vertical_{mode}"), 100, || {
+            draw_vertical_sidebar(
+                &mut v_pm,
+                &v_chrome,
+                &v_icons,
+                &v_browser.tab_groups,
+                &v_list,
+                VERTICAL_SIDEBAR_WIDTH,
+                TOP,
+                HEIGHT,
+                Some(active_index),
+                None,
+                None,
+                1.0,
+                &light_palette,
+            );
+        });
+        let v_ck = pixel_checksum(&v_pm);
+        if mode == "off" {
+            off_checksums.insert("vertical_100".to_string(), v_ck);
+        } else {
+            assert_eq!(v_ck, off_checksums["vertical_100"], "pixel mismatch vertical_100");
+        }
+
+        let st = static_label_cache_stats();
+        println!(
+            "cache,ab_{mode},1,enabled={},entries={},bytes={},hits={},misses={},bypasses={},evictions={}",
+            st.enabled, st.entries, st.bytes, st.hits, st.misses, st.bypasses, st.evictions
+        );
+    }
+
+    // Restore cache default before exiting.
+    set_static_label_cache_enabled(true);
+    println!("result,ab_pixel_parity,all,ok,checksums={}", off_checksums.len());
+}
