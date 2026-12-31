@@ -26,6 +26,7 @@ pub const BTN_VAULT_ID: u64 = 17;
 pub const BTN_PROFILE_ID: u64 = 18;
 pub const BTN_SEARCH_ACTION_ID: u64 = 19;
 pub const BTN_BOOKMARK_ID: u64 = 20;
+pub const BTN_MEDIA_ID: u64 = 21;
 pub const EXT_ID_BASE: u64 = 100;
 pub const EXT_ID_COUNT: u64 = 8;
 pub const TAB_ID_BASE: u64 = 1000;
@@ -151,6 +152,7 @@ fn is_reserved_node_id(id: NodeId) -> bool {
                 | BTN_PROFILE_ID
                 | BTN_SEARCH_ACTION_ID
                 | BTN_BOOKMARK_ID
+                | BTN_MEDIA_ID
         )
 }
 

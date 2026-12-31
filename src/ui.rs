@@ -18,6 +18,11 @@ use crate::icons;
 use crate::input::{
     extract_printable_text, sanitize_pasted_text, FocusTarget, ModifierFlags, ShortcutRateLimiter,
 };
+use crate::media_controls::{
+    self, MediaActionResult, MediaCommand, MediaEventKind, MediaIpcEvent, MediaKind,
+    MediaPanelSnapshot, MediaRegistry, MediaTabMeta, MediaTarget, PendingMediaQueue,
+    MAX_PENDING_MEDIA_RESULTS,
+};
 use crate::navbar::{self, NavControl, QuickAction, ToolbarBtnState, ToolbarLayout, ToolbarPins};
 use crate::omnibox::{self, OmniboxSuggestion};
 use crate::quick_panels::{
@@ -65,8 +70,83 @@ const MAX_VAULT_COPY_BYTES: usize = 8192;
 const MAX_TOOLBAR_EXTENSIONS: usize = navbar::MAX_TOOLBAR_EXTENSIONS;
 const EXT_ICON_DRAW_SIZE: f32 = navbar::EXT_ICON_DRAW_SIZE;
 
+fn toolbar_layout_for_media(
+    logical_width: f32,
+    ext_count: usize,
+    pins: ToolbarPins,
+    has_media: bool,
+) -> ToolbarLayout {
+    ToolbarLayout::compute_with_media(logical_width, TAB_STRIP_HEIGHT, ext_count, pins, has_media)
+}
+
 fn toolbar_layout(logical_width: f32, ext_count: usize, pins: ToolbarPins) -> ToolbarLayout {
-    ToolbarLayout::compute(logical_width, TAB_STRIP_HEIGHT, ext_count, pins)
+    toolbar_layout_for_media(logical_width, ext_count, pins, false)
+}
+
+fn media_target_to_quick(target: MediaTarget) -> QuickPanelTarget {
+    match target {
+        MediaTarget::Close => QuickPanelTarget::Close,
+        MediaTarget::Select(i) => QuickPanelTarget::MediaSelect(i),
+        MediaTarget::Return(i) => QuickPanelTarget::MediaReturn(i),
+        MediaTarget::PlayPause(i) => QuickPanelTarget::MediaPlayPause(i),
+        MediaTarget::Mute(i) => QuickPanelTarget::MediaMute(i),
+        MediaTarget::Pip(i) => QuickPanelTarget::MediaPip(i),
+    }
+}
+
+fn quick_target_to_media(target: QuickPanelTarget) -> Option<MediaTarget> {
+    match target {
+        QuickPanelTarget::Close => Some(MediaTarget::Close),
+        QuickPanelTarget::MediaSelect(i) => Some(MediaTarget::Select(i)),
+        QuickPanelTarget::MediaReturn(i) => Some(MediaTarget::Return(i)),
+        QuickPanelTarget::MediaPlayPause(i) => Some(MediaTarget::PlayPause(i)),
+        QuickPanelTarget::MediaMute(i) => Some(MediaTarget::Mute(i)),
+        QuickPanelTarget::MediaPip(i) => Some(MediaTarget::Pip(i)),
+        _ => None,
+    }
+}
+
+fn panel_resize_move_needed(
+    cur_size: (u32, u32),
+    target_size: (u32, u32),
+    cur_pos: Option<(i32, i32)>,
+    target_pos: Option<(i32, i32)>,
+) -> (bool, bool) {
+    let need_resize = (cur_size.0 as i64 - target_size.0 as i64).abs() > 1
+        || (cur_size.1 as i64 - target_size.1 as i64).abs() > 1;
+    let need_move = match (cur_pos, target_pos) {
+        (Some(cur), Some(tgt)) => {
+            (cur.0 as i64 - tgt.0 as i64).abs() > 1 || (cur.1 as i64 - tgt.1 as i64).abs() > 1
+        }
+        (None, Some(_)) => true,
+        (_, None) => false,
+    };
+    (need_resize, need_move)
+}
+
+fn media_layout_to_quick(layout: media_controls::MediaPanelLayout) -> quick_panels::QuickPanelLayout {
+    quick_panels::QuickPanelLayout {
+        width: layout.width,
+        height: layout.height,
+        viewport: layout.viewport,
+        content_height: layout.viewport.map_or(0.0, |v| v.h + layout.max_scroll),
+        max_scroll: layout.max_scroll,
+        scroll_offset: layout.scroll_offset,
+        items: layout
+            .items
+            .into_iter()
+            .map(|item| quick_panels::LayoutItem {
+                target: media_target_to_quick(item.target),
+                rect: item.rect,
+            })
+            .collect(),
+        focus_targets: layout
+            .focus_targets
+            .into_iter()
+            .map(media_target_to_quick)
+            .collect(),
+        rows: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +187,7 @@ enum ChromeHit {
     SearchAction,
     Bookmark,
     QuickAccess(QuickAction),
+    Media,
     NewTab,
     CloseTab(usize),
     TabScrollLeft,
@@ -139,6 +220,7 @@ impl ChromeHit {
             NavControl::SearchAction => Self::SearchAction,
             NavControl::Bookmark => Self::Bookmark,
             NavControl::QuickAccess(action) => Self::QuickAccess(action),
+            NavControl::Media => Self::Media,
             NavControl::Extension(idx) => Self::Extension(idx),
             NavControl::Vault => Self::Vault,
             NavControl::Profile => Self::Profile,
@@ -157,6 +239,7 @@ impl ChromeHit {
             Self::SearchAction => Some(NavControl::SearchAction),
             Self::Bookmark => Some(NavControl::Bookmark),
             Self::QuickAccess(action) => Some(NavControl::QuickAccess(action)),
+            Self::Media => Some(NavControl::Media),
             Self::Extension(idx) => Some(NavControl::Extension(idx)),
             Self::Vault => Some(NavControl::Vault),
             Self::Profile => Some(NavControl::Profile),
@@ -178,6 +261,7 @@ impl ChromeHit {
             Self::QuickAccess(QuickAction::Downloads) => Some(crate::a11y::BTN_QUICK_DOWNLOADS_ID),
             Self::QuickAccess(QuickAction::Settings) => Some(crate::a11y::BTN_QUICK_SETTINGS_ID),
             Self::QuickAccess(QuickAction::History) => Some(crate::a11y::BTN_QUICK_HISTORY_ID),
+            Self::Media => Some(crate::a11y::BTN_MEDIA_ID),
             Self::Extension(idx) if (idx as u64) < crate::a11y::EXT_ID_COUNT => {
                 Some(crate::a11y::EXT_ID_BASE + idx as u64)
             }
@@ -805,6 +889,7 @@ impl BrowserUI {
             quick_panel_closed_at: None,
             quick_panel_downloads: QuickDownloadsSnapshot::default(),
             quick_panel_settings: QuickSettingsSnapshot::default(),
+            quick_panel_media: MediaPanelSnapshot::default(),
             quick_panel_download_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             omnibox_suggestions: Vec::new(),
             omnibox_cache: omnibox::OmniboxCache::new(),
@@ -840,6 +925,10 @@ impl BrowserUI {
             ext_icon_cache: HashMap::new(),
             pending_media_audio: Arc::new(Mutex::new(Vec::new())),
             pending_audio_resync: Arc::new(Mutex::new(HashSet::new())),
+            media_registry: MediaRegistry::default(),
+            pending_media_events: Arc::new(Mutex::new(PendingMediaQueue::default())),
+            pending_media_resets: Arc::new(Mutex::new(HashSet::new())),
+            pending_media_results: Arc::new(Mutex::new(Vec::new())),
             last_applied_dark_mode: None,
             tab_groups: TabGroupRegistry::default(),
             split_view: SplitViewState::default(),
@@ -859,6 +948,7 @@ impl BrowserUI {
             close_hover_alpha: 0.0,
             is_maximized: false,
             fullscreen: FullscreenState::default(),
+            fullscreen_restore_focus: None,
             tab_drag: None,
             tab_scroll_first: 0,
             tab_scroll_follow_active: true,
@@ -998,6 +1088,7 @@ struct BrowserApp {
     quick_panel_closed_at: Option<(QuickPanelKind, Instant)>,
     quick_panel_downloads: QuickDownloadsSnapshot,
     quick_panel_settings: QuickSettingsSnapshot,
+    quick_panel_media: MediaPanelSnapshot,
     quick_panel_download_dirty: Arc<std::sync::atomic::AtomicBool>,
     omnibox_suggestions: Vec<OmniboxSuggestion>,
     omnibox_cache: omnibox::OmniboxCache,
@@ -1033,6 +1124,10 @@ struct BrowserApp {
     ext_icon_cache: HashMap<PathBuf, Option<Arc<Pixmap>>>,
     pending_media_audio: Arc<Mutex<Vec<(u32, bool, bool)>>>,
     pending_audio_resync: Arc<Mutex<HashSet<u32>>>,
+    media_registry: MediaRegistry,
+    pending_media_events: Arc<Mutex<PendingMediaQueue>>,
+    pending_media_resets: Arc<Mutex<HashSet<u32>>>,
+    pending_media_results: Arc<Mutex<Vec<MediaActionResult>>>,
     last_applied_dark_mode: Option<bool>,
     tab_groups: TabGroupRegistry,
     split_view: SplitViewState,
@@ -1052,6 +1147,7 @@ struct BrowserApp {
     close_hover_alpha: f32,
     is_maximized: bool,
     fullscreen: FullscreenState,
+    fullscreen_restore_focus: Option<(FocusTarget, Option<ChromeHit>)>,
     tab_drag: Option<TabDragState>,
     tab_scroll_first: usize,
     tab_scroll_follow_active: bool,
@@ -1160,14 +1256,14 @@ impl FullscreenState {
         }
     }
 
-    fn sync_os_fullscreen(&mut self, os_active: bool) -> Option<u32> {
+    fn sync_os_fullscreen(&mut self, os_active: bool) -> (bool, Option<u32>) {
         if !os_active && self.is_active() {
             let html_tab = self.html_tab_id.take();
             self.user_fullscreen = false;
             self.restore_maximized = false;
-            return html_tab;
+            return (true, html_tab);
         }
-        None
+        (false, None)
     }
 }
 
@@ -1283,6 +1379,18 @@ struct BrowserIpcMessage {
     blocked_cookies: Option<u64>,
     fullscreen: Option<bool>,
     audible: Option<bool>,
+    doc_id: Option<String>,
+    media_id: Option<String>,
+    seq: Option<u64>,
+    event: Option<String>,
+    media_kind: Option<String>,
+    playing: Option<bool>,
+    muted: Option<bool>,
+    pip: Option<bool>,
+    pip_supported: Option<bool>,
+    title: Option<String>,
+    ok: Option<bool>,
+    reason: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1320,6 +1428,9 @@ struct ChromeSnapshot {
     split_view_active: bool,
     active_download_count: usize,
     has_downloads: bool,
+    has_media: bool,
+    media_playing_count: usize,
+    media_pip_active: bool,
     toolbar_pins: ToolbarPins,
     find_bar_open: bool,
     palette_open: bool,
@@ -1736,6 +1847,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         active_tab.is_some_and(|t| t.history_pos + 1 < t.history.len()),
                     )
                 };
+                let has_media = self.media_registry.has_toolbar_media();
                 let layout = ChromeLayerLayout::compute(
                     bookmarks_bar_open,
                     self.menu_open,
@@ -1878,7 +1990,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 }
 
                 // Update toolbar & tab-strip control hover
-                let mut hit = hit_test_at_with_pins(
+                let mut hit = hit_test_at_with_pins_and_media(
                     logical_mx,
                     logical_my,
                     logical_width,
@@ -1888,6 +2000,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                     layout.find_bar_y,
                     ext_count,
                     toolbar_pins,
+                    has_media,
                     tab_layout.first_index,
                     false,
                 );
@@ -2054,7 +2167,13 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         let browser = self.lock_browser();
                         let count = browser.profile.data.extensions.iter()
                             .filter(|e| e.enabled).take(MAX_TOOLBAR_EXTENSIONS).count();
-                        toolbar_layout(width, count, browser.profile.data.settings.toolbar_pins)
+                        let has_media = self.media_registry.has_toolbar_media();
+                        toolbar_layout_for_media(
+                            width,
+                            count,
+                            browser.profile.data.settings.toolbar_pins,
+                            has_media,
+                        )
                     };
                     let pos = self.cursor_pos.to_logical::<f32>(self.scale_factor);
                     if let Some(NavControl::Extension(i)) = layout.hit_test(pos.x, pos.y) {
@@ -2183,6 +2302,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             active_tab.is_some_and(|t| t.history_pos + 1 < t.history.len()),
                         )
                     };
+                    let has_media = self.media_registry.has_toolbar_media();
                     let layout = ChromeLayerLayout::compute(
                         bookmarks_bar_open,
                         self.menu_open,
@@ -2290,7 +2410,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         self.tab_scroll_follow_active,
                     );
                     let mut hit = banner_hit.or_else(|| {
-                        hit_test_at_with_pins(
+                        hit_test_at_with_pins_and_media(
                             logical_mx,
                             logical_my,
                             logical_width,
@@ -2300,6 +2420,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             layout.find_bar_y,
                             ext_count,
                             toolbar_pins,
+                            has_media,
                             tab_layout.first_index,
                             false,
                         )
@@ -2347,6 +2468,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             | ChromeHit::SearchAction
                             | ChromeHit::Bookmark
                             | ChromeHit::QuickAccess(_)
+                            | ChromeHit::Media
                             | ChromeHit::Extension(_)
                             | ChromeHit::Vault
                             | ChromeHit::Profile
@@ -2941,6 +3063,14 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         PhysicalKey::Code(KeyCode::KeyK) if primary && !is_alt => {
                             self.toggle_palette_with_query(if is_shift { "@sekme " } else { "" });
                         }
+                        PhysicalKey::Code(KeyCode::KeyM) if primary && is_shift && !is_alt => {
+                            if self.media_registry.has_toolbar_media()
+                                || (self.quick_panel_open
+                                    && self.quick_panel_kind == Some(QuickPanelKind::Media))
+                            {
+                                self.toggle_quick_panel(QuickPanelKind::Media);
+                            }
+                        }
                         PhysicalKey::Code(KeyCode::KeyV) if primary && is_shift && !is_alt => {
                             self.toggle_vertical_tabs();
                         }
@@ -3122,12 +3252,6 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
             self.quick_panel_needs_open = false;
             self.open_quick_panel_popup(event_loop);
         }
-        if self.quick_panel_needs_redraw {
-            self.quick_panel_needs_redraw = false;
-            if let Some(ref w) = self.quick_panel_window {
-                w.request_redraw();
-            }
-        }
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
         self.drain_pending_https_upgrades();
@@ -3138,6 +3262,13 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         self.drain_pending_copy_texts();
         self.drain_pending_favicon_events();
         self.drain_pending_media_audio();
+        self.drain_pending_media_state();
+        if self.quick_panel_needs_redraw {
+            self.quick_panel_needs_redraw = false;
+            if let Some(ref w) = self.quick_panel_window {
+                w.request_redraw();
+            }
+        }
         #[cfg(windows)]
         {
             self.drain_store_requests();
@@ -3241,6 +3372,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             && !tab.pinned
                             && !tab.loading
                             && !tab.audible
+                            && !self.media_registry.is_tab_protected(tab.id)
                             && !self.split_view.contains(tab.id)
                             && self.webviews.contains_key(&tab.id)
                     })
@@ -4761,11 +4893,15 @@ impl BrowserApp {
         logical_height: f32,
         prepared_tabs: Option<Vec<crate::a11y::A11yTabSnapshot>>,
     ) {
+        if self.fullscreen.is_active() {
+            return;
+        }
         let toolbar_y = TAB_STRIP_HEIGHT as f64;
-        let nav_layout = toolbar_layout(
+        let nav_layout = toolbar_layout_for_media(
             logical_width,
             chrome.toolbar_extensions.len(),
             chrome.toolbar_pins,
+            chrome.has_media,
         );
         let url_x = nav_layout.url_bar.x as f64;
         let url_w = nav_layout.url_bar.w as f64;
@@ -4912,6 +5048,7 @@ impl BrowserApp {
             BTN_QUICK_DOWNLOADS_ID => Some(ChromeHit::QuickAccess(QuickAction::Downloads)),
             BTN_QUICK_SETTINGS_ID => Some(ChromeHit::QuickAccess(QuickAction::Settings)),
             BTN_QUICK_HISTORY_ID => Some(ChromeHit::QuickAccess(QuickAction::History)),
+            BTN_MEDIA_ID => Some(ChromeHit::Media),
             BTN_VAULT_ID => Some(ChromeHit::Vault),
             BTN_PROFILE_ID => Some(ChromeHit::Profile),
             BTN_MENU_ID => Some(ChromeHit::Menu),
@@ -5070,6 +5207,24 @@ impl BrowserApp {
                     selected,
                 ));
             }
+        }
+        if let Some(media_rect) = nav_layout.media {
+            let mut media_ctrl = make_ctrl(
+                crate::a11y::BTN_MEDIA_ID,
+                ChromeHit::Media,
+                NavControl::Media,
+                media_rect.to_f64_tuple(),
+                true,
+                chrome.quick_panel_kind == Some(QuickPanelKind::Media),
+            );
+            media_ctrl.label = if chrome.media_pip_active {
+                "Medya kontrolleri · PiP açık".to_string()
+            } else if chrome.media_playing_count > 1 {
+                format!("Medya kontrolleri · {} etkin oynatıcı", chrome.media_playing_count)
+            } else {
+                "Medya kontrolleri".to_string()
+            };
+            toolbar_controls.push(media_ctrl);
         }
         for (idx, &rect) in nav_layout.extensions.iter().enumerate() {
             if (idx as u64) >= crate::a11y::EXT_ID_COUNT {
@@ -5445,34 +5600,48 @@ impl BrowserApp {
     }
 
     fn toggle_tab_mute(&mut self, tab_id: u32) {
-        let new_muted = {
+        let next_muted = {
+            let browser = self.lock_browser();
+            browser.tab(tab_id).map(|t| !t.muted)
+        };
+        if let Some(muted) = next_muted {
+            self.set_tab_muted(tab_id, muted);
+        }
+    }
+
+    fn set_tab_muted(&mut self, tab_id: u32, muted: bool) {
+        let changed = {
             let mut browser = self.lock_browser();
             if let Some(tab) = browser.tab_mut(tab_id) {
-                tab.muted = !tab.muted;
-                Some(tab.muted)
+                if tab.muted != muted {
+                    tab.muted = muted;
+                    true
+                } else {
+                    false
+                }
             } else {
-                None
+                return;
             }
         };
-        if let Some(muted) = new_muted {
-            if let Some(wv) = self.webviews.get(&tab_id) {
-                let mut handled_natively = false;
-                #[cfg(windows)]
-                {
-                    let state = self.webview_states.entry(tab_id).or_default();
-                    if state.native_mute_supported {
-                        if set_webview_native_muted(wv, muted) {
-                            handled_natively = true;
-                        } else {
-                            state.native_mute_supported = false;
-                        }
+        if let Some(wv) = self.webviews.get(&tab_id) {
+            let mut handled_natively = false;
+            #[cfg(windows)]
+            {
+                let state = self.webview_states.entry(tab_id).or_default();
+                if state.native_mute_supported {
+                    if set_webview_native_muted(wv, muted) {
+                        handled_natively = true;
+                    } else {
+                        state.native_mute_supported = false;
                     }
                 }
-                if !handled_natively {
-                    let script = js_mute_tab_script(muted);
-                    let _ = wv.evaluate_script(&script);
-                }
             }
+            if !handled_natively {
+                let script = js_mute_tab_script(muted);
+                let _ = wv.evaluate_script(&script);
+            }
+        }
+        if changed {
             self.request_redraw();
         }
     }
@@ -5550,10 +5719,12 @@ impl BrowserApp {
                             b.profile.data.settings.toolbar_pins,
                         )
                     };
-                    let width_logical = toolbar_layout(self.window_width, ext_count, pins)
-                        .url_bar
-                        .w
-                        .max(200.0);
+                    let has_media = self.media_registry.has_toolbar_media();
+                    let width_logical =
+                        toolbar_layout_for_media(self.window_width, ext_count, pins, has_media)
+                            .url_bar
+                            .w
+                            .max(200.0);
                     let _ = w.request_inner_size(LogicalSize::new(width_logical, h));
                 }
             }
@@ -5594,7 +5765,9 @@ impl BrowserApp {
                 b.profile.data.settings.toolbar_pins,
             )
         };
-        let url_rect = toolbar_layout(logical_w as f32, ext_count, pins).url_bar;
+        let has_media = self.media_registry.has_toolbar_media();
+        let url_rect =
+            toolbar_layout_for_media(logical_w as f32, ext_count, pins, has_media).url_bar;
         let popup_w = url_rect.w.max(200.0) as f64;
         let popup_h = omnibox::omnibox_height(self.omnibox_suggestions.len()) as f64;
         let mut x = main_pos.x + (url_rect.x as f64 * scale).round() as i32;
@@ -6058,7 +6231,8 @@ impl BrowserApp {
                     .as_ref()
                     .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
                     .unwrap_or(self.window_width);
-                let layout = toolbar_layout(logical_w, ext_count, pins);
+                let has_media = self.media_registry.has_toolbar_media();
+                let layout = toolbar_layout_for_media(logical_w, ext_count, pins, has_media);
                 match hit.to_nav() {
                     Some(nav) if layout.rect_of(nav).is_some() => hit,
                     _ => ChromeHit::Menu,
@@ -6623,11 +6797,15 @@ impl BrowserApp {
         self.quick_panel_hovered = None;
         self.quick_panel_pressed = None;
         self.refresh_quick_panel_snapshot(kind, None);
-        self.quick_panel_focused = quick_panels::initial_focus_target(
-            kind,
-            &self.quick_panel_downloads,
-            &self.quick_panel_settings,
-        );
+        self.quick_panel_focused = match kind {
+            QuickPanelKind::Media => media_controls::initial_media_focus_target(&self.quick_panel_media)
+                .map(media_target_to_quick),
+            _ => quick_panels::initial_focus_target(
+                kind,
+                &self.quick_panel_downloads,
+                &self.quick_panel_settings,
+            ),
+        };
         self.quick_panel_needs_open = true;
     }
 
@@ -6702,6 +6880,66 @@ impl BrowserApp {
                     }
                 }
             }
+            QuickPanelKind::Media => {
+                let prev_snap = std::mem::take(&mut self.quick_panel_media);
+                let snap = {
+                    let browser = self.lock_browser();
+                    self.media_registry.build_snapshot(
+                        browser.active_tab_id(),
+                        notice,
+                        |tab_id| {
+                            browser.tab(tab_id).map(|t| MediaTabMeta {
+                                title: t.title.clone(),
+                                host: extract_tab_host_fast(&t.url),
+                                incognito: t.incognito,
+                                tab_muted: t.muted,
+                            })
+                        },
+                    )
+                };
+                self.quick_panel_media = snap;
+                let layout =
+                    media_controls::media_panel_layout(&self.quick_panel_media, self.quick_panel_scroll_y);
+                self.quick_panel_scroll_y = layout.scroll_offset;
+                if let Some(foc) = self.quick_panel_focused.and_then(quick_target_to_media) {
+                    let remapped = media_controls::remap_media_target(
+                        &prev_snap,
+                        &self.quick_panel_media,
+                        foc,
+                    )
+                    .filter(|&t| layout.can_focus(t));
+                    self.quick_panel_focused = remapped
+                        .or_else(|| {
+                            media_controls::initial_media_focus_target(&self.quick_panel_media)
+                        })
+                        .map(media_target_to_quick);
+                    if let Some(mt) = remapped {
+                        self.quick_panel_scroll_y = media_controls::ensure_media_target_visible(
+                            &self.quick_panel_media,
+                            self.quick_panel_scroll_y,
+                            mt,
+                        );
+                    }
+                }
+                if let Some(hov) = self.quick_panel_hovered.and_then(quick_target_to_media) {
+                    self.quick_panel_hovered = media_controls::remap_media_target(
+                        &prev_snap,
+                        &self.quick_panel_media,
+                        hov,
+                    )
+                    .filter(|&t| layout.rect_of(t).is_some())
+                    .map(media_target_to_quick);
+                }
+                if let Some(pressed) = self.quick_panel_pressed.and_then(quick_target_to_media) {
+                    self.quick_panel_pressed = media_controls::remap_media_target(
+                        &prev_snap,
+                        &self.quick_panel_media,
+                        pressed,
+                    )
+                    .filter(|&t| layout.rect_of(t).is_some())
+                    .map(media_target_to_quick);
+                }
+            }
         }
         self.resize_quick_panel_window();
         self.quick_panel_needs_redraw = true;
@@ -6736,9 +6974,11 @@ impl BrowserApp {
                 browser.profile.data.settings.toolbar_pins,
             )
         };
-        let nav_layout = toolbar_layout(logical_w, ext_count, pins);
+        let has_media =
+            self.media_registry.has_toolbar_media() || kind == QuickPanelKind::Media;
+        let nav_layout = toolbar_layout_for_media(logical_w, ext_count, pins, has_media);
         let anchor = nav_layout
-            .rect_of(NavControl::QuickAccess(kind.quick_action()))
+            .rect_of(kind.nav_control())
             .unwrap_or(nav_layout.menu);
         let monitor_bounds = main_window.current_monitor().map(|monitor| {
             let mpos = monitor.position();
@@ -6763,21 +7003,49 @@ impl BrowserApp {
         self.focus_active_webview();
     }
 
+    fn quick_panel_layout_for_current(&self, kind: QuickPanelKind) -> quick_panels::QuickPanelLayout {
+        if kind == QuickPanelKind::Media {
+            media_layout_to_quick(media_controls::media_panel_layout(
+                &self.quick_panel_media,
+                self.quick_panel_scroll_y,
+            ))
+        } else {
+            quick_panels::layout_for(
+                kind,
+                &self.quick_panel_downloads,
+                &self.quick_panel_settings,
+                self.quick_panel_scroll_y,
+            )
+        }
+    }
+
     fn resize_quick_panel_window(&self) {
         let (Some(kind), Some(ref w)) = (self.quick_panel_kind, &self.quick_panel_window) else {
             return;
         };
-        let layout = quick_panels::layout_for(
-            kind,
-            &self.quick_panel_downloads,
-            &self.quick_panel_settings,
-            self.quick_panel_scroll_y,
+        let layout = self.quick_panel_layout_for_current(kind);
+        let scale = w.scale_factor();
+        let target_w_px = (layout.width as f64 * scale).round() as u32;
+        let target_h_px = (layout.height as f64 * scale).round() as u32;
+        let cur_size = w.inner_size();
+        let target_pos = self
+            .window
+            .as_ref()
+            .map(|main| self.quick_panel_target_position(kind, main, layout.width, layout.height));
+        let cur_pos = w.outer_position().ok().map(|p| (p.x, p.y));
+        let (need_resize, need_move) = panel_resize_move_needed(
+            (cur_size.width, cur_size.height),
+            (target_w_px, target_h_px),
+            cur_pos,
+            target_pos,
         );
-        let _ = w.request_inner_size(LogicalSize::new(layout.width, layout.height));
-        if let Some(ref main_window) = self.window {
-            let (x, y) =
-                self.quick_panel_target_position(kind, main_window, layout.width, layout.height);
-            w.set_outer_position(PhysicalPosition::new(x, y));
+        if need_resize {
+            let _ = w.request_inner_size(LogicalSize::new(layout.width, layout.height));
+        }
+        if need_move {
+            if let Some((x, y)) = target_pos {
+                w.set_outer_position(PhysicalPosition::new(x, y));
+            }
         }
     }
 
@@ -6801,15 +7069,18 @@ impl BrowserApp {
             }
         }
         if was_open {
+            if closed_kind == Some(QuickPanelKind::Media) {
+                self.media_registry.purge_paused_non_pip();
+            }
             self.sync_nchittest_geometry();
             self.request_redraw();
         }
     }
 
     fn close_quick_panel_and_restore_focus(&mut self) {
-        let origin = self.quick_panel_kind.map(|k| k.quick_action());
+        let origin = self.quick_panel_kind.map(QuickPanelKind::nav_control);
         self.close_quick_panel_popup(true);
-        if let Some(action) = origin {
+        if let Some(nav) = origin {
             let focus_hit = {
                 let (ext_count, pins) = {
                     let browser = self.lock_browser();
@@ -6830,9 +7101,10 @@ impl BrowserApp {
                     .as_ref()
                     .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
                     .unwrap_or(self.window_width);
-                let layout = toolbar_layout(logical_w, ext_count, pins);
-                if layout.rect_of(NavControl::QuickAccess(action)).is_some() {
-                    ChromeHit::QuickAccess(action)
+                let has_media = self.media_registry.has_toolbar_media();
+                let layout = toolbar_layout_for_media(logical_w, ext_count, pins, has_media);
+                if layout.rect_of(nav).is_some() {
+                    ChromeHit::from_nav(nav)
                 } else {
                     ChromeHit::Menu
                 }
@@ -6853,12 +7125,7 @@ impl BrowserApp {
             self.quick_panel_kind = None;
             return;
         };
-        let layout = quick_panels::layout_for(
-            kind,
-            &self.quick_panel_downloads,
-            &self.quick_panel_settings,
-            self.quick_panel_scroll_y,
-        );
+        let layout = self.quick_panel_layout_for_current(kind);
         let (x, y) =
             self.quick_panel_target_position(kind, &main_window, layout.width, layout.height);
 
@@ -6936,12 +7203,7 @@ impl BrowserApp {
                     .unwrap_or(self.scale_factor as f32);
                 let mx = position.x as f32 / scale;
                 let my = position.y as f32 / scale;
-                let layout = quick_panels::layout_for(
-                    kind,
-                    &self.quick_panel_downloads,
-                    &self.quick_panel_settings,
-                    self.quick_panel_scroll_y,
-                );
+                let layout = self.quick_panel_layout_for_current(kind);
                 let next_hover = layout.hit_test(mx, my);
                 if let Some(ref w) = self.quick_panel_window {
                     w.set_cursor(if next_hover.is_some() {
@@ -6965,7 +7227,7 @@ impl BrowserApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if kind == QuickPanelKind::Downloads {
+                if matches!(kind, QuickPanelKind::Downloads | QuickPanelKind::Media) {
                     let scale = self
                         .quick_panel_window
                         .as_ref()
@@ -6975,10 +7237,7 @@ impl BrowserApp {
                         MouseScrollDelta::LineDelta(_, y) => y * 36.0,
                         MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / scale,
                     };
-                    let layout = quick_panels::downloads_layout(
-                        &self.quick_panel_downloads,
-                        self.quick_panel_scroll_y,
-                    );
+                    let layout = self.quick_panel_layout_for_current(kind);
                     let next = (layout.scroll_offset - scroll_delta).clamp(0.0, layout.max_scroll);
                     if (next - self.quick_panel_scroll_y).abs() > 0.01 {
                         self.quick_panel_scroll_y = next;
@@ -6998,12 +7257,7 @@ impl BrowserApp {
                     .unwrap_or(self.scale_factor as f32);
                 let mx = self.quick_panel_cursor_pos.x as f32 / scale;
                 let my = self.quick_panel_cursor_pos.y as f32 / scale;
-                let layout = quick_panels::layout_for(
-                    kind,
-                    &self.quick_panel_downloads,
-                    &self.quick_panel_settings,
-                    self.quick_panel_scroll_y,
-                );
+                let layout = self.quick_panel_layout_for_current(kind);
                 self.quick_panel_pressed = layout.hit_test(mx, my);
             }
             WindowEvent::MouseInput {
@@ -7019,12 +7273,7 @@ impl BrowserApp {
                     .unwrap_or(self.scale_factor as f32);
                 let mx = self.quick_panel_cursor_pos.x as f32 / scale;
                 let my = self.quick_panel_cursor_pos.y as f32 / scale;
-                let layout = quick_panels::layout_for(
-                    kind,
-                    &self.quick_panel_downloads,
-                    &self.quick_panel_settings,
-                    self.quick_panel_scroll_y,
-                );
+                let layout = self.quick_panel_layout_for_current(kind);
                 if let Some(target) = layout.hit_test(mx, my) {
                     if pressed == Some(target) {
                         self.activate_quick_panel_target(target);
@@ -7050,12 +7299,7 @@ impl BrowserApp {
                         self.focus_main_window_and_webview();
                     }
                     PhysicalKey::Code(KeyCode::Tab) => {
-                        let layout = quick_panels::layout_for(
-                            kind,
-                            &self.quick_panel_downloads,
-                            &self.quick_panel_settings,
-                            self.quick_panel_scroll_y,
-                        );
+                        let layout = self.quick_panel_layout_for_current(kind);
                         if let Some(next) = layout.step_focus(self.quick_panel_focused, !is_shift) {
                             self.quick_panel_focused = Some(next);
                             if kind == QuickPanelKind::Downloads {
@@ -7064,6 +7308,15 @@ impl BrowserApp {
                                     self.quick_panel_scroll_y,
                                     next,
                                 );
+                            } else if kind == QuickPanelKind::Media {
+                                if let Some(mt) = quick_target_to_media(next) {
+                                    self.quick_panel_scroll_y =
+                                        media_controls::ensure_media_target_visible(
+                                            &self.quick_panel_media,
+                                            self.quick_panel_scroll_y,
+                                            mt,
+                                        );
+                                }
                             }
                             self.quick_panel_needs_redraw = true;
                         }
@@ -7075,12 +7328,7 @@ impl BrowserApp {
                             event.physical_key,
                             PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::ArrowRight)
                         );
-                        let layout = quick_panels::layout_for(
-                            kind,
-                            &self.quick_panel_downloads,
-                            &self.quick_panel_settings,
-                            self.quick_panel_scroll_y,
-                        );
+                        let layout = self.quick_panel_layout_for_current(kind);
                         if let Some(next) = layout.step_focus(self.quick_panel_focused, forward) {
                             self.quick_panel_focused = Some(next);
                             if kind == QuickPanelKind::Downloads {
@@ -7089,17 +7337,21 @@ impl BrowserApp {
                                     self.quick_panel_scroll_y,
                                     next,
                                 );
+                            } else if kind == QuickPanelKind::Media {
+                                if let Some(mt) = quick_target_to_media(next) {
+                                    self.quick_panel_scroll_y =
+                                        media_controls::ensure_media_target_visible(
+                                            &self.quick_panel_media,
+                                            self.quick_panel_scroll_y,
+                                            mt,
+                                        );
+                                }
                             }
                             self.quick_panel_needs_redraw = true;
                         }
                     }
                     PhysicalKey::Code(KeyCode::Home | KeyCode::End) => {
-                        let layout = quick_panels::layout_for(
-                            kind,
-                            &self.quick_panel_downloads,
-                            &self.quick_panel_settings,
-                            self.quick_panel_scroll_y,
-                        );
+                        let layout = self.quick_panel_layout_for_current(kind);
                         let next = if event.physical_key == PhysicalKey::Code(KeyCode::Home) {
                             layout.step_focus(None, true)
                         } else {
@@ -7113,6 +7365,15 @@ impl BrowserApp {
                                     self.quick_panel_scroll_y,
                                     target,
                                 );
+                            } else if kind == QuickPanelKind::Media {
+                                if let Some(mt) = quick_target_to_media(target) {
+                                    self.quick_panel_scroll_y =
+                                        media_controls::ensure_media_target_visible(
+                                            &self.quick_panel_media,
+                                            self.quick_panel_scroll_y,
+                                            mt,
+                                        );
+                                }
                             }
                             self.quick_panel_needs_redraw = true;
                         }
@@ -7252,6 +7513,145 @@ impl BrowserApp {
                 self.open_or_focus_internal_tab("about:settings");
                 self.focus_main_window_and_webview();
             }
+            QuickPanelAction::MediaSelect(pos) => {
+                if let Some(row) = self.quick_panel_media.rows.get(pos).cloned() {
+                    if self.media_registry.select(row.key) {
+                        self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+                    }
+                }
+            }
+            QuickPanelAction::MediaReturn(pos) => {
+                let Some(row) = self.quick_panel_media.rows.get(pos).cloned() else {
+                    self.refresh_quick_panel_snapshot(
+                        QuickPanelKind::Media,
+                        Some("Oynatıcı listesi güncellendi".to_string()),
+                    );
+                    return;
+                };
+                let (owner_id, switch_res) = {
+                    let mut browser = self.lock_browser();
+                    let owner = browser.window_owner_id();
+                    let res = browser.switch_to_tab_id_for_window(owner, row.key.tab_id);
+                    if res.found {
+                        browser.persist_session_ui();
+                    }
+                    (owner, res)
+                };
+                if !switch_res.found {
+                    self.media_registry.clear_tab(row.key.tab_id);
+                    self.refresh_quick_panel_snapshot(
+                        QuickPanelKind::Media,
+                        Some("Kaynak sekme artık açık değil".to_string()),
+                    );
+                    self.request_redraw();
+                    return;
+                }
+                let _ = owner_id;
+                self.close_quick_panel_popup(true);
+                self.sync_webviews();
+                self.tab_scroll_follow_active = true;
+                self.sidebar_scroll_follow_active = true;
+                self.reconcile_palette_after_tab_change();
+                self.refresh_autofill_banner_force();
+                self.focus_main_window_and_webview();
+                self.request_redraw();
+            }
+            QuickPanelAction::MediaPlayPause(pos) => {
+                self.dispatch_media_row_command(pos, MediaCommand::TogglePlay);
+            }
+            QuickPanelAction::MediaMute(pos) => {
+                let Some(row) = self.quick_panel_media.rows.get(pos).cloned() else {
+                    self.refresh_quick_panel_snapshot(
+                        QuickPanelKind::Media,
+                        Some("Oynatıcı listesi güncellendi".to_string()),
+                    );
+                    return;
+                };
+                let next_muted = !row.muted;
+                if !next_muted && row.tab_muted {
+                    self.set_tab_muted(row.key.tab_id, false);
+                }
+                self.dispatch_media_row_command(pos, MediaCommand::SetMuted(next_muted));
+            }
+            QuickPanelAction::MediaPip(pos) => {
+                self.dispatch_media_row_command(pos, MediaCommand::TogglePip);
+            }
+        }
+    }
+
+    fn dispatch_media_row_command(&mut self, pos: usize, command: MediaCommand) {
+        let Some(row) = self.quick_panel_media.rows.get(pos).cloned() else {
+            self.refresh_quick_panel_snapshot(
+                QuickPanelKind::Media,
+                Some("Oynatıcı listesi güncellendi".to_string()),
+            );
+            return;
+        };
+        if command == MediaCommand::TogglePip && !row.pip_supported {
+            self.refresh_quick_panel_snapshot(
+                QuickPanelKind::Media,
+                Some(media_controls::media_action_failure_message_tr(
+                    command.wire_name(),
+                    "unsupported",
+                )),
+            );
+            return;
+        }
+        let tab_is_http = {
+            let browser = self.lock_browser();
+            browser.tab(row.key.tab_id).is_some_and(|t| {
+                let lower = t.url.trim().to_ascii_lowercase();
+                lower.starts_with("http://") || lower.starts_with("https://")
+            })
+        };
+        if !tab_is_http || !self.media_registry.contains_key(&row.key) {
+            self.media_registry.remove_player(&row.key);
+            self.refresh_quick_panel_snapshot(
+                QuickPanelKind::Media,
+                Some(media_controls::media_action_failure_message_tr(
+                    command.wire_name(),
+                    "not-found",
+                )),
+            );
+            self.request_redraw();
+            return;
+        }
+        let Some(webview) = self.webviews.get(&row.key.tab_id) else {
+            self.media_registry.remove_player(&row.key);
+            self.refresh_quick_panel_snapshot(
+                QuickPanelKind::Media,
+                Some("Kaynak sekme uyku modunda; önce sekmeye dönün".to_string()),
+            );
+            self.request_redraw();
+            return;
+        };
+        let Some(script) =
+            media_controls::build_media_action_script(&row.key.doc_id, &row.key.media_id, command)
+        else {
+            self.refresh_quick_panel_snapshot(
+                QuickPanelKind::Media,
+                Some(media_controls::media_action_failure_message_tr(
+                    command.wire_name(),
+                    "not-found",
+                )),
+            );
+            return;
+        };
+        if webview.evaluate_script(&script).is_err() {
+            self.refresh_quick_panel_snapshot(
+                QuickPanelKind::Media,
+                Some(media_controls::media_action_failure_message_tr(
+                    command.wire_name(),
+                    "failed",
+                )),
+            );
+            return;
+        }
+        if self.media_registry.select(row.key)
+            && self.quick_panel_open
+            && self.quick_panel_kind == Some(QuickPanelKind::Media)
+        {
+            self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
         }
     }
 
@@ -7268,12 +7668,12 @@ impl BrowserApp {
         let height = size.height.max(1);
         let scale = popup.scale_factor() as f32;
 
-        if self
+        let pixmap_resized = self
             .quick_panel_pixmap
             .as_ref()
             .map(|p| p.width() != width || p.height() != height)
-            .unwrap_or(true)
-        {
+            .unwrap_or(true);
+        if pixmap_resized {
             self.quick_panel_pixmap = Pixmap::new(width, height);
         }
         let Some(ref mut pixmap) = self.quick_panel_pixmap else {
@@ -7299,16 +7699,27 @@ impl BrowserApp {
                 scale,
                 &palette,
             ),
+            QuickPanelKind::Media => media_controls::draw_media_panel(
+                pixmap,
+                &self.quick_panel_media,
+                self.quick_panel_scroll_y,
+                self.quick_panel_hovered.and_then(quick_target_to_media),
+                self.quick_panel_focused.and_then(quick_target_to_media),
+                scale,
+                &palette,
+                &mut self.quick_panel_row_pixmap,
+            ),
         }
         if let Some(ref mut surface) = self.quick_panel_surface {
-            if let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
-                let _ = surface.resize(nz_w, nz_h);
+            // The pixmap can already match the popup on the first frame, even
+            // though the newly created softbuffer surface has no size yet.
+            if surface.resize(width.try_into().unwrap(), height.try_into().unwrap()).is_err() {
+                return;
             }
             if let Ok(mut buffer) = surface.buffer_mut() {
-                let buf_w = buffer.width().get() as usize;
-                let buf_h = buffer.height().get() as usize;
-                let rows = buf_h.min(height as usize);
-                blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, buf_w, rows);
+                let stride = buffer.width().get() as usize;
+                let rows = buffer.height().get().min(height) as usize;
+                blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, stride, rows);
                 let _ = buffer.present();
             }
         }
@@ -7463,7 +7874,141 @@ impl BrowserApp {
             }
         }
         if changed {
+            let protected_updates: Vec<(u32, bool)> = memory_updates
+                .into_iter()
+                .map(|(tab_id, audible)| {
+                    (tab_id, audible || self.media_registry.is_tab_protected(tab_id))
+                })
+                .collect();
+            self.update_background_memory_for_audio(&protected_updates);
+            if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Media) {
+                self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn reset_media_for_tab(&mut self, tab_id: u32) {
+        if let Ok(mut q) = self.pending_media_events.lock() {
+            q.clear_tab(tab_id);
+        }
+        if let Ok(mut q) = self.pending_media_resets.lock() {
+            q.remove(&tab_id);
+        }
+        if let Ok(mut q) = self.pending_media_results.lock() {
+            q.retain(|r| r.tab_id != tab_id);
+        }
+        if self.media_registry.reset_tab(tab_id) {
+            if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Media) {
+                self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn clear_media_for_tab(&mut self, tab_id: u32) {
+        if let Ok(mut q) = self.pending_media_events.lock() {
+            q.clear_tab(tab_id);
+        }
+        if let Ok(mut q) = self.pending_media_resets.lock() {
+            q.remove(&tab_id);
+        }
+        if let Ok(mut q) = self.pending_media_results.lock() {
+            q.retain(|r| r.tab_id != tab_id);
+        }
+        if self.media_registry.clear_tab(tab_id) {
+            if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Media) {
+                self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn drain_pending_media_state(&mut self) {
+        let resets: HashSet<u32> = match self.pending_media_resets.lock() {
+            Ok(mut q) => q.drain().collect(),
+            Err(_) => HashSet::new(),
+        };
+        let events: Vec<MediaIpcEvent> = match self.pending_media_events.lock() {
+            Ok(mut q) => q.drain(),
+            Err(_) => Vec::new(),
+        };
+        let results: Vec<MediaActionResult> = match self.pending_media_results.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        if resets.is_empty() && events.is_empty() && results.is_empty() {
+            return;
+        }
+
+        let mut changed = false;
+        let mut touched_tabs: HashSet<u32> = HashSet::new();
+        for tab_id in resets {
+            if self.media_registry.reset_tab(tab_id) {
+                changed = true;
+            }
+            touched_tabs.insert(tab_id);
+        }
+
+        let retain_paused =
+            self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Media);
+        let now = Instant::now();
+        for event in events {
+            if !self.webviews.contains_key(&event.tab_id) {
+                continue;
+            }
+            let tab_id = event.tab_id;
+            if self.media_registry.apply_event(event, retain_paused, now) {
+                changed = true;
+            }
+            touched_tabs.insert(tab_id);
+        }
+
+        let mut notice: Option<String> = None;
+        for res in results {
+            if !res.ok {
+                if res.reason == "not-found" {
+                    let key = media_controls::MediaPlayerKey {
+                        tab_id: res.tab_id,
+                        doc_id: res.doc_id,
+                        media_id: res.media_id,
+                    };
+                    if self.media_registry.remove_player(&key) {
+                        changed = true;
+                    }
+                    touched_tabs.insert(res.tab_id);
+                }
+                notice = Some(media_controls::media_action_failure_message_tr(
+                    &res.action,
+                    &res.reason,
+                ));
+            }
+        }
+
+        if !touched_tabs.is_empty() {
+            let memory_updates: Vec<(u32, bool)> = {
+                let browser = self.lock_browser();
+                touched_tabs
+                    .into_iter()
+                    .filter(|id| self.webviews.contains_key(id))
+                    .map(|id| {
+                        let audible = browser.tab(id).is_some_and(|t| t.audible);
+                        (id, audible || self.media_registry.is_tab_protected(id))
+                    })
+                    .collect()
+            };
             self.update_background_memory_for_audio(&memory_updates);
+        }
+
+        if let Some(ref msg) = notice {
+            if !retain_paused {
+                self.lock_browser().status_message = msg.clone();
+            }
+        }
+        if retain_paused && (changed || notice.is_some()) {
+            self.refresh_quick_panel_snapshot(QuickPanelKind::Media, notice);
+        }
+        if changed {
             self.request_redraw();
         }
     }
@@ -7698,8 +8243,13 @@ impl BrowserApp {
                 .as_ref()
                 .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
                 .unwrap_or(self.window_width);
-            let nav_layout =
-                toolbar_layout(logical_w, ext_count, browser.profile.data.settings.toolbar_pins);
+            let has_media = self.media_registry.has_toolbar_media();
+            let nav_layout = toolbar_layout_for_media(
+                logical_w,
+                ext_count,
+                browser.profile.data.settings.toolbar_pins,
+                has_media,
+            );
             MenuPopupState {
                 user_display_name: profile.display_name.clone(),
                 user_avatar_color: profile.avatar_color,
@@ -7876,6 +8426,7 @@ impl BrowserApp {
         if self.fullscreen.is_active() {
             self.exit_fullscreen();
         } else {
+            self.fullscreen_restore_focus = Some((self.focus_target, self.focused_toolbar_btn));
             let currently_max = self
                 .window
                 .as_ref()
@@ -7897,9 +8448,41 @@ impl BrowserApp {
         self.apply_fullscreen_window(false, restore_max);
     }
 
+    fn restore_focus_after_fullscreen(&mut self) {
+        let Some((prev_target, prev_toolbar)) = self.fullscreen_restore_focus.take() else {
+            self.focus_active_webview();
+            return;
+        };
+        match prev_target {
+            FocusTarget::UrlBar => {
+                self.focus_url_bar_and_select_all();
+            }
+            FocusTarget::FindBar if self.find_bar.open => {
+                self.focus_target = FocusTarget::FindBar;
+                if let Some(w) = &self.window {
+                    crate::win_focus::focus_parent_window(w);
+                }
+            }
+            _ => {
+                if let Some(hit) = prev_toolbar {
+                    self.set_focused_toolbar_btn(Some(hit));
+                    if let Some(w) = &self.window {
+                        crate::win_focus::focus_parent_window(w);
+                    }
+                } else {
+                    self.focus_target = FocusTarget::WebPage;
+                    self.focus_active_webview();
+                }
+            }
+        }
+    }
+
     fn apply_fullscreen_window(&mut self, active: bool, restore_maximized: bool) {
         if active {
             self.close_menu_popup(false);
+            self.close_quick_panel_popup(false);
+            self.close_palette_popup(false);
+            self.close_omnibox();
         }
         if let Some(ref window) = self.window {
             if active {
@@ -7919,8 +8502,12 @@ impl BrowserApp {
                 }
             }
         }
+        self.needs_full_blit = true;
         self.sync_nchittest_geometry();
         self.update_webview_bounds();
+        if !active {
+            self.restore_focus_after_fullscreen();
+        }
         self.request_redraw();
     }
 
@@ -7949,9 +8536,13 @@ impl BrowserApp {
             .as_ref()
             .map(|w| w.is_maximized())
             .unwrap_or(self.is_maximized);
+        let was_active = self.fullscreen.is_active();
         let (changed, now_active, restore_max) =
             self.fullscreen.set_html(tab_id, active, currently_max);
         if changed {
+            if now_active && !was_active {
+                self.fullscreen_restore_focus = Some((self.focus_target, self.focused_toolbar_btn));
+            }
             self.apply_fullscreen_window(now_active, restore_max);
         }
     }
@@ -8034,6 +8625,7 @@ impl BrowserApp {
         let tab_removed = !orphan_ids.is_empty();
         for orphan_id in orphan_ids {
             let _ = self.remove_and_unregister_webview(orphan_id);
+            self.clear_media_for_tab(orphan_id);
         }
         self.webview_meta.retain(|id, _| open_ids.contains(id));
         self.webview_states.retain(|id, _| open_ids.contains(id));
@@ -8343,7 +8935,7 @@ impl BrowserApp {
                     visible,
                     bounds_key,
                     tab.zoom_percent,
-                    tab.audible,
+                    tab.audible || self.media_registry.is_tab_protected(tab.id),
                 );
                 if plan.touch_last_active {
                     self.tab_last_active.insert(tab.id, now);
@@ -8462,7 +9054,9 @@ impl BrowserApp {
         };
 
         crate::hw_accel::protect_split_panes(&mut to_sleep, &self.split_view);
-        crate::hw_accel::protect_audible_tabs(&mut to_sleep, &audible_ids);
+        let mut protected_media_ids = audible_ids;
+        protected_media_ids.extend(self.media_registry.protected_tab_ids());
+        crate::hw_accel::protect_audible_tabs(&mut to_sleep, &protected_media_ids);
         let mut slept = 0usize;
         let mut slept_ids: HashSet<u32> = HashSet::new();
         for tab_id in to_sleep {
@@ -8487,6 +9081,16 @@ impl BrowserApp {
             if let Ok(mut q) = self.pending_audio_resync.lock() {
                 q.retain(|id| !slept_ids.contains(id));
             }
+            if let Ok(mut q) = self.pending_media_events.lock() {
+                q.clear_tabs(&slept_ids);
+            }
+            if let Ok(mut q) = self.pending_media_resets.lock() {
+                q.retain(|id| !slept_ids.contains(id));
+            }
+            if let Ok(mut q) = self.pending_media_results.lock() {
+                q.retain(|r| !slept_ids.contains(&r.tab_id));
+            }
+            self.media_registry.clear_tabs(&slept_ids);
         }
 
         let live_count = self.webviews.len();
@@ -8553,6 +9157,21 @@ impl BrowserApp {
             &self.pending_cookie_sweeps,
             &self.pending_favicon_requests,
         );
+        if let Ok(mut q) = self.pending_media_events.lock() {
+            q.clear_tabs(&affected_set);
+        }
+        if let Ok(mut q) = self.pending_media_resets.lock() {
+            q.retain(|id| !affected_set.contains(id));
+        }
+        if let Ok(mut q) = self.pending_media_results.lock() {
+            q.retain(|r| !affected_set.contains(&r.tab_id));
+        }
+        if self.media_registry.clear_tabs(&affected_set)
+            && self.quick_panel_open
+            && self.quick_panel_kind == Some(QuickPanelKind::Media)
+        {
+            self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+        }
         #[cfg(windows)]
         if should_reset_extension_ui_after_exit(
             self.extension_ui.initialized,
@@ -8658,9 +9277,13 @@ impl BrowserApp {
         let browser_for_nav = self.ui.clone();
         let upgrades_for_nav = self.pending_https_upgrades.clone();
         let media_audio_for_nav = self.pending_media_audio.clone();
+        let media_events_for_nav = self.pending_media_events.clone();
+        let media_resets_for_nav = self.pending_media_resets.clone();
         let browser_for_title = self.ui.clone();
         let browser_for_load = self.ui.clone();
         let media_audio_for_load = self.pending_media_audio.clone();
+        let media_events_for_load = self.pending_media_events.clone();
+        let media_resets_for_load = self.pending_media_resets.clone();
         let audio_resync_for_load = self.pending_audio_resync.clone();
         let cookie_sweeps_for_load = self.pending_cookie_sweeps.clone();
         let browser_for_new_window = self.ui.clone();
@@ -8682,6 +9305,8 @@ impl BrowserApp {
         let html_fullscreen_for_ipc = self.pending_html_fullscreen.clone();
         let favicon_reqs_for_ipc = self.pending_favicon_requests.clone();
         let media_audio_for_ipc = self.pending_media_audio.clone();
+        let media_events_for_ipc = self.pending_media_events.clone();
+        let media_results_for_ipc = self.pending_media_results.clone();
 
         let init_script = build_tab_init_script(adblock_enabled, cookie_policy);
 
@@ -8906,6 +9531,87 @@ impl BrowserApp {
                             }
                         }
                     }
+                    "media-state" => {
+                        let authorized = browser_for_ipc
+                            .lock()
+                            .ok()
+                            .and_then(|b| b.tab(tab_id).map(|t| same_http_origin(&source_url, &t.url)))
+                            .unwrap_or(false);
+                        if authorized {
+                            if let (Some(doc_id), Some(raw_ev), Some(seq)) = (
+                                message.doc_id,
+                                message.event.as_deref(),
+                                message.seq,
+                            ) {
+                                if let Some(event_kind) = MediaEventKind::from_wire(raw_ev) {
+                                    let media_id = message.media_id.unwrap_or_default();
+                                    let kind = MediaKind::from_wire(message.media_kind.as_deref())
+                                        .unwrap_or(MediaKind::Video);
+                                    let ev = MediaIpcEvent {
+                                        tab_id,
+                                        doc_id,
+                                        media_id,
+                                        seq,
+                                        event: event_kind,
+                                        kind,
+                                        playing: message.playing.unwrap_or(false),
+                                        muted: message.muted.unwrap_or(false),
+                                        pip_active: message.pip.unwrap_or(false),
+                                        pip_supported: message.pip_supported.unwrap_or(false),
+                                        title: media_controls::sanitize_media_text(
+                                            message.title.as_deref(),
+                                            media_controls::MAX_TITLE_CHARS,
+                                        ),
+                                    };
+                                    if let Ok(mut q) = media_events_for_ipc.lock() {
+                                        q.push(ev);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "media-action-result" => {
+                        let authorized = browser_for_ipc
+                            .lock()
+                            .ok()
+                            .and_then(|b| b.tab(tab_id).map(|t| same_http_origin(&source_url, &t.url)))
+                            .unwrap_or(false);
+                        if authorized {
+                            if let (Some(doc_id), Some(media_id), Some(action), Some(ok)) = (
+                                message.doc_id,
+                                message.media_id,
+                                message.action,
+                                message.ok,
+                            ) {
+                                if media_controls::is_valid_media_token(&doc_id)
+                                    && (media_id.is_empty()
+                                        || media_controls::is_valid_media_token(&media_id))
+                                    && matches!(
+                                        action.as_str(),
+                                        "toggle-play" | "mute" | "unmute" | "toggle-pip"
+                                    )
+                                {
+                                    let reason = media_controls::sanitize_media_text(
+                                        message.reason.as_deref(),
+                                        32,
+                                    );
+                                    if let Ok(mut q) = media_results_for_ipc.lock() {
+                                        if q.len() >= MAX_PENDING_MEDIA_RESULTS {
+                                            q.remove(0);
+                                        }
+                                        q.push(MediaActionResult {
+                                            tab_id,
+                                            doc_id,
+                                            media_id,
+                                            action,
+                                            ok,
+                                            reason,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             })
@@ -8925,31 +9631,42 @@ impl BrowserApp {
                     }
                     return false;
                 }
-                let (allow_nav, clear_dom_audio, upgrade_url) = if let Ok(mut browser) = browser_for_nav.lock() {
+                let (allow_nav, clear_dom_audio, reset_media, upgrade_url) = if let Ok(mut browser) = browser_for_nav.lock() {
+                    let prev_url = browser.tab(tab_id).map(|t| t.url.clone()).unwrap_or_default();
                     let prev_audible = browser.tab(tab_id).is_some_and(|t| t.audible);
                     match browser.shield.evaluate_navigation(tab_id, &url) {
                         NavigationDecision::Block { reason, host } => {
                             browser.status_message = format!("OxiShield: {reason} ({host})");
-                            (false, false, None)
+                            (false, false, false, None)
                         }
                         NavigationDecision::UpgradeHttps(https_url) => {
                             browser.status_message =
                                 format!("OxiShield: HTTPS yükseltildi ({https_url})");
                             browser.mark_tab_loading(tab_id, &https_url);
                             let cleared = prev_audible && browser.tab(tab_id).is_some_and(|t| !t.audible);
-                            (false, cleared, Some(https_url))
+                            let doc_changed = !media_controls::is_fragment_only_navigation(&prev_url, &https_url);
+                            (false, cleared, doc_changed, Some(https_url))
                         }
                         NavigationDecision::Allow => {
                             browser.mark_tab_loading(tab_id, &url);
                             let cleared = prev_audible && browser.tab(tab_id).is_some_and(|t| !t.audible);
-                            (true, cleared, None)
+                            let doc_changed = !media_controls::is_fragment_only_navigation(&prev_url, &url);
+                            (true, cleared, doc_changed, None)
                         }
                     }
                 } else {
-                    (true, false, None)
+                    (true, false, false, None)
                 };
                 if clear_dom_audio {
                     clear_pending_dom_audio_for_tab(&media_audio_for_nav, tab_id);
+                }
+                if reset_media {
+                    if let Ok(mut q) = media_events_for_nav.lock() {
+                        q.clear_tab(tab_id);
+                    }
+                    if let Ok(mut q) = media_resets_for_nav.lock() {
+                        q.insert(tab_id);
+                    }
                 }
                 if let Some(https_url) = upgrade_url {
                     if let Ok(mut queue) = upgrades_for_nav.lock() {
@@ -8981,13 +9698,16 @@ impl BrowserApp {
                 }
                 let is_http = url.starts_with("http://") || url.starts_with("https://");
                 let mut clear_dom_audio = false;
+                let mut reset_media = false;
                 if let Ok(mut browser) = browser_for_load.lock() {
+                    let prev_url = browser.tab(tab_id).map(|t| t.url.clone()).unwrap_or_default();
                     match event {
                         PageLoadEvent::Started => {
                             let prev_audible = browser.tab(tab_id).is_some_and(|t| t.audible);
                             browser.mark_tab_loading(tab_id, &url);
                             clear_dom_audio =
                                 prev_audible && browser.tab(tab_id).is_some_and(|t| !t.audible);
+                            reset_media = !media_controls::is_fragment_only_navigation(&prev_url, &url);
                         }
                         PageLoadEvent::Finished => {
                             browser.finish_tab_load(tab_id, &url);
@@ -8996,6 +9716,14 @@ impl BrowserApp {
                 }
                 if clear_dom_audio {
                     clear_pending_dom_audio_for_tab(&media_audio_for_load, tab_id);
+                }
+                if reset_media {
+                    if let Ok(mut q) = media_events_for_load.lock() {
+                        q.clear_tab(tab_id);
+                    }
+                    if let Ok(mut q) = media_resets_for_load.lock() {
+                        q.insert(tab_id);
+                    }
                 }
                 if matches!(event, PageLoadEvent::Finished) {
                     if let Ok(mut queue) = audio_resync_for_load.lock() {
@@ -9356,8 +10084,11 @@ impl BrowserApp {
             self.sync_vertical_tabs_layout(next_vertical);
         }
         if let Some(tab_id) = tab_id {
+            let is_html = matches!(target, NavigationTarget::Html { .. });
+            if is_html {
+                self.reset_media_for_tab(tab_id);
+            }
             if let Some(webview) = self.webviews.get(&tab_id) {
-                let is_html = matches!(target, NavigationTarget::Html { .. });
                 apply_navigation_target(webview, target);
                 if !is_html {
                     let _ = webview.focus();
@@ -9518,6 +10249,7 @@ impl BrowserApp {
             &self.pending_cookie_sweeps,
             &self.pending_favicon_requests,
         );
+        self.clear_media_for_tab(tab_id);
         self.sync_webviews();
         self.tab_scroll_follow_active = true;
         if active_changed {
@@ -9681,7 +10413,8 @@ impl BrowserApp {
             .as_ref()
             .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
             .unwrap_or(self.window_width);
-        let layout = toolbar_layout(logical_width, ext_count, pins);
+        let has_media = self.media_registry.has_toolbar_media();
+        let layout = toolbar_layout_for_media(logical_width, ext_count, pins, has_media);
         let (back, next) = self.web_history();
         layout
             .step_focus(current.and_then(ChromeHit::to_nav), forward, can_back || back, can_forward || next)
@@ -9765,6 +10498,9 @@ impl BrowserApp {
             }
             ChromeHit::QuickAccess(QuickAction::Settings) => {
                 self.toggle_quick_panel(QuickPanelKind::Settings);
+            }
+            ChromeHit::Media => {
+                self.toggle_quick_panel(QuickPanelKind::Media);
             }
             ChromeHit::QuickAccess(action) => {
                 if let Some(target_url) = action.target_url() {
@@ -10072,6 +10808,9 @@ impl BrowserApp {
             }
             self.request_redraw();
             return;
+        }
+        if let Some(id) = active_id {
+            self.reset_media_for_tab(id);
         }
         if let Some(webview) = self.active_webview() {
             let _ = webview.reload();
@@ -10594,6 +11333,14 @@ impl BrowserApp {
                 "settings" => self.open_or_focus_internal_tab("about:settings"),
                 "toggle-vertical-tabs" => self.toggle_vertical_tabs(),
                 "toggle-split-view" => self.toggle_split_view(),
+                "toggle-media" => {
+                    if self.media_registry.has_toolbar_media()
+                        || (self.quick_panel_open
+                            && self.quick_panel_kind == Some(QuickPanelKind::Media))
+                    {
+                        self.toggle_quick_panel(QuickPanelKind::Media);
+                    }
+                }
                 _ => {}
             }
         }
@@ -11050,8 +11797,13 @@ impl BrowserApp {
         if let Some(ref window) = self.window {
             self.is_maximized = window.is_maximized();
             let os_fs = window.fullscreen().is_some();
-            if let Some(html_tab) = self.fullscreen.sync_os_fullscreen(os_fs) {
-                self.exit_fullscreen_in_page(html_tab);
+            let (exited_fs, html_tab) = self.fullscreen.sync_os_fullscreen(os_fs);
+            if let Some(tab_id) = html_tab {
+                self.exit_fullscreen_in_page(tab_id);
+            }
+            if exited_fs {
+                self.needs_full_blit = true;
+                self.restore_focus_after_fullscreen();
             }
         }
         if size.width > 0 && size.height > 0 {
@@ -11170,6 +11922,44 @@ impl BrowserApp {
         let _sidebar_still_animating = self.sidebar_anim.advance(dt);
         let sidebar_w = self.current_sidebar_width();
 
+        // Tam ekranda etkin WebView tüm pencereyi kaplar; gereksiz sekme/chrome/a11y
+        // yerleşimi ve sayfa çizimini atlayarak CPU kullanımını düşür.
+        if fullscreen_active && self.active_webview().is_some() {
+            let next_title = {
+                let ui = self.ui.clone();
+                let browser = ui.lock().unwrap_or_else(|p| p.into_inner());
+                let active_tab = browser.active_tab();
+                let title = active_tab
+                    .map(|t| t.title.as_str())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or("Yeni Sekme");
+                let incognito = active_tab.is_some_and(|t| t.incognito);
+                let zoom = active_tab
+                    .map(|t| t.zoom_percent)
+                    .unwrap_or(DEFAULT_ZOOM_PERCENT);
+                let mode_tag = if incognito { " [Gizli]" } else { "" };
+                let zoom_tag = if zoom != DEFAULT_ZOOM_PERCENT {
+                    format!(" ({zoom}%)")
+                } else {
+                    String::new()
+                };
+                format!("{title} — OxiBrowser{mode_tag}{zoom_tag}")
+            };
+            if next_title != self.last_window_title {
+                if let Some(ref mut window) = self.window {
+                    window.set_title(&next_title);
+                    self.last_window_title = next_title;
+                }
+            }
+            if (sidebar_w - prev_sidebar_w).abs() > 0.25 {
+                self.update_webview_bounds();
+            }
+            self.loading_anim_started = None;
+            self.loading_phase = 0.0;
+            self.needs_redraw = false;
+            return;
+        }
+
         let (
             frame,
             mut chrome,
@@ -11258,6 +12048,9 @@ impl BrowserApp {
             } else {
                 None
             };
+            chrome.has_media = self.media_registry.has_toolbar_media();
+            chrome.media_playing_count = self.media_registry.active_count();
+            chrome.media_pip_active = self.media_registry.has_pip();
             chrome.menu_open = self.menu_open;
             chrome.pressed_toolbar_btn = self.pressed_toolbar_btn;
             chrome.focused_toolbar_btn = self.focused_toolbar_btn;
@@ -11302,7 +12095,12 @@ impl BrowserApp {
             chrome.can_back |= back;
             chrome.can_forward |= forward;
             if let Some(nav) = self.focused_toolbar_btn.and_then(ChromeHit::to_nav) {
-                let layout = toolbar_layout(logical_width, chrome.toolbar_extensions.len(), chrome.toolbar_pins);
+                let layout = toolbar_layout_for_media(
+                    logical_width,
+                    chrome.toolbar_extensions.len(),
+                    chrome.toolbar_pins,
+                    chrome.has_media,
+                );
                 if layout.rect_of(nav).is_none()
                     || (nav == NavControl::Back && !chrome.can_back)
                     || (nav == NavControl::Forward && !chrome.can_forward)
@@ -11942,6 +12740,9 @@ impl ChromeSnapshot {
             split_view_active: false,
             active_download_count,
             has_downloads,
+            has_media: false,
+            media_playing_count: 0,
+            media_pip_active: false,
             toolbar_pins: browser.profile.data.settings.toolbar_pins,
             find_bar_open: false,
             palette_open: false,
@@ -12431,6 +13232,7 @@ pub fn parse_shortcut_action(action: &str) -> Option<&'static str> {
         "settings" => Some("settings"),
         "toggle-vertical-tabs" => Some("toggle-vertical-tabs"),
         "toggle-split-view" => Some("toggle-split-view"),
+        "toggle-media" => Some("toggle-media"),
         _ => None,
     }
 }
@@ -12539,6 +13341,7 @@ pub fn build_tab_init_script(
     let mut parts: Vec<String> = vec![
         password_capture_script().to_string(),
         shortcut_forwarder_script().to_string(),
+        crate::media_controls::media_controls_script().to_string(),
     ];
     #[cfg(windows)]
     parts.push(include_str!("extension_store.js").to_owned());
@@ -12598,7 +13401,6 @@ fn shortcut_forwarder_script() -> &'static str {
   window.addEventListener('load', reportFavicon, { once: true });
   var domAudioEnabled = true;
   var lastAudible = false;
-  var audioCheckTimer = null;
   var audioSyncQueued = false;
   var mediaObserver = null;
   function isElementAudible(el) {
@@ -12621,10 +13423,6 @@ fn shortcut_forwarder_script() -> &'static str {
   }
   function stopAudioCheck() {
     if (mediaObserver) mediaObserver.disconnect();
-    if (audioCheckTimer !== null) {
-      clearInterval(audioCheckTimer);
-      audioCheckTimer = null;
-    }
   }
   function syncMediaAudio() {
     audioSyncQueued = false;
@@ -12636,10 +13434,7 @@ fn shortcut_forwarder_script() -> &'static str {
     if (audible !== lastAudible) {
       lastAudible = audible;
       if (audible) {
-        if (audioCheckTimer === null) {
-          if (mediaObserver) mediaObserver.observe(document, { childList: true, subtree: true });
-          audioCheckTimer = setInterval(syncMediaAudio, 1500);
-        }
+        if (mediaObserver) mediaObserver.observe(document, { childList: true, subtree: true });
       } else {
         stopAudioCheck();
       }
@@ -12746,6 +13541,8 @@ fn shortcut_forwarder_script() -> &'static str {
       action = 'toggle-vertical-tabs';
     } else if (primary && e.shiftKey && !e.altKey && k === 's') {
       action = 'toggle-split-view';
+    } else if (primary && e.shiftKey && !e.altKey && k === 'm') {
+      action = 'toggle-media';
     } else if (primary && !e.shiftKey && !e.altKey && k === 'l') {
       action = 'focus-url';
     } else if (primary && !e.shiftKey && !e.altKey && k === 't') {
@@ -14495,10 +15292,11 @@ fn draw_toolbar(
         palette.toolbar_bg,
     );
 
-    let layout = toolbar_layout(
+    let layout = toolbar_layout_for_media(
         logical_width,
         chrome.toolbar_extensions.len(),
         chrome.toolbar_pins,
+        chrome.has_media,
     );
     let btn_state = |hit: ChromeHit, enabled: bool, selected: bool| ToolbarBtnState {
         enabled,
@@ -14899,6 +15697,72 @@ fn draw_toolbar(
                     palette.success,
                 );
             }
+        }
+    }
+
+    // Active media control button (shown only while playing or PiP is active)
+    if let Some(media_rect) = layout.media {
+        let selected = chrome.quick_panel_kind == Some(QuickPanelKind::Media);
+        let icon = if chrome.media_pip_active {
+            "pip"
+        } else {
+            "media_player"
+        };
+        let state = btn_state(ChromeHit::Media, true, selected);
+        draw_toolbar_button_tinted(
+            pixmap,
+            media_rect,
+            icon,
+            state,
+            if chrome.media_pip_active || selected {
+                Some(palette.accent)
+            } else {
+                None
+            },
+            false,
+            scale,
+            palette,
+        );
+        if chrome.media_playing_count > 1 {
+            let badge = if chrome.media_playing_count > 9 {
+                "9+".to_string()
+            } else {
+                chrome.media_playing_count.to_string()
+            };
+            let badge_w = if badge.len() > 1 { 17.0 } else { 14.0 };
+            let badge_h = 13.0;
+            let bx = (media_rect.right() - badge_w + 1.0) * scale;
+            let by = (media_rect.y + 1.0) * scale;
+            fill_rounded_rect(
+                pixmap,
+                bx,
+                by,
+                badge_w * scale,
+                badge_h * scale,
+                6.5 * scale,
+                palette.accent,
+            );
+            let ink = crate::theme::contrast_text_on(palette.accent);
+            crate::render::draw_ui_text(
+                pixmap,
+                &badge,
+                bx,
+                by + 1.5 * scale,
+                badge_w * scale,
+                9.5 * scale,
+                ink,
+                TextAlign::Center,
+            );
+        } else if chrome.media_pip_active {
+            fill_rounded_rect(
+                pixmap,
+                (media_rect.right() - 8.0) * scale,
+                (media_rect.y + 3.0) * scale,
+                6.0 * scale,
+                6.0 * scale,
+                3.0 * scale,
+                palette.accent,
+            );
         }
     }
 
@@ -15465,6 +16329,37 @@ fn hit_test_at_with_pins(
     first_index: usize,
     ensure_active_visible: bool,
 ) -> Option<ChromeHit> {
+    hit_test_at_with_pins_and_media(
+        mx,
+        my,
+        logical_width,
+        tab_count,
+        active_tab,
+        find_bar_open,
+        find_bar_y,
+        ext_count,
+        toolbar_pins,
+        false,
+        first_index,
+        ensure_active_visible,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_test_at_with_pins_and_media(
+    mx: f32,
+    my: f32,
+    logical_width: f32,
+    tab_count: usize,
+    active_tab: usize,
+    find_bar_open: bool,
+    find_bar_y: f32,
+    ext_count: usize,
+    toolbar_pins: ToolbarPins,
+    has_media: bool,
+    first_index: usize,
+    ensure_active_visible: bool,
+) -> Option<ChromeHit> {
     // Native Windows 11 caption controls (46x40 logical px each, flush to right edge)
     if my >= 0.0 && my < TAB_STRIP_HEIGHT {
         // Physical width and cursor x are divided independently at fractional DPI.
@@ -15493,7 +16388,7 @@ fn hit_test_at_with_pins(
     }
 
     // Toolbar buttons & URL bar computed from the exact same ToolbarLayout as draw_toolbar
-    let nav_layout = toolbar_layout(logical_width, ext_count, toolbar_pins);
+    let nav_layout = toolbar_layout_for_media(logical_width, ext_count, toolbar_pins, has_media);
     if let Some(nav_hit) = nav_layout.hit_test(mx, my) {
         return Some(ChromeHit::from_nav(nav_hit));
     }
@@ -15703,6 +16598,9 @@ mod tests {
                     split_view_active: false,
                     active_download_count: 2,
                     has_downloads: true,
+                    has_media: false,
+                    media_playing_count: 0,
+                    media_pip_active: false,
                     toolbar_pins: pins,
                     find_bar_open: true,
                     palette_open: false,
@@ -15747,6 +16645,7 @@ mod tests {
             ChromeHit::QuickAccess(QuickAction::Downloads),
             ChromeHit::QuickAccess(QuickAction::Settings),
             ChromeHit::QuickAccess(QuickAction::History),
+            ChromeHit::Media,
             ChromeHit::Extension(0),
             ChromeHit::Extension(7),
             ChromeHit::Vault,
@@ -15798,6 +16697,9 @@ mod tests {
             split_view_active: false,
             active_download_count: 1,
             has_downloads: true,
+            has_media: false,
+            media_playing_count: 0,
+            media_pip_active: false,
             toolbar_pins: pins,
             find_bar_open: false,
             palette_open: false,
@@ -16422,6 +17324,336 @@ mod tests {
     }
 
     #[test]
+    fn media_toolbar_draw_hit_and_a11y_align() {
+        let pins = ToolbarPins::default();
+        for w in [800.0_f32, 1024.0, 1366.0] {
+            for ext_count in [0usize, 8] {
+                let layout = toolbar_layout_for_media(w, ext_count, pins, true);
+                let media_rect = layout.media.expect("media rect expected");
+                assert_eq!(
+                    hit_test_at_with_pins_and_media(
+                        media_rect.x + 16.0,
+                        media_rect.y + 16.0,
+                        w,
+                        1,
+                        0,
+                        false,
+                        CHROME_HEIGHT,
+                        ext_count,
+                        pins,
+                        true,
+                        0,
+                        true,
+                    ),
+                    Some(ChromeHit::Media)
+                );
+                let chrome = ChromeSnapshot {
+                    title: "Video Test".to_string(),
+                    url: "https://example.org/watch".to_string(),
+                    url_bar_text: String::new(),
+                    url_bar_focused: false,
+                    url_selection: None,
+                    url_cursor_char: 0,
+                    can_back: true,
+                    can_forward: false,
+                    loading: false,
+                    zoom_percent: DEFAULT_ZOOM_PERCENT,
+                    bookmarked: false,
+                    tabs: Vec::new(),
+                    active_tab_index: 0,
+                    incognito: false,
+                    user_display_name: "Kutay".to_string(),
+                    user_avatar_color: 0x4285F4,
+                    user_signed_in: false,
+                    vault_state: crate::vault_locker::VaultLockState::Unlocked,
+                    bookmarks_bar_open: false,
+                    bookmarks: Vec::new(),
+                    toolbar_extensions: (0..ext_count)
+                        .map(|i| ToolbarExtensionInfo {
+                            name: format!("Ext {i}"),
+                            path: PathBuf::new(),
+                        })
+                        .collect(),
+                    is_maximized: false,
+                    theme_mode: crate::theme::ThemeMode::Dark,
+                    vertical_tabs: false,
+                    split_view_active: false,
+                    active_download_count: 0,
+                    has_downloads: false,
+                    has_media: true,
+                    media_playing_count: 2,
+                    media_pip_active: true,
+                    toolbar_pins: pins,
+                    find_bar_open: false,
+                    palette_open: false,
+                    quick_panel_kind: Some(QuickPanelKind::Media),
+                    menu_open: false,
+                    pressed_toolbar_btn: None,
+                    focused_toolbar_btn: Some(ChromeHit::Media),
+                };
+                let controls = BrowserApp::build_a11y_toolbar_controls(
+                    &chrome,
+                    &layout,
+                    Some(ChromeHit::Media),
+                );
+                let media_ctrl = controls
+                    .iter()
+                    .find(|c| c.id == crate::a11y::BTN_MEDIA_ID)
+                    .expect("a11y media node expected");
+                assert!(media_ctrl.selected);
+                assert!(media_ctrl.focused);
+                assert!(media_ctrl.label.contains("PiP"));
+                let mut pm = Pixmap::new(w as u32, CHROME_HEIGHT as u32).unwrap();
+                draw_toolbar(
+                    &mut pm,
+                    w,
+                    &chrome,
+                    &[],
+                    Some(ChromeHit::Media),
+                    1.0,
+                    w,
+                    &ThemePalette::dark(),
+                );
+                assert!(pm.pixels().iter().any(|p| p.alpha() > 0));
+            }
+        }
+    }
+
+    #[test]
+    fn phase48_review_fixes_panel_noop_resize_os_fullscreen_and_shortcut() {
+        assert_eq!(
+            panel_resize_move_needed((418, 260), (418, 260), Some((100, 90)), Some((100, 90))),
+            (false, false)
+        );
+        assert_eq!(
+            panel_resize_move_needed((418, 260), (419, 259), Some((100, 90)), Some((101, 89))),
+            (false, false)
+        );
+        assert_eq!(
+            panel_resize_move_needed((418, 260), (418, 350), Some((100, 90)), Some((120, 90))),
+            (true, true)
+        );
+        assert_eq!(
+            panel_resize_move_needed((418, 260), (418, 260), None, Some((100, 90))),
+            (false, true)
+        );
+
+        let mut fs = FullscreenState::default();
+        assert_eq!(fs.sync_os_fullscreen(false), (false, None));
+        fs.enter_user(true);
+        assert_eq!(fs.sync_os_fullscreen(false), (true, None));
+        assert!(!fs.is_active());
+        assert_eq!(fs.set_html(7, true, false), (true, true, false));
+        assert_eq!(fs.sync_os_fullscreen(false), (true, Some(7)));
+        assert!(!fs.is_active());
+
+        assert_eq!(parse_shortcut_action("toggle-media"), Some("toggle-media"));
+        assert!(shortcut_forwarder_script().contains("'toggle-media'"));
+    }
+
+    #[test]
+    #[ignore = "optional PNG captures for Phase 48 media toolbar button and panel"]
+    fn capture_phase48_media_ui_pngs() {
+        let out_dir = std::env::var_os("OXI_MEDIA_CAPTURE_DIR").map(PathBuf::from);
+        if let Some(ref dir) = out_dir {
+            std::fs::create_dir_all(dir).expect("capture dir");
+        }
+        let pins = ToolbarPins::default();
+        let mut reg = MediaRegistry::default();
+        let now = Instant::now();
+        reg.apply_event(
+            MediaIpcEvent {
+                tab_id: 1,
+                doc_id: "d_video1".to_string(),
+                media_id: "m_1".to_string(),
+                seq: 1,
+                event: MediaEventKind::Update,
+                kind: MediaKind::Video,
+                playing: true,
+                muted: false,
+                pip_active: true,
+                pip_supported: true,
+                title: "1080p60 Örnek Belgesel".to_string(),
+            },
+            true,
+            now,
+        );
+        reg.apply_event(
+            MediaIpcEvent {
+                tab_id: 2,
+                doc_id: "d_video2".to_string(),
+                media_id: "m_2".to_string(),
+                seq: 1,
+                event: MediaEventKind::Update,
+                kind: MediaKind::Video,
+                playing: true,
+                muted: true,
+                pip_active: false,
+                pip_supported: true,
+                title: "Sessiz Arka Plan Klibi".to_string(),
+            },
+            true,
+            now,
+        );
+        reg.apply_event(
+            MediaIpcEvent {
+                tab_id: 3,
+                doc_id: "d_audio1".to_string(),
+                media_id: "m_3".to_string(),
+                seq: 1,
+                event: MediaEventKind::Update,
+                kind: MediaKind::Audio,
+                playing: true,
+                muted: false,
+                pip_active: false,
+                pip_supported: false,
+                title: "Canlı Podcast Yayını".to_string(),
+            },
+            true,
+            now,
+        );
+
+        let snap = reg.build_snapshot(
+            Some(1),
+            Some(media_controls::media_action_failure_message_tr(
+                "toggle-pip",
+                "user-activation",
+            )),
+            |id| {
+                Some(MediaTabMeta {
+                    title: format!("Sekme {id}"),
+                    host: match id {
+                        1 => "video.local".to_string(),
+                        2 => "clips.example".to_string(),
+                        _ => "radyo.example".to_string(),
+                    },
+                    incognito: id == 3,
+                    tab_muted: false,
+                })
+            },
+        );
+        let empty_snap = MediaPanelSnapshot::default();
+        let panel_layout = media_controls::media_panel_layout(&snap, 0.0);
+        let empty_layout = media_controls::media_panel_layout(&empty_snap, 0.0);
+
+        for (theme_name, palette) in [("light", ThemePalette::light()), ("dark", ThemePalette::dark())] {
+            let mut panel_pm = Pixmap::new(
+                panel_layout.width.ceil() as u32,
+                panel_layout.height.ceil() as u32,
+            )
+            .unwrap();
+            media_controls::draw_media_panel(
+                &mut panel_pm,
+                &snap,
+                0.0,
+                Some(MediaTarget::Pip(1)),
+                Some(MediaTarget::PlayPause(0)),
+                1.0,
+                &palette,
+                &mut None,
+            );
+            assert!(panel_pm.pixels().iter().any(|p| p.alpha() > 0));
+            if let Some(ref dir) = out_dir {
+                panel_pm
+                    .save_png(dir.join(format!("media-panel-multi-{theme_name}.png")))
+                    .expect("save panel png");
+            }
+
+            let w = 1024.0_f32;
+            let chrome = ChromeSnapshot {
+                title: "1080p60 Örnek Belgesel".to_string(),
+                url: "https://video.local/watch".to_string(),
+                url_bar_text: String::new(),
+                url_bar_focused: false,
+                url_selection: None,
+                url_cursor_char: 0,
+                can_back: true,
+                can_forward: false,
+                loading: false,
+                zoom_percent: DEFAULT_ZOOM_PERCENT,
+                bookmarked: true,
+                tabs: Vec::new(),
+                active_tab_index: 0,
+                incognito: false,
+                user_display_name: "Kutay".to_string(),
+                user_avatar_color: 0x4285F4,
+                user_signed_in: true,
+                vault_state: crate::vault_locker::VaultLockState::Unlocked,
+                bookmarks_bar_open: false,
+                bookmarks: Vec::new(),
+                toolbar_extensions: Vec::new(),
+                is_maximized: false,
+                theme_mode: if palette.is_dark {
+                    crate::theme::ThemeMode::Dark
+                } else {
+                    crate::theme::ThemeMode::Light
+                },
+                vertical_tabs: false,
+                split_view_active: false,
+                active_download_count: 1,
+                has_downloads: true,
+                has_media: true,
+                media_playing_count: 3,
+                media_pip_active: true,
+                toolbar_pins: pins,
+                find_bar_open: false,
+                palette_open: false,
+                quick_panel_kind: Some(QuickPanelKind::Media),
+                menu_open: false,
+                pressed_toolbar_btn: None,
+                focused_toolbar_btn: Some(ChromeHit::Media),
+            };
+            let mut nav_pm = Pixmap::new(w as u32, CHROME_HEIGHT as u32).unwrap();
+            draw_toolbar(
+                &mut nav_pm,
+                w,
+                &chrome,
+                &[],
+                Some(ChromeHit::Media),
+                1.0,
+                w,
+                &palette,
+            );
+            assert!(nav_pm.pixels().iter().any(|p| p.alpha() > 0));
+            if let Some(ref dir) = out_dir {
+                let rect = tiny_skia::IntRect::from_xywh(
+                    0,
+                    TAB_STRIP_HEIGHT as i32,
+                    w as u32,
+                    TOOLBAR_HEIGHT as u32,
+                )
+                .unwrap();
+                nav_pm
+                    .clone_rect(rect)
+                    .unwrap()
+                    .save_png(dir.join(format!("media-navbar-{theme_name}.png")))
+                    .expect("save navbar png");
+            }
+        }
+        let mut empty_pm = Pixmap::new(
+            empty_layout.width.ceil() as u32,
+            empty_layout.height.ceil() as u32,
+        )
+        .unwrap();
+        media_controls::draw_media_panel(
+            &mut empty_pm,
+            &empty_snap,
+            0.0,
+            None,
+            Some(MediaTarget::Close),
+            1.0,
+            &ThemePalette::light(),
+            &mut None,
+        );
+        assert!(empty_pm.pixels().iter().any(|p| p.alpha() > 0));
+        if let Some(ref dir) = out_dir {
+            empty_pm
+                .save_png(dir.join("media-panel-empty-light.png"))
+                .expect("save empty png");
+        }
+    }
+
+    #[test]
     fn shortcut_forwarder_script_tracks_dynamic_media_and_page_lifecycle() {
         let script = shortcut_forwarder_script();
         assert!(script.contains("addEventListener('playing'"));
@@ -16436,8 +17668,8 @@ mod tests {
         assert!(script.contains("__oxiSetDomAudioEnabled"));
         assert!(script.contains("if (!domAudioEnabled)"));
         assert!(script.contains("if (!domAudioEnabled || !lastAudible) return;"));
-        assert!(script.contains("setInterval(syncMediaAudio, 1500)"));
-        assert!(script.contains("clearInterval(audioCheckTimer)"));
+        assert!(!script.contains("setInterval(syncMediaAudio"));
+        assert!(script.contains("mediaObserver.disconnect()"));
     }
 
     #[test]
@@ -16933,6 +18165,9 @@ mod tests {
             split_view_active: false,
             active_download_count: 0,
             has_downloads: false,
+            has_media: false,
+            media_playing_count: 0,
+            media_pip_active: false,
             toolbar_pins: ToolbarPins::default(),
             find_bar_open: false,
             palette_open: false,
@@ -17202,6 +18437,9 @@ mod tests {
             split_view_active: false,
             active_download_count: 0,
             has_downloads: false,
+            has_media: false,
+            media_playing_count: 0,
+            media_pip_active: false,
             toolbar_pins: ToolbarPins::default(),
             find_bar_open: false,
             palette_open: false,

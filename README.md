@@ -37,6 +37,12 @@ OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünü
 - **Sayfa İçi Bulma (Find Bar):** `Ctrl/Cmd + F` ile hızlı arama, eşleşme vurgulama ve geçiş.
 - **Zoom & Gezinme:** Chrome uyumlu yakınlaştırma seviyeleri (%25 – %500) ve tam Geri / İleri / Yenile desteği.
 
+### Video ve medya kontrolleri
+
+Bir sayfada video veya ses oynatırken araç çubuğundaki medya simgesini seçin ya da `Ctrl+Shift+M` tuşlarına basın. Her oynatıcı ayrı bir satırda görünür. İlgili satırdan oynatmayı duraklatıp sürdürebilir, sesi açıp kapatabilir veya **Sekmeye dön** ile kaynağa gidebilirsiniz. Ok tuşlarıyla bir düğme seçin, Enter ile çalıştırın ve Esc ile paneli kapatın.
+
+Desteklenen videolarda **PiP** videoyu ayrı bir pencerede gösterir. **PiP kapat** ile sayfaya dönebilirsiniz. Site veya WebView kullanıcı etkileşimi istiyorsa videonun kendi PiP düğmesini kullanın. Panel HTTP ve HTTPS sayfalarının ana belgesindeki HTML video ve ses öğelerini izler. Başka bir çerçeveye gömülü oynatıcılar ve yalnızca Web Audio kullanan uygulamalar listelenmeyebilir.
+
 ### 🔐 Güvenlik & Gizlilik
 - **OxiVault (Yerel Şifre Kasası):** `PBKDF2-HMAC-SHA256` (120.000 iterasyon, 128-bit rastgele tuz) ile türetilen Master Unlock Key (MUK), `AES-256-GCM` ile sarılmış 256-bit Vault Key (VK) ve `about:vault` yönetim arayüzü.
 - **Çift Katmanlı Parola Koruması:** `AES-256-GCM` (96-bit rastgele nonce + `origin:username` AAD), Windows'ta `DPAPI` (`dpapi:v1:`), Unix sistemlerde `0600` izinli yerel anahtar koruması ve `zeroize` ile bellek temizliği.
@@ -214,6 +220,7 @@ GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerin
 | `Ctrl/Cmd + B` | Yer imleri sayfası |
 | `Ctrl/Cmd + Y` | Geçmiş sayfası |
 | `Ctrl/Cmd + J` | İndirilenler sayfası |
+| `Ctrl/Cmd + Shift + M` | Medya kontrollerini aç veya kapat |
 | `Ctrl/Cmd + ,` | Ayarlar sayfası |
 | `Ctrl/Cmd + Shift + P` | Şifreler sayfası |
 | `Ctrl/Cmd + Shift + S` | Sync sayfası |

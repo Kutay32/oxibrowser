@@ -242,6 +242,7 @@ pub enum NavControl {
     SearchAction,
     Bookmark,
     QuickAccess(QuickAction),
+    Media,
     Extension(usize),
     Vault,
     Profile,
@@ -262,6 +263,7 @@ pub struct ToolbarLayout {
     pub search_action: Option<NavRect>,
     pub bookmark: Option<NavRect>,
     pub quick_actions: Vec<(QuickAction, NavRect)>,
+    pub media: Option<NavRect>,
     pub overflow_actions: Vec<QuickAction>,
     pub extensions: Vec<NavRect>,
     pub visible_ext_count: usize,
@@ -279,6 +281,17 @@ impl ToolbarLayout {
         toolbar_y: f32,
         ext_count: usize,
         pins: ToolbarPins,
+    ) -> Self {
+        Self::compute_with_media(logical_width, toolbar_y, ext_count, pins, false)
+    }
+
+    /// Etkin medya oynatması/PiP varken 32x32 medya kontrol düğmesini çakışmasız yerleştirir.
+    pub fn compute_with_media(
+        logical_width: f32,
+        toolbar_y: f32,
+        ext_count: usize,
+        pins: ToolbarPins,
+        has_media: bool,
     ) -> Self {
         let w = if logical_width.is_finite() {
             logical_width.max(0.0)
@@ -363,12 +376,30 @@ impl ToolbarLayout {
                 .unwrap_or(usize::MAX)
         });
 
-        let quick_span = if quick_count == 0 {
+        // Medya etkinse uzantılardan önce ve dar pencerede de yer ayır (klavye yedeği: Ctrl+Shift+M).
+        let show_media = if has_media {
+            let extra = if quick_count == 0 {
+                BTN_SIZE + GROUP_GAP
+            } else {
+                BTN_SLOT
+            };
+            if remaining >= extra {
+                remaining -= extra;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let quick_item_count = quick_count + usize::from(show_media);
+        let quick_span = if quick_item_count == 0 {
             0.0
         } else {
-            quick_count as f32 * BTN_SLOT - BTN_GAP
+            quick_item_count as f32 * BTN_SLOT - BTN_GAP
         };
-        let quick_reserved = if quick_count == 0 {
+        let quick_reserved = if quick_item_count == 0 {
             0.0
         } else {
             quick_span + GROUP_GAP
@@ -398,7 +429,7 @@ impl ToolbarLayout {
             extensions.push(NavRect::new(x, btn_y, BTN_SIZE, BTN_SIZE));
         }
 
-        // Hızlı erişim grubu adres çubuğunun hemen sağında (uzantıların solunda) yer alır.
+        // Hızlı erişim grubu + etkin medya düğmesi adres çubuğunun hemen sağında yer alır.
         let quick_right = right_anchor - ext_reserved;
         let quick_left = quick_right - quick_span;
         let mut quick_actions = Vec::with_capacity(quick_count);
@@ -409,6 +440,10 @@ impl ToolbarLayout {
                 qx += BTN_SLOT;
             }
         }
+        let media = show_media.then(|| {
+            let rect = NavRect::new(qx, btn_y, BTN_SIZE, BTN_SIZE);
+            rect
+        });
 
         let url_right = (right_anchor - ext_reserved - quick_reserved).max(url_x);
         let url_w = (url_right - url_x).max(0.0);
@@ -430,9 +465,9 @@ impl ToolbarLayout {
             None
         };
 
-        let divider_after_url = (quick_count > 0)
+        let divider_after_url = (quick_item_count > 0)
             .then_some(url_right + GROUP_GAP * 0.5);
-        let divider_before_right = (quick_count > 0 || visible_ext_count > 0)
+        let divider_before_right = (quick_item_count > 0 || visible_ext_count > 0)
             .then_some(vault.x - GROUP_GAP * 0.5);
 
         Self {
@@ -447,6 +482,7 @@ impl ToolbarLayout {
             search_action,
             bookmark,
             quick_actions,
+            media,
             overflow_actions,
             extensions,
             visible_ext_count,
@@ -489,6 +525,9 @@ impl ToolbarLayout {
                 return Some(NavControl::QuickAccess(action));
             }
         }
+        if self.media.is_some_and(|r| r.contains(mx, my)) {
+            return Some(NavControl::Media);
+        }
         for (idx, rect) in self.extensions.iter().enumerate() {
             if rect.contains(mx, my) {
                 return Some(NavControl::Extension(idx));
@@ -522,6 +561,7 @@ impl ToolbarLayout {
                 .iter()
                 .find(|(a, _)| *a == action)
                 .map(|(_, r)| *r),
+            NavControl::Media => self.media,
             NavControl::Extension(idx) => self.extensions.get(idx).copied(),
             NavControl::Vault => Some(self.vault),
             NavControl::Profile => Some(self.profile),
@@ -571,6 +611,9 @@ impl ToolbarLayout {
         }
         for &(action, _) in &self.quick_actions {
             order.push(NavControl::QuickAccess(action));
+        }
+        if self.media.is_some() {
+            order.push(NavControl::Media);
         }
         for idx in 0..self.visible_ext_count {
             order.push(NavControl::Extension(idx));
@@ -626,6 +669,7 @@ impl ToolbarLayout {
             NavControl::SearchAction => "Ara veya git · Enter".to_string(),
             NavControl::Bookmark => "Yer imlerine ekle · Ctrl+D".to_string(),
             NavControl::QuickAccess(action) => action.tooltip_tr(active_downloads),
+            NavControl::Media => "Medya kontrolleri · Ctrl+Shift+M".to_string(),
             NavControl::Extension(idx) => format!("Uzantı {}", idx + 1),
             NavControl::Vault => "OxiVault Şifre Kasası".to_string(),
             NavControl::Profile => "Hesap ve profil".to_string(),
@@ -656,6 +700,7 @@ impl ToolbarLayout {
             NavControl::SearchAction => "Enter",
             NavControl::Bookmark => "Ctrl+D",
             NavControl::QuickAccess(action) => action.shortcut(),
+            NavControl::Media => "Ctrl+Shift+M",
             NavControl::Extension(_) => "",
             NavControl::Vault => "",
             NavControl::Profile => "",
@@ -751,6 +796,9 @@ mod tests {
         }
         for &(action, r) in &layout.quick_actions {
             rects.push((NavControl::QuickAccess(action), r));
+        }
+        if let Some(r) = layout.media {
+            rects.push((NavControl::Media, r));
         }
         for (idx, &r) in layout.extensions.iter().enumerate() {
             rects.push((NavControl::Extension(idx), r));
@@ -955,5 +1003,34 @@ mod tests {
 
         let narrow = ToolbarLayout::compute(800.0, 40.0, 0, ToolbarPins::default());
         assert!(narrow.tooltip_for(NavControl::Menu, 0, false).contains("1 ek araç"));
+    }
+
+    #[test]
+    fn media_button_fits_without_overlaps_and_keeps_32px_targets() {
+        let pins = ToolbarPins::default();
+        for w in [800.0_f32, 1024.0, 1366.0] {
+            for ext in [0usize, 8] {
+                let layout = ToolbarLayout::compute_with_media(w, 40.0, ext, pins, true);
+                let media_rect = layout.media.expect("media button must fit");
+                assert!((media_rect.w - 32.0).abs() < 0.01 && (media_rect.h - 32.0).abs() < 0.01);
+                assert_eq!(
+                    layout.hit_test(media_rect.x + 16.0, media_rect.y + 16.0),
+                    Some(NavControl::Media)
+                );
+                assert!(layout.url_bar.w >= MIN_URL_WIDTH);
+                assert!(layout.focus_order(true, true).contains(&NavControl::Media));
+                let rects = all_rects(&layout);
+                for i in 0..rects.len() {
+                    for j in (i + 1)..rects.len() {
+                        assert!(!rects[i].1.overlaps(rects[j].1), "overlap w={w} ext={ext}");
+                    }
+                }
+            }
+        }
+        let hidden = ToolbarLayout::compute_with_media(1024.0, 40.0, 8, pins, false);
+        assert!(hidden.media.is_none());
+        assert_eq!(hidden, ToolbarLayout::compute(1024.0, 40.0, 8, pins));
+        let narrow = ToolbarLayout::compute_with_media(480.0, 40.0, 0, pins, true);
+        assert!(narrow.media.is_some(), "media button stays visible on narrow windows when space allows");
     }
 }
