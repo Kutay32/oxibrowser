@@ -1,0 +1,393 @@
+<style>
+.bm-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.bm-toolbar input[type="search"] { flex: 1 1 240px; min-width: 180px; padding: 7px 11px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13.5px; background: #ffffff; color: #0f172a; }
+.bm-toolbar select { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; background: #ffffff; color: #0f172a; }
+.bm-banner { padding: 10px 14px; border-radius: 8px; font-size: 13.5px; margin-bottom: 12px; border: 1px solid #cbd5e1; background: #ffffff; color: #1e293b; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.bm-banner-ok { background: #f0fdf4; border-color: #86efac; color: #166534; }
+.bm-banner-err { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
+.bm-preview { background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; color: #78350f; font-size: 13.5px; }
+.bm-preview ul { background: #ffffff; border-color: #fde68a; margin: 10px 0; max-height: 180px; overflow-y: auto; }
+.bm-preview li { padding: 6px 10px; font-size: 12.5px; }
+.bm-form-card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+.bm-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-bottom: 8px; }
+.bm-fields label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: #334155; }
+.bm-fields input { padding: 6px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; color: #0f172a; background: #ffffff; }
+.bm-row { display: flex; flex-direction: column; gap: 4px; }
+.bm-row-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.bm-row-main { min-width: 0; flex: 1 1 260px; }
+.bm-folder-chip { display: inline-block; padding: 1px 8px; margin-left: 6px; border-radius: 999px; font-size: 11.5px; font-weight: 600; background: #e2e8f0; color: #334155; vertical-align: middle; }
+.bm-btn { cursor: pointer; border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; border-radius: 6px; padding: 5px 10px; font-size: 12.5px; font-weight: 600; font-family: inherit; }
+.bm-btn:hover { background: #e2e8f0; }
+.bm-btn-primary { border-color: #0f766e; background: #0f766e; color: #ffffff; }
+.bm-btn-primary:hover { background: #115e59; }
+.bm-btn-danger { border-color: #fecaca; background: #ffffff; color: #991b1b; }
+.bm-btn-danger:hover { background: #fef2f2; border-color: #ef4444; }
+.bm-btn:focus-visible, .bm-toolbar input:focus-visible, .bm-toolbar select:focus-visible, .bm-fields input:focus-visible { outline: 2px solid #0f766e; outline-offset: 2px; }
+.bm-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.bm-meta-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12.5px; color: #64748b; }
+.bm-more-wrap { text-align: center; margin-top: 12px; }
+[hidden] { display: none !important; }
+</style>
+<script>
+(() => {
+  const PAGE_STEP = 100;
+  const root = document.getElementById('bm-app');
+  if (!root) return;
+  const rev = Number(root.dataset.rev || '0');
+  const dataEl = document.getElementById('bm-data');
+  let rawItems = [];
+  if (dataEl && dataEl.textContent) {
+    try { rawItems = JSON.parse(dataEl.textContent); } catch (_) { rawItems = []; }
+  }
+
+  const fold = (s) => {
+    let out = '';
+    const src = String(s || '');
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === 'İ' || ch === 'I' || ch === 'ı') {
+        out += 'i';
+      } else if (ch === 'Ç' || ch === 'ç') {
+        out += 'ç';
+      } else if (ch === 'Ğ' || ch === 'ğ') {
+        out += 'ğ';
+      } else if (ch === 'Ö' || ch === 'ö') {
+        out += 'ö';
+      } else if (ch === 'Ş' || ch === 'ş') {
+        out += 'ş';
+      } else if (ch === 'Ü' || ch === 'ü') {
+        out += 'ü';
+      } else {
+        out += ch.toLowerCase();
+      }
+    }
+    return out.replace(/\u0307/g, '');
+  };
+
+  const isSafeHref = (url) => {
+    const s = String(url || '').trim().toLowerCase();
+    return s.startsWith('http://') || s.startsWith('https://') || s.startsWith('about:');
+  };
+
+  const items = rawItems.map((b) => ({
+    id: String(b.id),
+    title: String(b.title || ''),
+    url: String(b.url || ''),
+    folder: String(b.folder || ''),
+    folded: fold((b.title || '') + '\0' + (b.url || '') + '\0' + (b.folder || '')),
+  }));
+
+  const searchEl = document.getElementById('bm-search');
+  const folderEl = document.getElementById('bm-folder-filter');
+  const listEl = document.querySelector('main > ul');
+  const countEl = document.getElementById('bm-count');
+  const emptyEl = document.getElementById('bm-empty');
+  const moreBtn = document.getElementById('bm-more-btn');
+  const addToggleBtn = document.getElementById('bm-add-toggle');
+  const addCard = document.getElementById('bm-add-card');
+  const addForm = document.getElementById('bm-add-form');
+  const addCancelBtn = document.getElementById('bm-add-cancel');
+  const undoBtn = document.getElementById('bm-undo-btn');
+  const exportBtn = document.getElementById('bm-export-btn');
+  const importBtn = document.getElementById('bm-import-btn');
+  const confirmImportBtn = document.getElementById('bm-import-confirm');
+  const cancelImportBtn = document.getElementById('bm-import-cancel');
+  const statusEl = document.getElementById('bm-live-status');
+
+  if (listEl && moreBtn) listEl.after(moreBtn.parentElement);
+  let matched = items;
+  let visibleLimit = PAGE_STEP;
+  let editingId = null;
+
+  function send(payload) {
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify({ kind: 'bookmark-action', payload }));
+    }
+  }
+
+  function makeBtn(label, cls, ariaLabel, onClick) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = cls;
+    b.textContent = label;
+    if (ariaLabel) b.setAttribute('aria-label', ariaLabel);
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function buildRow(bm) {
+    const li = document.createElement('li');
+    li.dataset.bmId = String(bm.id);
+    li.className = 'bm-row';
+
+    if (editingId === bm.id) {
+      const form = document.createElement('form');
+      form.className = 'bm-form-card';
+      form.style.margin = '0';
+
+      const fields = document.createElement('div');
+      fields.className = 'bm-fields';
+
+      const titleLabel = document.createElement('label');
+      titleLabel.textContent = 'Başlık';
+      const titleInput = document.createElement('input');
+      titleInput.type = 'text';
+      titleInput.value = bm.title;
+      titleInput.maxLength = 200;
+      titleInput.required = true;
+      titleLabel.appendChild(titleInput);
+
+      const urlLabel = document.createElement('label');
+      urlLabel.textContent = 'Adres (http/https)';
+      const urlInput = document.createElement('input');
+      urlInput.type = 'url';
+      urlInput.value = bm.url;
+      urlInput.maxLength = 2048;
+      urlInput.required = true;
+      urlLabel.appendChild(urlInput);
+
+      const folderLabel = document.createElement('label');
+      folderLabel.textContent = 'Klasör (tek seviye)';
+      const folderInput = document.createElement('input');
+      folderInput.type = 'text';
+      folderInput.value = bm.folder;
+      folderInput.maxLength = 120;
+      folderInput.placeholder = 'Klasörsüz';
+      folderInput.setAttribute('list', 'bm-folders-datalist');
+      folderLabel.appendChild(folderInput);
+
+      fields.appendChild(titleLabel);
+      fields.appendChild(urlLabel);
+      fields.appendChild(folderLabel);
+
+      const actions = document.createElement('div');
+      actions.className = 'bm-actions';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'submit';
+      saveBtn.className = 'bm-btn bm-btn-primary';
+      saveBtn.textContent = 'Kaydet';
+      const cancelBtn = makeBtn('İptal', 'bm-btn', 'Düzenlemeyi iptal et', () => {
+        editingId = null;
+        renderList();
+      });
+      actions.appendChild(saveBtn);
+      actions.appendChild(cancelBtn);
+
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        send({
+          action: 'edit',
+          rev,
+          id: bm.id,
+          title: titleInput.value,
+          url: urlInput.value,
+          folder: folderInput.value,
+        });
+      });
+      form.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          editingId = null;
+          renderList();
+        }
+      });
+
+      form.appendChild(fields);
+      form.appendChild(actions);
+      li.appendChild(form);
+      queueMicrotask(() => titleInput.focus());
+      return li;
+    }
+
+    const top = document.createElement('div');
+    top.className = 'bm-row-top';
+
+    const main = document.createElement('div');
+    main.className = 'bm-row-main';
+    if (isSafeHref(bm.url)) {
+      const a = document.createElement('a');
+      a.href = bm.url;
+      a.textContent = bm.title || bm.url;
+      main.appendChild(a);
+    } else {
+      const span = document.createElement('strong');
+      span.textContent = bm.title || bm.url;
+      main.appendChild(span);
+    }
+    if (bm.folder) {
+      const chip = document.createElement('span');
+      chip.className = 'bm-folder-chip';
+      chip.textContent = bm.folder;
+      main.appendChild(chip);
+    }
+    const urlSmall = document.createElement('small');
+    urlSmall.textContent = bm.url;
+    main.appendChild(urlSmall);
+
+    const actions = document.createElement('div');
+    actions.className = 'bm-actions';
+    actions.appendChild(
+      makeBtn('Düzenle', 'bm-btn', (bm.title || bm.url) + ' düzenle', () => {
+        editingId = bm.id;
+        renderList();
+      })
+    );
+    actions.appendChild(
+      makeBtn('Sil', 'bm-btn bm-btn-danger', (bm.title || bm.url) + ' sil', () => {
+        send({ action: 'delete', rev, id: bm.id });
+      })
+    );
+
+    top.appendChild(main);
+    top.appendChild(actions);
+    li.appendChild(top);
+    return li;
+  }
+
+  function renderList() {
+    if (!listEl) return;
+    const frag = document.createDocumentFragment();
+    const sliceEnd = Math.min(matched.length, visibleLimit);
+    for (let i = 0; i < sliceEnd; i++) {
+      frag.appendChild(buildRow(matched[i]));
+    }
+    listEl.textContent = '';
+    listEl.appendChild(frag);
+    if (countEl) {
+      countEl.textContent = matched.length === items.length
+        ? items.length + ' yer imi'
+        : matched.length + ' / ' + items.length + ' yer imi';
+    }
+    if (emptyEl) {
+      emptyEl.hidden = matched.length > 0;
+    }
+    if (moreBtn) {
+      const remaining = matched.length - sliceEnd;
+      moreBtn.hidden = remaining <= 0;
+      if (remaining > 0) {
+        moreBtn.textContent = 'Daha fazla göster (' + remaining + ' kaldı)';
+      }
+    }
+  }
+
+  function applyFilter() {
+    const q = fold(searchEl ? searchEl.value.trim() : '');
+    const selectedFolder = folderEl ? folderEl.value : '__ALL__';
+    const next = [];
+    for (let i = 0; i < items.length; i++) {
+      const bm = items[i];
+      if (folderEl && folderEl.selectedIndex > 0 && bm.folder !== selectedFolder) {
+        continue;
+      }
+      if (q && !bm.folded.includes(q)) {
+        continue;
+      }
+      next.push(bm);
+    }
+    matched = next;
+    visibleLimit = PAGE_STEP;
+    renderList();
+    if (statusEl) {
+      statusEl.textContent = matched.length + ' sonuç listelendi';
+    }
+  }
+
+  if (searchEl) searchEl.addEventListener('input', applyFilter);
+  if (folderEl) folderEl.addEventListener('change', applyFilter);
+  if (moreBtn) {
+    moreBtn.addEventListener('click', () => {
+      visibleLimit += PAGE_STEP;
+      renderList();
+    });
+  }
+  if (addToggleBtn && addCard) {
+    addToggleBtn.addEventListener('click', () => {
+      addCard.hidden = !addCard.hidden;
+      if (!addCard.hidden) {
+        const inp = document.getElementById('bm-new-title');
+        if (inp) inp.focus();
+      }
+    });
+  }
+  if (addCancelBtn && addCard) {
+    addCancelBtn.addEventListener('click', () => {
+      addCard.hidden = true;
+    });
+  }
+  if (addForm) {
+    addForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const title = document.getElementById('bm-new-title');
+      const url = document.getElementById('bm-new-url');
+      const folder = document.getElementById('bm-new-folder');
+      send({
+        action: 'add',
+        rev,
+        title: title ? title.value : '',
+        url: url ? url.value : '',
+        folder: folder ? folder.value : '',
+      });
+    });
+  }
+  if (undoBtn) {
+    undoBtn.addEventListener('click', () => {
+      send({ action: 'undo', rev });
+    });
+  }
+  if (exportBtn) {
+    exportBtn.addEventListener('click', () => {
+      send({ action: 'export-html', rev });
+    });
+  }
+  if (importBtn) {
+    importBtn.addEventListener('click', () => {
+      send({ action: 'import-html-pick', rev });
+    });
+  }
+  if (confirmImportBtn) {
+    confirmImportBtn.addEventListener('click', () => {
+      send({ action: 'import-html-confirm', rev });
+    });
+  }
+  if (cancelImportBtn) {
+    cancelImportBtn.addEventListener('click', () => {
+      send({ action: 'import-html-cancel', rev });
+    });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+    const inField = tag === 'input' || tag === 'textarea' || tag === 'select';
+    if (!inField && (e.key === '/' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k'))) {
+      if (searchEl) {
+        e.preventDefault();
+        searchEl.focus();
+        searchEl.select();
+      }
+      return;
+    }
+    if (!inField && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      if (undoBtn && !undoBtn.hidden && !undoBtn.disabled) {
+        e.preventDefault();
+        send({ action: 'undo', rev });
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (editingId !== null) {
+        editingId = null;
+        renderList();
+      } else if (addCard && !addCard.hidden) {
+        addCard.hidden = true;
+      } else if (searchEl && searchEl.value) {
+        searchEl.value = '';
+        applyFilter();
+      }
+    }
+  });
+
+  if (items.length > 0) {
+    renderList();
+  }
+})();
+</script>

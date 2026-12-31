@@ -93,11 +93,13 @@ fn search_samples(dir: &FixtureDir) {
         .collect();
     browser.profile.data.bookmarks = (0..2_000)
         .map(|i| Bookmark {
+            id: (i as u64) + 1,
             title: format!(
                 "{} {i:04}",
                 ["Portal", "İstanbul", "Σίσυφος", "Reference"][i % 4]
             ),
             url: format!("https://bookmarks.example/{i:04}"),
+            folder: String::new(),
             created_at: 1_700_000_000 + i as u64,
         })
         .collect();
@@ -152,8 +154,10 @@ fn import_samples(dir: &FixtureDir) {
         json!({"roots": {"bookmark_bar": {"type": "folder", "children": children}}}).to_string();
     let existing: Vec<_> = (0..EXISTING_BOOKMARKS)
         .map(|i| Bookmark {
+            id: (i as u64) + 1,
             title: format!("Existing {i}"),
             url: url(i),
+            folder: String::new(),
             created_at: 123,
         })
         .collect();
@@ -371,4 +375,58 @@ fn history_rollover(paired: bool) {
         }
     }
     attach(None);
+}
+
+/// Faz 50: 2.000 yer imi filtreleme süresini sekme aramasından ayrı ölçer.
+#[test]
+#[ignore = "local phase 50 bookmark manager filter timing (separate from tab search)"]
+fn benchmark_bookmark_filter_2000() {
+    use crate::bookmarks_html::BookmarkFilterIndex;
+
+    let bookmarks: Vec<Bookmark> = (0..2_000)
+        .map(|i| Bookmark {
+            id: (i as u64) + 1,
+            title: format!(
+                "{} {i:04}",
+                ["Portal", "İstanbul", "Şifre Kasa", "Σίσυφος", "Reference"][i % 5]
+            ),
+            url: format!("https://bookmarks.example/{i:04}"),
+            folder: ["", "İş", "Gezi", "Güvenlik", "Araştırma"][i % 5].to_string(),
+            created_at: 1_700_000_000 + i as u64,
+        })
+        .collect();
+
+    let build_start = Instant::now();
+    let index = BookmarkFilterIndex::build(&bookmarks);
+    let build_us = build_start.elapsed().as_micros();
+
+    let bm_queries: [(&str, Option<&str>); 6] = [
+        ("portal", None),
+        ("istanbul", Some("Gezi")),
+        ("şifre", Some("Güvenlik")),
+        ("Σίσυφος", None),
+        ("099", None),
+        ("qq-no-match", None),
+    ];
+
+    let mut samples_ns = Vec::with_capacity(120);
+    for sample in 0..120 {
+        let (query, folder) = bm_queries[sample % bm_queries.len()];
+        let start = Instant::now();
+        let hits = index.filter(query, folder);
+        let elapsed_ns = start.elapsed().as_nanos();
+        if query == "qq-no-match" {
+            assert!(hits.is_empty());
+        } else {
+            assert!(!hits.is_empty());
+        }
+        samples_ns.push(elapsed_ns);
+    }
+    samples_ns.sort_unstable();
+    let p95_ns = samples_ns[(samples_ns.len() * 95) / 100];
+    println!("bookmark_filter_2000,build_us={build_us},p95_ns={p95_ns}");
+    assert!(
+        p95_ns <= 5_000_000,
+        "2.000 yer imi filtre p95 5 ms hedefini aştı: {p95_ns} ns"
+    );
 }

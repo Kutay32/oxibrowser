@@ -76,9 +76,54 @@ pub struct TabSwitchResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bookmark {
+    #[serde(default, skip_serializing_if = "crate::bookmarks_html::is_zero_u64")]
+    pub id: u64,
     pub title: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
     pub created_at: u64,
+}
+
+// DOM identifiers are strings to avoid losing precision above 2^53.
+fn deserialize_bookmark_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    use serde::de::Error;
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) => s.parse().map(Some).map_err(D::Error::custom),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| D::Error::custom("Geçersiz yer imi kimliği")),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BookmarkActionPayload {
+    pub action: String,
+    #[serde(default)]
+    pub rev: Option<u64>,
+    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_bookmark_id")]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookmarkUndoEntry {
+    Deleted { index: usize, bookmark: Bookmark },
+    Updated { id: u64, previous: Bookmark },
+    Added { id: u64 },
+}
+
+pub struct BookmarkImportPreview {
+    pub tab_id: u32,
+    pub items: Vec<crate::bookmarks_html::ParsedNetscapeBookmark>,
+    pub skipped_unsafe: usize,
+    pub skipped_duplicate: usize,
+    pub flattened_folders: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1175,6 +1220,7 @@ pub struct ProfileStore {
     pub data: ProfileData,
     pub vault: VaultCipher,
     store_id: u64,
+    migration_blocked: bool,
     bg_writer: Arc<OnceLock<ProfileWriterState>>,
 }
 
@@ -1185,6 +1231,7 @@ impl Clone for ProfileStore {
             data: self.data.clone(),
             vault: self.vault.clone(),
             store_id: next_profile_store_id(),
+            migration_blocked: self.migration_blocked,
             bg_writer: Arc::clone(&self.bg_writer),
         }
     }
@@ -1229,8 +1276,9 @@ impl ProfileStore {
     }
 
     pub fn load_from_path(path: PathBuf) -> Self {
-        let data = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<ProfileData>(&text) {
+        let raw_text = std::fs::read_to_string(&path).ok();
+        let data = match raw_text.as_deref() {
+            Some(text) => match serde_json::from_str::<ProfileData>(text) {
                 Ok(data) => data,
                 Err(_) => {
                     let backup = path.with_extension(format!("json.bad-{}", now_secs()));
@@ -1238,7 +1286,7 @@ impl ProfileStore {
                     ProfileData::default()
                 }
             },
-            Err(_) => ProfileData::default(),
+            None => ProfileData::default(),
         };
         let vault = VaultCipher::load_or_create_for_profile(&path).unwrap_or_else(|err| {
             log::warn!("Kasa anahtarı yüklenemedi, geçici bellek anahtarı kullanılıyor: {err}");
@@ -1251,20 +1299,58 @@ impl ProfileStore {
             data,
             vault,
             store_id: next_profile_store_id(),
+            migration_blocked: false,
             bg_writer: Arc::default(),
         };
         // Eski düz metin parolaları otomatik olarak AES-256-GCM biçimine yükselt.
-        let mut migrated = false;
+        let mut migrated_passwords = false;
         for cred in &mut store.data.passwords {
             if !VaultCipher::is_encrypted(&cred.password) {
                 let aad = VaultCipher::credential_aad(&cred.origin, &cred.username);
                 if let Ok(enc) = store.vault.encrypt(&cred.password, &aad) {
                     cred.password = enc;
-                    migrated = true;
+                    migrated_passwords = true;
                 }
             }
         }
-        if migrated {
+        // Eski profillerdeki yer imlerine kalıcı benzersiz kimlik ata (klasör varsayılan boş).
+        // Göç öncesi ham dosya bir kez yedeklenir; yedek yazılamazsa disk dosyası ezilmez.
+        let migrated_bookmarks =
+            crate::bookmarks_html::ensure_bookmark_ids(&mut store.data.bookmarks);
+        let mut can_save_migrated_bookmarks = !migrated_bookmarks;
+        if migrated_bookmarks {
+            if let Some(orig_text) = raw_text.as_deref() {
+                let mut backup_os = store.path.as_os_str().to_os_string();
+                backup_os.push(".pre-phase50.bak");
+                let backup_path = PathBuf::from(backup_os);
+                if backup_path.is_file() {
+                    can_save_migrated_bookmarks = true;
+                } else {
+                    // Never duplicate legacy plaintext passwords in a migration file.
+                    let backup = if store.data.passwords.is_empty() {
+                        Ok(orig_text.as_bytes().to_vec())
+                    } else {
+                        serde_json::from_str::<serde_json::Value>(orig_text).and_then(|mut data| {
+                            data["passwords"] = serde_json::Value::Array(Vec::new());
+                            serde_json::to_vec(&data)
+                        }).map_err(|e| e.to_string())
+                    };
+                    match backup.and_then(|bytes| crypto::write_file_atomic(&backup_path, &bytes, true).map_err(|e| e.to_string())) {
+                        Ok(()) => {
+                            can_save_migrated_bookmarks = true;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "Yer imi göç öncesi yedeği oluşturulamadı ({}): {err}",
+                                backup_path.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        store.migration_blocked = !can_save_migrated_bookmarks;
+        if !store.migration_blocked && (migrated_passwords || migrated_bookmarks) {
             let _ = store.save();
         }
         store
@@ -1278,6 +1364,9 @@ impl ProfileStore {
     }
 
     fn queue_save(&self) -> Result<(), String> {
+        if self.migration_blocked {
+            return Err("Göç yedeği oluşturulamadı. Profil korunuyor.".into());
+        }
         let state = self.writer_state();
         let snapshot = state
             .cache
@@ -1296,6 +1385,7 @@ impl ProfileStore {
         cookies_rev: u64,
         last_history_append: Option<(u64, usize)>,
     ) {
+        if self.migration_blocked { return; }
         let state = self.writer_state();
         let snapshot = state
             .cache
@@ -1315,6 +1405,9 @@ impl ProfileStore {
     }
 
     fn save_title_deferred(&self, tab_id: u32, title: &str) -> Result<(), String> {
+        if self.migration_blocked {
+            return Err("Göç yedeği oluşturulamadı. Profil korunuyor.".into());
+        }
         let state = self.writer_state();
         let snapshot = state
             .cache
@@ -1589,6 +1682,9 @@ pub struct Browser {
     pub vault_locker: crate::vault_locker::VaultLocker,
     pub vault_ui_feedback: Option<(bool, String)>,
     pub import_ui_feedback: Option<(bool, String)>,
+    pub bookmark_ui_feedback: Option<(bool, String)>,
+    pub last_bookmark_undo: Option<BookmarkUndoEntry>,
+    pub bookmark_import_preview: Option<BookmarkImportPreview>,
     pub vault_search_query: String,
     pub vault_generated_password: String,
     pub shield: crate::shield::PrivacyShield,
@@ -1713,6 +1809,9 @@ impl Browser {
             vault_locker,
             vault_ui_feedback: None,
             import_ui_feedback: None,
+            bookmark_ui_feedback: None,
+            last_bookmark_undo: None,
+            bookmark_import_preview: None,
             vault_search_query: String::new(),
             vault_generated_password: String::new(),
             shield,
@@ -2813,6 +2912,11 @@ impl Browser {
         }) {
             self.sync_preview = None;
         }
+        if self.bookmark_import_preview.as_ref().is_some_and(|preview| {
+            Some(preview.tab_id) == self.active_tab_id() && url != "about:bookmarks"
+        }) {
+            self.bookmark_import_preview = None;
+        }
         if let Some(target) = self.handle_about_action(&url) {
             return target;
         }
@@ -3598,13 +3702,17 @@ impl Browser {
             self.profile.data.bookmarks.remove(index);
             false
         } else {
+            let id = crate::bookmarks_html::next_bookmark_id(&self.profile.data.bookmarks);
             self.profile.data.bookmarks.push(Bookmark {
+                id,
                 title: tab.title.clone(),
                 url: tab.url.clone(),
+                folder: String::new(),
                 created_at: now_secs(),
             });
             true
         };
+        self.last_bookmark_undo = None;
         self.bump_bookmarks_rev();
         self.status_message = match self.profile.queue_save() {
             Ok(()) => {
@@ -5342,9 +5450,33 @@ impl Browser {
         source: &ProfileData,
         plan: LibraryMergePlan,
     ) {
+        let mut used_ids: std::collections::HashSet<u64> = target
+            .bookmarks
+            .iter()
+            .map(|b| b.id)
+            .filter(|&id| id > 0)
+            .collect();
+        let mut next_id = target
+            .bookmarks
+            .iter()
+            .map(|b| b.id)
+            .filter(|&id| id > 0 && id < u64::MAX)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         target.bookmarks.reserve(plan.bookmark_indices.len());
         for idx in plan.bookmark_indices {
-            target.bookmarks.push(source.bookmarks[idx].clone());
+            let mut bm = source.bookmarks[idx].clone();
+            bm.folder = crate::bookmarks_html::normalize_bookmark_folder(&bm.folder);
+            if bm.id == 0 || !used_ids.insert(bm.id) {
+                while next_id == 0 || used_ids.contains(&next_id) {
+                    next_id = next_id.checked_add(1).unwrap_or(1);
+                }
+                bm.id = next_id;
+                used_ids.insert(next_id);
+                next_id = next_id.checked_add(1).unwrap_or(1);
+            }
+            target.bookmarks.push(bm);
         }
         match plan.history {
             HistoryMergePlan::Append(indices) => {
@@ -5449,6 +5581,7 @@ impl Browser {
         let hist_len_changed = self.profile.data.history.len() != staged.data.history.len();
         self.profile.data = std::mem::take(&mut staged.data);
         if bookmarks_added > 0 || bm_len_changed {
+            self.last_bookmark_undo = None;
             self.bump_bookmarks_rev();
         }
         if history_added > 0 || history_evicted > 0 || hist_len_changed {
@@ -5548,56 +5681,418 @@ impl Browser {
     }
 
     pub fn import_bookmarks_from_chrome_html(&mut self, html_text: &str) -> usize {
-        let dom = html::parse_html_simple(html_text);
-        let mut collected = Vec::new();
-        for anchor in dom.elements_by_tag("a") {
-            if let Some(el) = anchor.as_element() {
-                if let Some(href) = el.get_attr("href") {
-                    if href.starts_with("http://") || href.starts_with("https://") {
-                        let title = anchor.text_content().trim().to_string();
-                        let title = if title.is_empty() {
-                            href.to_string()
-                        } else {
-                            title
-                        };
-                        collected.push((title, href.to_string()));
-                    }
-                }
-            }
-        }
-        self.add_imported_bookmarks(collected)
+        let parsed = crate::bookmarks_html::parse_netscape_bookmarks_html(html_text, now_secs());
+        let items: Vec<(String, String, String, u64)> = parsed
+            .items
+            .into_iter()
+            .map(|it| (it.title, it.url, it.folder, it.created_at))
+            .collect();
+        self.add_imported_bookmarks_with_folders_and_stats(items).0
     }
 
-    fn add_imported_bookmarks(&mut self, items: Vec<(String, String)>) -> usize {
-        self.add_imported_bookmarks_with_stats(items).0
+    pub fn preview_bookmarks_html_import(
+        &mut self,
+        tab_id: u32,
+        html_text: &str,
+    ) -> Result<String, String> {
+        let parsed = crate::bookmarks_html::parse_netscape_bookmarks_html(html_text, now_secs());
+        let seen: std::collections::HashSet<&str> = self
+            .profile
+            .data
+            .bookmarks
+            .iter()
+            .map(|b| b.url.as_str())
+            .collect();
+        let mut accepted = Vec::new();
+        let mut seen_new: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut skipped_duplicate = 0usize;
+        for item in parsed.items {
+            if seen.contains(item.url.as_str()) || !seen_new.insert(item.url.clone()) {
+                skipped_duplicate += 1;
+                continue;
+            }
+            accepted.push(item);
+        }
+        let add_count = accepted.len();
+        let msg = if add_count == 0 {
+            format!(
+                "İçe aktarılacak yeni HTTP(S) yer imi bulunamadı ({} tekrar, {} güvensiz/desteklenmeyen adres atlandı).",
+                skipped_duplicate, parsed.skipped_unsafe
+            )
+        } else {
+            format!(
+                "Önizleme hazır: {add_count} yeni yer imi eklenecek ({} tekrar, {} güvensiz adres atlandı).",
+                skipped_duplicate, parsed.skipped_unsafe
+            )
+        };
+        self.bookmark_import_preview = Some(BookmarkImportPreview {
+            tab_id,
+            items: accepted,
+            skipped_unsafe: parsed.skipped_unsafe,
+            skipped_duplicate,
+            flattened_folders: parsed.flattened_folders,
+        });
+        self.bookmark_ui_feedback = Some((true, msg.clone()));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    pub fn cancel_bookmarks_html_import(&mut self) -> String {
+        self.bookmark_import_preview = None;
+        let msg = "HTML içe aktarma iptal edildi.".to_string();
+        self.bookmark_ui_feedback = Some((true, msg.clone()));
+        self.status_message = msg.clone();
+        msg
+    }
+
+    pub fn confirm_bookmarks_html_import(
+        &mut self,
+        tab_id: u32,
+        expected_rev: Option<u64>,
+    ) -> Result<String, String> {
+        if expected_rev != Some(self.bookmarks_rev) {
+            let err = "Yer imi listesi değişti; lütfen sayfayı yenileyip tekrar deneyin.".to_string();
+            self.bookmark_ui_feedback = Some((false, err.clone()));
+            self.status_message = err.clone();
+            return Err(err);
+        }
+        let Some(preview) = self.bookmark_import_preview.take() else {
+            let err = "Önce bir HTML yer imi dosyası seçip önizleyin.".to_string();
+            self.bookmark_ui_feedback = Some((false, err.clone()));
+            self.status_message = err.clone();
+            return Err(err);
+        };
+        if preview.tab_id != tab_id {
+            self.bookmark_import_preview = Some(preview);
+            let err = "İçe aktarma önizlemesi başka bir sekmeye ait.".to_string();
+            self.bookmark_ui_feedback = Some((false, err.clone()));
+            self.status_message = err.clone();
+            return Err(err);
+        }
+        let prev_len = self.profile.data.bookmarks.len();
+        let existing_urls: std::collections::HashSet<String> = self
+            .profile
+            .data
+            .bookmarks
+            .iter()
+            .map(|b| b.url.clone())
+            .collect();
+        let mut used_ids: std::collections::HashSet<u64> = self
+            .profile
+            .data
+            .bookmarks
+            .iter()
+            .map(|b| b.id)
+            .filter(|&id| id > 0)
+            .collect();
+        let mut next_id = crate::bookmarks_html::next_bookmark_id(&self.profile.data.bookmarks);
+        let mut added = 0usize;
+        let mut skipped_dup = preview.skipped_duplicate;
+        let mut seen_new = std::collections::HashSet::new();
+        for item in &preview.items {
+            if !crate::chrome_import::is_safe_http_url(&item.url)
+                || existing_urls.contains(&item.url)
+                || !seen_new.insert(item.url.clone())
+            {
+                skipped_dup += 1;
+                continue;
+            }
+            while next_id == 0 || used_ids.contains(&next_id) {
+                next_id = next_id.checked_add(1).unwrap_or(1);
+            }
+            let id = next_id;
+            used_ids.insert(id);
+            next_id = next_id.checked_add(1).unwrap_or(1);
+            self.profile.data.bookmarks.push(Bookmark {
+                id,
+                title: crate::bookmarks_html::normalize_bookmark_title(&item.title, &item.url),
+                url: item.url.clone(),
+                folder: crate::bookmarks_html::normalize_bookmark_folder(&item.folder),
+                created_at: item.created_at,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            if let Err(err) = self.profile.save() {
+                self.profile.data.bookmarks.truncate(prev_len);
+                let msg = format!("Yer imleri kaydedilemedi: {err}");
+                self.bookmark_ui_feedback = Some((false, msg.clone()));
+                self.status_message = msg.clone();
+                return Err(msg);
+            }
+            self.last_bookmark_undo = None;
+            self.bump_bookmarks_rev();
+        }
+        let msg = format!(
+            "{added} yer imi içe aktarıldı ({skipped_dup} tekrar, {} güvensiz adres atlandı).",
+            preview.skipped_unsafe
+        );
+        self.bookmark_ui_feedback = Some((true, msg.clone()));
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    pub fn export_bookmarks_netscape_html(&self) -> (String, usize) {
+        crate::bookmarks_html::export_bookmarks_netscape_html(&self.profile.data.bookmarks)
+    }
+
+    pub fn handle_bookmark_action(
+        &mut self,
+        payload: &BookmarkActionPayload,
+    ) -> Result<String, String> {
+        let result = match payload.action.as_str() {
+            "add" => self.bm_add_action(payload),
+            "edit" => self.bm_edit_action(payload),
+            "delete" => self.bm_delete_action(payload),
+            "undo" => self.bm_undo_action(payload),
+            _ => Err("Bilinmeyen yer imi işlemi.".to_string()),
+        };
+        match &result {
+            Ok(msg) => {
+                self.bookmark_ui_feedback = Some((true, msg.clone()));
+                self.status_message = msg.clone();
+            }
+            Err(err) => {
+                self.bookmark_ui_feedback = Some((false, err.clone()));
+                self.status_message = err.clone();
+            }
+        }
+        result
+    }
+
+    fn verify_bookmark_rev(&self, expected_rev: Option<u64>) -> Result<(), String> {
+        if expected_rev == Some(self.bookmarks_rev) {
+            Ok(())
+        } else {
+            Err("Yer imi listesi değişti; lütfen sayfayı yenileyip tekrar deneyin.".to_string())
+        }
+    }
+
+    fn bm_add_action(&mut self, payload: &BookmarkActionPayload) -> Result<String, String> {
+        self.verify_bookmark_rev(payload.rev)?;
+        let url_raw = payload.url.as_deref().unwrap_or("").trim();
+        if url_raw.len() > crate::chrome_import::MAX_URL_CHARS
+            || !crate::chrome_import::is_safe_http_url(url_raw)
+        {
+            return Err("Yalnızca geçerli http:// veya https:// adresleri eklenebilir.".to_string());
+        }
+        if self.profile.data.bookmarks.iter().any(|b| b.url == url_raw) {
+            return Err("Bu adres zaten yer imlerinizde kayıtlı.".to_string());
+        }
+        let title = crate::bookmarks_html::normalize_bookmark_title(
+            payload.title.as_deref().unwrap_or(""),
+            url_raw,
+        );
+        let folder = crate::bookmarks_html::normalize_bookmark_folder(
+            payload.folder.as_deref().unwrap_or(""),
+        );
+        let id = crate::bookmarks_html::next_bookmark_id(&self.profile.data.bookmarks);
+        self.profile.data.bookmarks.push(Bookmark {
+            id,
+            title,
+            url: url_raw.to_string(),
+            folder,
+            created_at: now_secs(),
+        });
+        if let Err(err) = self.profile.save() {
+            self.profile.data.bookmarks.pop();
+            return Err(format!("Yer imi kaydedilemedi: {err}"));
+        }
+        self.last_bookmark_undo = Some(BookmarkUndoEntry::Added { id });
+        self.bump_bookmarks_rev();
+        Ok("Yer imi eklendi.".to_string())
+    }
+
+    fn bm_edit_action(&mut self, payload: &BookmarkActionPayload) -> Result<String, String> {
+        self.verify_bookmark_rev(payload.rev)?;
+        let Some(id) = payload.id.filter(|&v| v > 0) else {
+            return Err("Geçersiz yer imi kimliği.".to_string());
+        };
+        let Some(idx) = self.profile.data.bookmarks.iter().position(|b| b.id == id) else {
+            return Err("Yer imi bulunamadı; liste değişmiş olabilir.".to_string());
+        };
+        let url_raw = payload.url.as_deref().unwrap_or("").trim();
+        if url_raw.len() > crate::chrome_import::MAX_URL_CHARS
+            || !crate::chrome_import::is_safe_http_url(url_raw)
+        {
+            return Err("Yalnızca geçerli http:// veya https:// adresleri kaydedilebilir.".to_string());
+        }
+        if self
+            .profile
+            .data
+            .bookmarks
+            .iter()
+            .any(|b| b.id != id && b.url == url_raw)
+        {
+            return Err("Bu adres zaten başka bir yer iminde kayıtlı.".to_string());
+        }
+        let title = crate::bookmarks_html::normalize_bookmark_title(
+            payload.title.as_deref().unwrap_or(""),
+            url_raw,
+        );
+        let folder = crate::bookmarks_html::normalize_bookmark_folder(
+            payload.folder.as_deref().unwrap_or(""),
+        );
+        let previous = self.profile.data.bookmarks[idx].clone();
+        self.profile.data.bookmarks[idx].title = title;
+        self.profile.data.bookmarks[idx].url = url_raw.to_string();
+        self.profile.data.bookmarks[idx].folder = folder;
+        if let Err(err) = self.profile.save() {
+            self.profile.data.bookmarks[idx] = previous;
+            return Err(format!("Yer imi güncellenemedi: {err}"));
+        }
+        self.last_bookmark_undo = Some(BookmarkUndoEntry::Updated { id, previous });
+        self.bump_bookmarks_rev();
+        Ok("Yer imi güncellendi.".to_string())
+    }
+
+    fn bm_delete_action(&mut self, payload: &BookmarkActionPayload) -> Result<String, String> {
+        self.verify_bookmark_rev(payload.rev)?;
+        let Some(id) = payload.id.filter(|&v| v > 0) else {
+            return Err("Geçersiz yer imi kimliği.".to_string());
+        };
+        let Some(index) = self.profile.data.bookmarks.iter().position(|b| b.id == id) else {
+            return Err("Yer imi bulunamadı; liste değişmiş olabilir.".to_string());
+        };
+        let removed = self.profile.data.bookmarks.remove(index);
+        if let Err(err) = self.profile.save() {
+            self.profile.data.bookmarks.insert(index, removed);
+            return Err(format!("Yer imi silinemedi: {err}"));
+        }
+        self.last_bookmark_undo = Some(BookmarkUndoEntry::Deleted {
+            index,
+            bookmark: removed,
+        });
+        self.bump_bookmarks_rev();
+        Ok("Yer imi silindi. Geri alabilirsiniz.".to_string())
+    }
+
+    fn bm_undo_action(&mut self, payload: &BookmarkActionPayload) -> Result<String, String> {
+        self.verify_bookmark_rev(payload.rev)?;
+        let Some(entry) = self.last_bookmark_undo.take() else {
+            return Err("Geri alınacak işlem yok.".to_string());
+        };
+        match entry.clone() {
+            BookmarkUndoEntry::Deleted { index, mut bookmark } => {
+                if self
+                    .profile
+                    .data
+                    .bookmarks
+                    .iter()
+                    .any(|b| b.url == bookmark.url)
+                {
+                    return Err("Aynı adres yeniden eklendiği için silme geri alınamadı.".to_string());
+                }
+                if bookmark.id == 0
+                    || self.profile.data.bookmarks.iter().any(|b| b.id == bookmark.id)
+                {
+                    bookmark.id =
+                        crate::bookmarks_html::next_bookmark_id(&self.profile.data.bookmarks);
+                }
+                let insert_at = index.min(self.profile.data.bookmarks.len());
+                self.profile.data.bookmarks.insert(insert_at, bookmark);
+                if let Err(err) = self.profile.save() {
+                    self.profile.data.bookmarks.remove(insert_at);
+                    self.last_bookmark_undo = Some(entry);
+                    return Err(format!("Geri alma kaydedilemedi: {err}"));
+                }
+                self.bump_bookmarks_rev();
+                Ok("Silinen yer imi geri yüklendi.".to_string())
+            }
+            BookmarkUndoEntry::Updated { id, previous } => {
+                let Some(idx) = self.profile.data.bookmarks.iter().position(|b| b.id == id) else {
+                    return Err("Düzenlenen yer imi artık bulunamadığı için geri alınamadı.".to_string());
+                };
+                if self
+                    .profile
+                    .data
+                    .bookmarks
+                    .iter()
+                    .any(|b| b.id != id && b.url == previous.url)
+                {
+                    return Err("Önceki adres başka bir kayıtta olduğu için geri alınamadı.".to_string());
+                }
+                let current = std::mem::replace(&mut self.profile.data.bookmarks[idx], previous);
+                if let Err(err) = self.profile.save() {
+                    self.profile.data.bookmarks[idx] = current;
+                    self.last_bookmark_undo = Some(entry);
+                    return Err(format!("Geri alma kaydedilemedi: {err}"));
+                }
+                self.bump_bookmarks_rev();
+                Ok("Son düzenleme geri alındı.".to_string())
+            }
+            BookmarkUndoEntry::Added { id } => {
+                let Some(idx) = self.profile.data.bookmarks.iter().position(|b| b.id == id) else {
+                    return Err("Eklenen yer imi artık bulunamadığı için geri alınamadı.".to_string());
+                };
+                let removed = self.profile.data.bookmarks.remove(idx);
+                if let Err(err) = self.profile.save() {
+                    self.profile.data.bookmarks.insert(idx, removed);
+                    self.last_bookmark_undo = Some(entry);
+                    return Err(format!("Geri alma kaydedilemedi: {err}"));
+                }
+                self.bump_bookmarks_rev();
+                Ok("Son ekleme geri alındı.".to_string())
+            }
+        }
     }
 
     fn add_imported_bookmarks_with_stats(&mut self, items: Vec<(String, String)>) -> (usize, usize) {
+        let ts = now_secs();
+        let with_folders = items
+            .into_iter()
+            .map(|(title, url)| (title, url, String::new(), ts))
+            .collect();
+        self.add_imported_bookmarks_with_folders_and_stats(with_folders)
+    }
+
+    fn add_imported_bookmarks_with_folders_and_stats(
+        &mut self,
+        items: Vec<(String, String, String, u64)>,
+    ) -> (usize, usize) {
         if items.is_empty() {
             return (0, 0);
         }
-        let ts = now_secs();
         // Borrow the original URLs while marking first occurrences. Only then
         // move accepted strings into the profile, without cloning or reordering.
         let existing = &self.profile.data.bookmarks;
         let mut seen = std::collections::HashSet::with_capacity(existing.len() + items.len());
         seen.extend(existing.iter().map(|b| b.url.as_str()));
         let initial = seen.len();
-        let keep: Vec<_> = items.iter().map(|(_, url)| seen.insert(url.as_str())).collect();
+        let keep: Vec<_> = items.iter().map(|(_, url, _, _)| seen.insert(url.as_str())).collect();
         let added = seen.len() - initial;
         let skipped = items.len() - added;
         drop(seen);
         if added > 0 {
+            let mut used_ids: std::collections::HashSet<u64> = self
+                .profile
+                .data
+                .bookmarks
+                .iter()
+                .map(|b| b.id)
+                .filter(|&id| id > 0)
+                .collect();
+            let mut next_id =
+                crate::bookmarks_html::next_bookmark_id(&self.profile.data.bookmarks);
             self.profile.data.bookmarks.reserve(added);
-            for ((title, url), should_add) in items.into_iter().zip(keep) {
+            for ((title, url, folder, ts), should_add) in items.into_iter().zip(keep) {
                 if should_add {
+                    while next_id == 0 || used_ids.contains(&next_id) {
+                        next_id = next_id.checked_add(1).unwrap_or(1);
+                    }
+                    let id = next_id;
+                    used_ids.insert(id);
+                    next_id = next_id.checked_add(1).unwrap_or(1);
                     self.profile.data.bookmarks.push(Bookmark {
+                        id,
                         title,
                         url,
+                        folder: crate::bookmarks_html::normalize_bookmark_folder(&folder),
                         created_at: ts,
                     });
                 }
             }
+            self.last_bookmark_undo = None;
             self.bump_bookmarks_rev();
             self.save_ordinary_profile_change();
         }
@@ -6882,19 +7377,201 @@ document.addEventListener('click', function (e) {
         )
     }
 
+    fn escape_json_for_html_script(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            match ch {
+                '<' => out.push_str("\\u003c"),
+                '>' => out.push_str("\\u003e"),
+                '&' => out.push_str("\\u0026"),
+                '\'' => out.push_str("\\u0027"),
+                '\u{2028}' => out.push_str("\\u2028"),
+                '\u{2029}' => out.push_str("\\u2029"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
     fn bookmarks_html(&self) -> String {
-        let mut items = String::new();
-        for bookmark in self.profile.data.bookmarks.iter().rev() {
-            items.push_str(&format!(
-                r#"<li><a href="{url}">{title}</a><small>{url}</small></li>"#,
-                title = Self::escape_html(&bookmark.title),
-                url = Self::escape_html(&bookmark.url)
+        let mut folders: Vec<String> = Vec::new();
+        let mut seen_folders: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for bm in &self.profile.data.bookmarks {
+            let f = bm.folder.trim();
+            if !f.is_empty() && seen_folders.insert(f) {
+                folders.push(f.to_string());
+            }
+        }
+        folders.sort_by(|a, b| {
+            crate::bookmarks_html::fold_turkish_search(a)
+                .cmp(&crate::bookmarks_html::fold_turkish_search(b))
+        });
+
+        let mut folder_options = String::from(
+            r#"<option value="__ALL__">Tüm klasörler</option><option value="">Klasörsüz</option>"#,
+        );
+        let mut datalist_options = String::new();
+        for f in &folders {
+            let ef = Self::escape_html(f);
+            folder_options.push_str(&format!(r#"<option value="{ef}">{ef}</option>"#));
+            datalist_options.push_str(&format!(r#"<option value="{ef}"></option>"#));
+        }
+
+        let feedback_html = match &self.bookmark_ui_feedback {
+            Some((true, msg)) => format!(
+                r#"<div class="bm-banner bm-banner-ok" role="status">{}</div>"#,
+                Self::escape_html(msg)
+            ),
+            Some((false, msg)) => format!(
+                r#"<div class="bm-banner bm-banner-err" role="alert">{}</div>"#,
+                Self::escape_html(msg)
+            ),
+            None => String::new(),
+        };
+
+        let preview_html = if let Some(preview) = self.bookmark_import_preview.as_ref().filter(|p| Some(p.tab_id) == self.active_tab_id()) {
+            let mut flatten_list = String::new();
+            if !preview.flattened_folders.is_empty() {
+                flatten_list.push_str("<p style=\"margin:8px 0 4px 0;color:#78350f;\"><strong>İç içe klasörler tek seviyeye düzleştirilecek:</strong></p><ul>");
+                for (orig, flat) in preview.flattened_folders.iter().take(50) {
+                    flatten_list.push_str(&format!(
+                        "<li>{} &rarr; <strong>{}</strong></li>",
+                        Self::escape_html(orig),
+                        Self::escape_html(flat)
+                    ));
+                }
+                if preview.flattened_folders.len() > 50 {
+                    flatten_list.push_str(&format!(
+                        "<li>... ve {} klasör yolu daha</li>",
+                        preview.flattened_folders.len() - 50
+                    ));
+                }
+                flatten_list.push_str("</ul>");
+            }
+            let confirm_disabled = if preview.items.is_empty() {
+                " disabled"
+            } else {
+                ""
+            };
+            format!(
+                r#"<section class="bm-preview" aria-label="HTML içe aktarma önizlemesi">
+                    <strong>HTML içe aktarma önizlemesi:</strong> {add} eklenecek, {dup} tekrar atlandı, {unsafe_n} güvensiz/desteklenmeyen adres atlandı.
+                    {flatten_list}
+                    <div class="bm-actions" style="margin-top:8px;">
+                        <button type="button" id="bm-import-confirm" class="bm-btn bm-btn-primary"{confirm_disabled}>İçe aktarmayı onayla</button>
+                        <button type="button" id="bm-import-cancel" class="bm-btn">İptal</button>
+                    </div>
+                </section>"#,
+                add = preview.items.len(),
+                dup = preview.skipped_duplicate,
+                unsafe_n = preview.skipped_unsafe,
+            )
+        } else {
+            String::new()
+        };
+
+        let undo_hidden = if self.last_bookmark_undo.is_some() {
+            ""
+        } else {
+            " hidden"
+        };
+
+        #[derive(Serialize)]
+        struct BmRowJson<'a> {
+            id: String,
+            title: &'a str,
+            url: &'a str,
+            folder: &'a str,
+        }
+        let rows_json: Vec<BmRowJson<'_>> = self
+            .profile
+            .data
+            .bookmarks
+            .iter()
+            .rev()
+            .map(|b| BmRowJson {
+                id: b.id.to_string(),
+                title: &b.title,
+                url: &b.url,
+                folder: b.folder.trim(),
+            })
+            .collect();
+        let serialized_rows = serde_json::to_string(&rows_json).unwrap_or_else(|_| "[]".to_string());
+        let safe_json = Self::escape_json_for_html_script(&serialized_rows);
+
+        let mut initial_items = String::new();
+        for bookmark in self.profile.data.bookmarks.iter().rev().take(100) {
+            let esc_title = Self::escape_html(&bookmark.title);
+            let esc_url = Self::escape_html(&bookmark.url);
+            let folder_chip = if bookmark.folder.trim().is_empty() {
+                String::new()
+            } else {
+                format!(
+                    r#"<span class="bm-folder-chip">{}</span>"#,
+                    Self::escape_html(bookmark.folder.trim())
+                )
+            };
+            let title_node = if crate::chrome_menu::is_safe_bookmark_url(&bookmark.url) {
+                format!(r#"<a href="{esc_url}">{esc_title}</a>"#)
+            } else {
+                format!(r#"<strong>{esc_title}</strong>"#)
+            };
+            initial_items.push_str(&format!(
+                r#"<li class="bm-row" data-bm-id="{id}"><div class="bm-row-top"><div class="bm-row-main">{title_node}{folder_chip}<small>{esc_url}</small></div></div></li>"#,
+                id = bookmark.id,
             ));
         }
-        if items.is_empty() {
-            items.push_str("<li>Henüz yer imi yok.</li>");
-        }
-        self.list_page_html("Yer İmleri", "Kaydedilen sayfalar", &items)
+
+        let total = self.profile.data.bookmarks.len();
+        let empty_hidden = if total == 0 { "" } else { " hidden" };
+        let controls = format!(
+            r#"<div id="bm-app" data-rev="{rev}">
+                {feedback_html}
+                {preview_html}
+                <div class="bm-toolbar">
+                    <input id="bm-search" type="search" aria-label="Yer imlerinde ara" placeholder="Başlık, adres veya klasörde ara (/)">
+                    <select id="bm-folder-filter" aria-label="Klasöre göre filtrele">{folder_options}</select>
+                    <button type="button" id="bm-add-toggle" class="bm-btn bm-btn-primary">Yeni yer imi</button>
+                    <button type="button" id="bm-undo-btn" class="bm-btn"{undo_hidden} aria-label="Son işlemi geri al">Geri al</button>
+                    <button type="button" id="bm-import-btn" class="bm-btn">HTML içe aktar</button>
+                    <button type="button" id="bm-export-btn" class="bm-btn">HTML dışa aktar</button>
+                </div>
+                <datalist id="bm-folders-datalist">{datalist_options}</datalist>
+                <section id="bm-add-card" class="bm-form-card" hidden aria-label="Yeni yer imi ekle">
+                    <form id="bm-add-form">
+                        <div class="bm-fields">
+                            <label>Başlık<input id="bm-new-title" type="text" maxlength="200" required placeholder="Örnek Site"></label>
+                            <label>Adres (http/https)<input id="bm-new-url" type="url" maxlength="2048" required placeholder="https://ornek.com"></label>
+                            <label>Klasör (tek seviye)<input id="bm-new-folder" type="text" maxlength="120" list="bm-folders-datalist" placeholder="Klasörsüz"></label>
+                        </div>
+                        <div class="bm-actions">
+                            <button type="submit" id="bm-add-submit" class="bm-btn bm-btn-primary">Ekle</button>
+                            <button type="button" id="bm-add-cancel" class="bm-btn">İptal</button>
+                        </div>
+                    </form>
+                </section>
+                <div class="bm-meta-row">
+                    <span id="bm-count">{total} yer imi</span>
+                    <span>Kısayollar: / ara · Ctrl+Z geri al · Esc iptal</span>
+                </div>
+                <p id="bm-live-status" class="bm-meta-row" role="status" aria-live="polite" style="margin:0 0 6px 0;"></p>
+                <p id="bm-empty"{empty_hidden} role="status">Gösterilecek yer imi yok.</p>
+            </div>"#,
+            rev = self.bookmarks_rev,
+        );
+        let extra_script = format!(
+            r#"<div class="bm-more-wrap"><button type="button" id="bm-more-btn" class="bm-btn" hidden>Daha fazla göster</button></div>
+            <script id="bm-data" type="application/json">{safe_json}</script>
+            {ui_asset}"#,
+            ui_asset = include_str!("browser/bookmarks_ui.html")
+        );
+        self.list_page_html_with_extra(
+            "Yer İmleri",
+            "Kaydedilen sayfaları arayın, düzenleyin, tek seviyeli klasörlere taşıyın ve HTML olarak aktarın.",
+            &controls,
+            &initial_items,
+            &extra_script,
+        )
     }
 
     fn settings_html(&self) -> String {
@@ -8798,14 +9475,17 @@ mod tests {
             path: g.path.clone(),
             data: ProfileData {
                 bookmarks: vec![Bookmark {
+                    id: 1,
                     title: "Example".to_string(),
                     url: "https://example.com".to_string(),
+                    folder: String::new(),
                     created_at: 1,
                 }],
                 ..ProfileData::default()
             },
             vault: VaultCipher::load_or_create_for_profile(&g.path).unwrap(),
             store_id: next_profile_store_id(),
+            migration_blocked: false,
             bg_writer: Arc::default(),
         };
         store.save().unwrap();
@@ -8831,8 +9511,10 @@ mod tests {
         let expected_pretty = {
             let mut store = ProfileStore::load_from_path(g.path.clone());
             store.data.bookmarks.push(Bookmark {
+                id: 1,
                 title: "Rust".to_string(),
                 url: "https://www.rust-lang.org".to_string(),
+                folder: String::new(),
                 created_at: 42,
             });
             let expected = serde_json::to_string_pretty(&store.data).unwrap();
@@ -8864,8 +9546,10 @@ mod tests {
             tab.history_pos = 9;
         }
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Rust".to_string(),
             url: "https://www.rust-lang.org".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         browser.profile.data.history.push(HistoryEntry {
@@ -8953,8 +9637,10 @@ mod tests {
 
         // Acil kayıt hemen ardından başlık A->B->A salınımı yapsa bile acil veri kaybolmaz.
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Acil".to_string(),
             url: "https://urgent.example".to_string(),
+            folder: String::new(),
             created_at: 7,
         });
         browser.profile.save_background();
@@ -9005,8 +9691,10 @@ mod tests {
 
         // Genel mutable alan değişikliği açık persist_session çağrısında yansıtılmalı.
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Doğrudan".into(),
             url: "https://direct.example".into(),
+            folder: String::new(),
             created_at: 9,
         });
         browser.persist_session();
@@ -9712,8 +10400,10 @@ mod tests {
         let mut source = g.browser();
         source.profile.data.settings.sync_snapshot_path = Some(sync_path.clone());
         source.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Example".to_string(),
             url: "https://example.com".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         source.save_password_for_url("https://example.com/login", "user", "NeverExportMe");
@@ -9790,8 +10480,10 @@ mod tests {
 
         // Mevcut yer imi kaydedilmemişken yalnız tekrar içe aktarma noop olmalı.
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Mevcut İlk".to_string(),
             url: "https://example.com/Doc".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         assert_eq!(
@@ -10858,8 +11550,10 @@ mod tests {
 
         // Yerel veri ekle (çıkış sonrası korunmalı)
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Rust".to_string(),
             url: "https://www.rust-lang.org".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         browser.profile.data.history.push(HistoryEntry {
@@ -11791,8 +12485,10 @@ mod tests {
         // 9) Sync snapshot uygulama (apply_snapshot)
         let mut snapshot = ProfileData::default();
         snapshot.bookmarks.push(Bookmark {
+            id: 1,
             title: "Yedek Yer İmi".to_string(),
             url: "https://sync-bm.example/".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         snapshot.history.push(HistoryEntry {
@@ -11831,8 +12527,10 @@ mod tests {
         let tab_id = browser.new_tab("https://active.example/");
         browser.profile.data.bookmarks = (0..50)
             .map(|i| Bookmark {
+                id: i + 1,
                 title: format!("Yer İmi {i}"),
                 url: format!("https://bm-{i}.example/"),
+                folder: String::new(),
                 created_at: 1,
             })
             .collect();
@@ -11938,8 +12636,10 @@ mod tests {
         let tab_id = browser.new_tab("https://fast.example/");
         browser.profile.data.bookmarks = (0..200)
             .map(|i| Bookmark {
+                id: (i as u64) + 1,
                 title: format!("BM {i}"),
                 url: format!("https://bm-{i}.example/"),
+                folder: String::new(),
                 created_at: i as u64,
             })
             .collect();
@@ -12046,8 +12746,10 @@ mod tests {
 
         // Doğrudan pub data eklemesi (uzunluk değişimi) persist_session_ui tarafından hemen görülür.
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Eklenen".to_string(),
             url: "https://bm-added.example/".to_string(),
+            folder: String::new(),
             created_at: 999,
         });
         browser.persist_session_ui();
@@ -12102,8 +12804,10 @@ mod tests {
         let mut browser = g.browser();
         let tab_id = browser.new_tab("https://main.example/");
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Ana Kayıt".to_string(),
             url: "https://main-bm.example/".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         browser.persist_session();
@@ -12115,8 +12819,10 @@ mod tests {
         let mut staged = browser.profile.clone();
         assert_ne!(staged.store_id, browser.profile.store_id);
         staged.data.bookmarks.push(Bookmark {
+            id: 2,
             title: "Zehirli Staged".to_string(),
             url: "https://poison.example/".to_string(),
+            folder: String::new(),
             created_at: 2,
         });
         assert!(staged.save().is_err());
@@ -12136,8 +12842,10 @@ mod tests {
         std::fs::create_dir_all(&g.path).unwrap();
         let mut staged2 = browser.profile.clone();
         staged2.data.bookmarks.push(Bookmark {
+            id: 3,
             title: "Zehirli Staged 2".to_string(),
             url: "https://poison-2.example/".to_string(),
+            folder: String::new(),
             created_at: 3,
         });
         assert!(staged2.save().is_err());
@@ -12174,8 +12882,10 @@ mod tests {
         target_history.reverse();
         browser.profile.data.history = HistoryBuffer::from(target_history);
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Mevcut Yer İmi".to_string(),
             url: "https://existing-bm.example/".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         browser.bump_history_rev();
@@ -12195,23 +12905,31 @@ mod tests {
         // eşit visited_at (1006) sınır kaydı, 5 daha yeni kayıt + aynı URL farklı visited_at (sırasız).
         let mut source = ProfileData::default();
         source.bookmarks.push(Bookmark {
+            id: 1,
             title: "Dup Mevcut".to_string(),
             url: "https://existing-bm.example/".to_string(),
+            folder: String::new(),
             created_at: 2,
         });
         source.bookmarks.push(Bookmark {
+            id: 2,
             title: "Yeni BM".to_string(),
             url: "https://new-bm.example/".to_string(),
+            folder: String::new(),
             created_at: 3,
         });
         source.bookmarks.push(Bookmark {
+            id: 3,
             title: "Dup Yeni BM".to_string(),
             url: "https://new-bm.example/".to_string(),
+            folder: String::new(),
             created_at: 4,
         });
         source.bookmarks.push(Bookmark {
+            id: 4,
             title: "Geçersiz".to_string(),
             url: "javascript:alert(1)".to_string(),
+            folder: String::new(),
             created_at: 5,
         });
         source.history = HistoryBuffer::from(vec![
@@ -12333,8 +13051,8 @@ mod tests {
         // merge_library yardımcısının doğrudan çağrısında da yinelenenler elenir.
         let mut t = ProfileData::default();
         let mut s = ProfileData::default();
-        s.bookmarks.push(Bookmark { title: "A".into(), url: "https://a.example/".into(), created_at: 1 });
-        s.bookmarks.push(Bookmark { title: "A2".into(), url: "https://a.example/".into(), created_at: 2 });
+        s.bookmarks.push(Bookmark { id: 1, title: "A".into(), url: "https://a.example/".into(), folder: String::new(), created_at: 1 });
+        s.bookmarks.push(Bookmark { id: 2, title: "A2".into(), url: "https://a.example/".into(), folder: String::new(), created_at: 2 });
         s.history.push(HistoryEntry { title: "H".into(), url: "https://h.example/".into(), visited_at: 10 });
         s.history.push(HistoryEntry { title: "Hdup".into(), url: "https://h.example/".into(), visited_at: 10 });
         s.history.push(HistoryEntry { title: "Hdiff".into(), url: "https://h.example/".into(), visited_at: 11 });
@@ -12350,8 +13068,10 @@ mod tests {
         assert!(!browser.ui_managed_fast_persist);
         browser.new_tab("https://public.example/");
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Eski".to_string(),
             url: "https://bm.example/".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         browser.persist_session();
@@ -12390,8 +13110,10 @@ mod tests {
         browser.update_tab_title(tab_id, "Eski Ertelenmiş Başlık");
         // Ardından senkron save() hem yeni veri hem güncel başlık yazar; eski ertelenmiş iş ezilmelidir.
         browser.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Senkron BM".to_string(),
             url: "https://sync-bm.example/".to_string(),
+            folder: String::new(),
             created_at: 42,
         });
         browser.tab_mut(tab_id).unwrap().title = "Güncel Senkron Başlık".to_string();
@@ -13136,8 +13858,10 @@ mod tests {
         let large_guard = TempProfileGuard::new("threshold_large_legacy_roundtrip");
         let mut legacy = ProfileData::default();
         legacy.bookmarks.push(Bookmark {
+            id: 1,
             title: "Legacy BM".to_string(),
             url: "https://bm.example/".to_string(),
+            folder: String::new(),
             created_at: 11,
         });
         legacy.history = make_history(HISTORY_CACHE_MIN_ENTRIES);
@@ -13309,5 +14033,260 @@ mod tests {
         assert_eq!(visited_len, 2); // cli + saved1 visited; saved2 is unvisited
         assert_eq!(mru_buf[1], rt1);
         assert_eq!(mru_buf[2], rt2);
+    }
+
+    #[test]
+    fn phase_50_legacy_profile_and_v1_backup_migrate_ids_preserve_backup_and_downgrade() {
+        let guard = TempProfileGuard::new("phase50_legacy_bm");
+        let legacy_json = r#"{
+            "bookmarks": [
+                {"title": "İlk", "url": "https://one.example/", "created_at": 10},
+                {"title": "İkinci", "url": "https://two.example/", "created_at": 20}
+            ]
+        }"#;
+        std::fs::write(&guard.path, legacy_json).unwrap();
+
+        let loaded = ProfileStore::load_from_path(guard.path.clone());
+        assert_eq!(loaded.data.bookmarks.len(), 2);
+        assert!(loaded.data.bookmarks[0].id > 0);
+        assert!(loaded.data.bookmarks[1].id > 0);
+        assert_ne!(loaded.data.bookmarks[0].id, loaded.data.bookmarks[1].id);
+        assert_eq!(loaded.data.bookmarks[0].folder, "");
+        assert_eq!(loaded.data.bookmarks[1].folder, "");
+
+        let mut backup_os = guard.path.as_os_str().to_os_string();
+        backup_os.push(".pre-phase50.bak");
+        let backup_path = PathBuf::from(backup_os);
+        assert_eq!(std::fs::read_to_string(&backup_path).unwrap(), legacy_json);
+
+        // Tekrar yüklemede kimlikler kalıcı olmalı
+        let reloaded = ProfileStore::load_from_path(guard.path.clone());
+        assert_eq!(reloaded.data.bookmarks[0].id, loaded.data.bookmarks[0].id);
+        assert_eq!(reloaded.data.bookmarks[1].id, loaded.data.bookmarks[1].id);
+
+        // Eski sürüm yeni alanları kaybederek yeniden yazarsa tekrar yükleme güvenle kimlik atamalı
+        // ve ilk göç öncesi yedek bozulmamalı.
+        let downgraded_json = r#"{
+            "bookmarks": [
+                {"title": "İlk", "url": "https://one.example/", "created_at": 10},
+                {"title": "Üçüncü", "url": "https://three.example/", "created_at": 30}
+            ]
+        }"#;
+        std::fs::write(&guard.path, downgraded_json).unwrap();
+        let after_downgrade = ProfileStore::load_from_path(guard.path.clone());
+        assert!(after_downgrade.data.bookmarks[0].id > 0);
+        assert!(after_downgrade.data.bookmarks[1].id > 0);
+        assert_ne!(
+            after_downgrade.data.bookmarks[0].id,
+            after_downgrade.data.bookmarks[1].id
+        );
+        assert_eq!(std::fs::read_to_string(&backup_path).unwrap(), legacy_json);
+
+        // v1 SyncSnapshotEnvelope yedeği (id/folder alanları yok) bütünlük doğrulamasından geçip çakışmasız birleşmeli.
+        let v1_data_raw = r#"{"bookmarks":[{"title":"Yedek","url":"https://v1.example/","created_at":40},{"title":"Çakışan","url":"https://one.example/","created_at":10}]}"#;
+        let sha = crypto::sha256_hex(v1_data_raw.as_bytes());
+        let snap_path = guard.dir.join("v1-backup.json");
+        let snap_file = format!(r#"{{"version":1,"exported_at":99,"sha256":"{sha}","data":{v1_data_raw}}}"#);
+        std::fs::write(&snap_path, snap_file).unwrap();
+
+        let mut browser = Browser::with_profile(after_downgrade);
+        browser.profile.data.settings.sync_snapshot_path = Some(snap_path);
+        browser.import_sync_snapshot().unwrap();
+        assert_eq!(browser.profile.data.bookmarks.len(), 3);
+        let ids: std::collections::HashSet<u64> =
+            browser.profile.data.bookmarks.iter().map(|b| b.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.iter().all(|&id| id > 0));
+    }
+
+    #[test]
+    fn phase_50_backup_failure_preserves_old_profile_and_ids_are_lossless() {
+        let guard = TempProfileGuard::new("phase50_guard");
+        let raw = r#"{"bookmarks":[{"title":"A","url":"https://a.example/","created_at":1}]}"#;
+        std::fs::write(&guard.path, raw).unwrap();
+        let bak = PathBuf::from(format!("{}.pre-phase50.bak", guard.path.display()));
+        std::fs::create_dir(&bak).unwrap();
+        let mut store = ProfileStore::load_from_path(guard.path.clone());
+        assert!(store.save().is_err());
+        store.save_session_background(1, 1, 1, None);
+        assert!(store.save_title_deferred(1, "test").is_err());
+        drop(store);
+        assert_eq!(std::fs::read_to_string(&guard.path).unwrap(), raw);
+        let payload: BookmarkActionPayload = serde_json::from_str(
+            r#"{"action":"delete","id":"18446744073709551615"}"#).unwrap();
+        assert_eq!(payload.id, Some(u64::MAX));
+    }
+
+    #[test]
+    fn phase_50_bookmark_crud_dedup_stale_rev_undo_and_save_error_rollback() {
+        let guard = TempProfileGuard::new("phase50_crud");
+        let mut browser = guard.browser();
+        let rev0 = browser.bookmarks_revision();
+
+        // HTTP(S) dışı adres reddedilir.
+        let bad = BookmarkActionPayload {
+            action: "add".to_string(),
+            rev: Some(rev0),
+            id: None,
+            title: Some("İç".to_string()),
+            url: Some("about:settings".to_string()),
+            folder: None,
+        };
+        assert!(browser.handle_bookmark_action(&bad).is_err());
+        assert_eq!(browser.bookmarks_revision(), rev0);
+
+        // Geçerli ekleme
+        let add1 = BookmarkActionPayload {
+            action: "add".to_string(),
+            rev: Some(rev0),
+            id: None,
+            title: Some("Rust".to_string()),
+            url: Some("https://www.rust-lang.org/".to_string()),
+            folder: Some("Geliştirme".to_string()),
+        };
+        assert!(browser.handle_bookmark_action(&add1).is_ok());
+        let rev1 = browser.bookmarks_revision();
+        assert_eq!(rev1, rev0 + 1);
+        let id1 = browser.profile.data.bookmarks[0].id;
+        assert_eq!(browser.profile.data.bookmarks[0].folder, "Geliştirme");
+
+        // Eski sürüm reddedilir
+        let stale = BookmarkActionPayload {
+            action: "delete".to_string(),
+            rev: Some(rev0),
+            id: Some(id1),
+            title: None,
+            url: None,
+            folder: None,
+        };
+        assert!(browser.handle_bookmark_action(&stale).is_err());
+        assert_eq!(browser.profile.data.bookmarks.len(), 1);
+
+        // İkinci yer imi ekle ve aynı URL'ye düzenlemeyi reddet
+        let add2 = BookmarkActionPayload {
+            action: "add".to_string(),
+            rev: Some(rev1),
+            id: None,
+            title: Some("Example".to_string()),
+            url: Some("https://example.org/".to_string()),
+            folder: Some("".to_string()),
+        };
+        assert!(browser.handle_bookmark_action(&add2).is_ok());
+        let rev2 = browser.bookmarks_revision();
+        let id2 = browser.profile.data.bookmarks[1].id;
+
+        let dup_edit = BookmarkActionPayload {
+            action: "edit".to_string(),
+            rev: Some(rev2),
+            id: Some(id2),
+            title: Some("Dup".to_string()),
+            url: Some("https://www.rust-lang.org/".to_string()),
+            folder: Some("".to_string()),
+        };
+        assert!(browser.handle_bookmark_action(&dup_edit).is_err());
+
+        // Başarılı düzenleme + klasöre taşıma
+        let edit_ok = BookmarkActionPayload {
+            action: "edit".to_string(),
+            rev: Some(rev2),
+            id: Some(id2),
+            title: Some("Örnek Güncel".to_string()),
+            url: Some("https://example.org/docs".to_string()),
+            folder: Some("Kaynaklar".to_string()),
+        };
+        assert!(browser.handle_bookmark_action(&edit_ok).is_ok());
+        let rev3 = browser.bookmarks_revision();
+        assert_eq!(browser.profile.data.bookmarks[1].title, "Örnek Güncel");
+        assert_eq!(browser.profile.data.bookmarks[1].folder, "Kaynaklar");
+
+        // Silme ve tek adım geri alma
+        let del = BookmarkActionPayload {
+            action: "delete".to_string(),
+            rev: Some(rev3),
+            id: Some(id1),
+            title: None,
+            url: None,
+            folder: None,
+        };
+        assert!(browser.handle_bookmark_action(&del).is_ok());
+        let rev4 = browser.bookmarks_revision();
+        assert_eq!(browser.profile.data.bookmarks.len(), 1);
+
+        let undo = BookmarkActionPayload {
+            action: "undo".to_string(),
+            rev: Some(rev4),
+            id: None,
+            title: None,
+            url: None,
+            folder: None,
+        };
+        assert!(browser.handle_bookmark_action(&undo).is_ok());
+        assert_eq!(browser.profile.data.bookmarks.len(), 2);
+        assert_eq!(browser.profile.data.bookmarks[0].url, "https://www.rust-lang.org/");
+        assert_eq!(browser.profile.data.bookmarks[0].id, id1);
+
+        // Kaydetme hatasında bellek durumu geri sarılmalı ve revizyon artmamalı.
+        let fail_guard = TempProfileGuard::new("phase50_save_fail");
+        let dir_as_profile = fail_guard.dir.join("profile_is_dir.json");
+        std::fs::create_dir_all(&dir_as_profile).unwrap();
+        let mut fail_browser =
+            Browser::with_profile(ProfileStore::load_from_path(dir_as_profile));
+        let fail_rev = fail_browser.bookmarks_revision();
+        let fail_add = BookmarkActionPayload {
+            action: "add".to_string(),
+            rev: Some(fail_rev),
+            id: None,
+            title: Some("Başarısız".to_string()),
+            url: Some("https://fail.example/".to_string()),
+            folder: None,
+        };
+        assert!(fail_browser.handle_bookmark_action(&fail_add).is_err());
+        assert!(fail_browser.profile.data.bookmarks.is_empty());
+        assert_eq!(fail_browser.bookmarks_revision(), fail_rev);
+    }
+
+    #[test]
+    fn phase_50_bookmark_html_import_preview_flatten_and_roundtrip() {
+        let guard = TempProfileGuard::new("phase50_html_import");
+        let mut browser = guard.browser();
+        let tab_id = browser.new_tab("about:bookmarks");
+
+        let netscape = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+        <DL><p>
+            <DT><H3>İş</H3>
+            <DL><p>
+                <DT><H3>Türkçe ğüşıöç</H3>
+                <DL><p>
+                    <DT><A HREF="https://a.example/?x=1&amp;y=2" ADD_DATE="123">&lt;b&gt;Başlık&lt;/b&gt;</A>
+                </DL><p>
+            </DL><p>
+            <DT><A HREF="about:settings">İç</A>
+            <DT><A HREF="https://a.example/?x=1&amp;y=2">Tekrar</A>
+        </DL><p>"#;
+
+        let msg = browser.preview_bookmarks_html_import(tab_id, netscape).unwrap();
+        assert!(msg.contains("1 yeni yer imi"));
+        let preview_html = browser.bookmarks_html();
+        assert!(preview_html.contains("İş &gt; Türkçe ğüşıöç"));
+        assert!(preview_html.contains("İş / Türkçe ğüşıöç"));
+
+        let rev = browser.bookmarks_revision();
+        assert!(browser.confirm_bookmarks_html_import(tab_id, Some(rev)).is_ok());
+        assert_eq!(browser.profile.data.bookmarks.len(), 1);
+        let bm = &browser.profile.data.bookmarks[0];
+        assert_eq!(bm.title, "<b>Başlık</b>");
+        assert_eq!(bm.url, "https://a.example/?x=1&y=2");
+        assert_eq!(bm.folder, "İş / Türkçe ğüşıöç");
+        assert_eq!(bm.created_at, 123);
+
+        // HTML gidiş dönüş
+        let (exported, skipped) = browser.export_bookmarks_netscape_html();
+        assert_eq!(skipped, 0);
+        let reimported = crate::bookmarks_html::parse_netscape_bookmarks_html(&exported, 0);
+        assert_eq!(reimported.items.len(), 1);
+        assert_eq!(reimported.items[0].title, bm.title);
+        assert_eq!(reimported.items[0].url, bm.url);
+        assert_eq!(reimported.items[0].folder, bm.folder);
+        assert_eq!(reimported.items[0].created_at, bm.created_at);
     }
 }

@@ -2715,12 +2715,12 @@ mod tests {
         browser.tab_mut(t2).unwrap().group_id = Some(gid);
 
         let bookmarks = vec![
-            Bookmark { title: "Şifre Kasa".to_string(), url: "https://sifre.example/Doc".to_string(), created_at: 1 },
-            Bookmark { title: "Çağrı Merkezi".to_string(), url: "https://cagri.example/doc".to_string(), created_at: 2 },
-            Bookmark { title: "Yunan ΑΒΣ".to_string(), url: "https://sigma.example/A".to_string(), created_at: 3 },
-            Bookmark { title: "Işık Rehber".to_string(), url: "https://isik.example/".to_string(), created_at: 4 },
-            Bookmark { title: "İçerik".to_string(), url: "https://icerik.example/".to_string(), created_at: 5 },
-            Bookmark { title: "Tekrar".to_string(), url: "https://dup.example/Doc".to_string(), created_at: 6 },
+            Bookmark { id: 1, title: "Şifre Kasa".to_string(), url: "https://sifre.example/Doc".to_string(), folder: String::new(), created_at: 1 },
+            Bookmark { id: 2, title: "Çağrı Merkezi".to_string(), url: "https://cagri.example/doc".to_string(), folder: String::new(), created_at: 2 },
+            Bookmark { id: 3, title: "Yunan ΑΒΣ".to_string(), url: "https://sigma.example/A".to_string(), folder: String::new(), created_at: 3 },
+            Bookmark { id: 4, title: "Işık Rehber".to_string(), url: "https://isik.example/".to_string(), folder: String::new(), created_at: 4 },
+            Bookmark { id: 5, title: "İçerik".to_string(), url: "https://icerik.example/".to_string(), folder: String::new(), created_at: 5 },
+            Bookmark { id: 6, title: "Tekrar".to_string(), url: "https://dup.example/Doc".to_string(), folder: String::new(), created_at: 6 },
         ];
         let history = vec![
             HistoryEntry { title: "Eski Tekrar".to_string(), url: "HTTPS://DUP.EXAMPLE/Doc".to_string(), visited_at: 1 },
@@ -2882,8 +2882,10 @@ mod tests {
         let tab = b1.new_tab("https://active.example/");
         b1.tab_mut(tab).unwrap().title = "Aktif".to_string();
         b1.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "İstanbul İlk".to_string(),
             url: "https://keep.example/Doc".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         b1.profile.data.history.push(HistoryEntry {
@@ -2970,8 +2972,10 @@ mod tests {
         let mut b2 = Browser::with_profile(ProfileStore::load_from_path(dir.join("p2.json")));
         let mut b3 = Browser::with_profile(ProfileStore::load_from_path(dir.join("p3.json")));
         b2.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Profil İki".to_string(),
             url: "https://p2.example/".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         b2.profile.data.history.push(HistoryEntry {
@@ -2980,8 +2984,10 @@ mod tests {
             visited_at: 1,
         });
         b3.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Profil Üç".to_string(),
             url: "https://p3.example/".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         b3.profile.data.history.push(HistoryEntry {
@@ -3138,8 +3144,10 @@ mod tests {
             ids.push(id);
         }
         b.profile.data.bookmarks.push(Bookmark {
+            id: 1,
             title: "Ortak Yer İmi".to_string(),
             url: "https://bm-ortak.example/".to_string(),
+            folder: String::new(),
             created_at: 1,
         });
         b.profile.data.history.push(HistoryEntry {
@@ -3181,8 +3189,10 @@ mod tests {
         b.tab_mut(ids[1]).unwrap().title = "hedef bir".to_string();
         b.tab_mut(ids[3]).unwrap().title = "hedef iki".to_string();
         b.profile.data.bookmarks.push(Bookmark {
+            id: 2,
             title: "hedef".to_string(),
             url: "https://bm-hedef.example/".to_string(),
+            folder: String::new(),
             created_at: 3,
         });
         let with_bm = cache.filter_for_browser_tabs_rich("hedef", &b, None, PALETTE_MAX_ITEMS);

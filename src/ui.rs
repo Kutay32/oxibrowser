@@ -871,6 +871,13 @@ impl BrowserUI {
             pressed_toolbar_btn: None,
             focused_toolbar_btn: None,
             menu_open: false,
+            menu_popup_mode: MenuPopupMode::Main,
+            overflow_bookmarks: Vec::new(),
+            overflow_cache_key: None,
+            overflow_anchor_x: 0.0,
+            overflow_selected: None,
+            overflow_scroll: 0,
+            bookmarks_bar_cache: None,
             hovered_menu_action: None,
             menu_window: None,
             menu_surface: None,
@@ -945,6 +952,7 @@ impl BrowserUI {
             shortcut_limiter: Arc::new(Mutex::new(ShortcutRateLimiter::default())),
             pending_shortcuts: Arc::new(Mutex::new(Vec::new())),
             pending_vault_actions: Arc::new(Mutex::new(Vec::new())),
+            pending_bookmark_actions: Arc::new(Mutex::new(Vec::new())),
             pending_copy_texts: Arc::new(Mutex::new(Vec::new())),
             pending_webview_focus: Arc::new(Mutex::new(None)),
             pending_find_results: Arc::new(Mutex::new(None)),
@@ -1076,6 +1084,13 @@ struct BrowserApp {
     pressed_toolbar_btn: Option<ChromeHit>,
     focused_toolbar_btn: Option<ChromeHit>,
     menu_open: bool,
+    menu_popup_mode: MenuPopupMode,
+    overflow_bookmarks: Vec<crate::browser::Bookmark>,
+    overflow_cache_key: Option<(u64, u32)>,
+    overflow_anchor_x: f32,
+    overflow_selected: Option<usize>,
+    overflow_scroll: usize,
+    bookmarks_bar_cache: Option<(u64, u32, u32, chrome_menu::VisibleBookmarksBar)>,
     hovered_menu_action: Option<MenuAction>,
     menu_window: Option<Arc<Window>>,
     menu_surface: Option<Surface<Arc<Window>, Arc<Window>>>,
@@ -1151,6 +1166,7 @@ struct BrowserApp {
     shortcut_limiter: Arc<Mutex<ShortcutRateLimiter>>,
     pending_shortcuts: Arc<Mutex<Vec<String>>>,
     pending_vault_actions: Arc<Mutex<Vec<(u32, String, serde_json::Value)>>>,
+    pending_bookmark_actions: Arc<Mutex<Vec<(u32, String, serde_json::Value)>>>,
     pending_copy_texts: Arc<Mutex<Vec<(u32, String, String)>>>,
     pending_webview_focus: Arc<Mutex<Option<u32>>>,
     pending_find_results: Arc<Mutex<Option<(u32, usize, usize)>>>,
@@ -1464,7 +1480,6 @@ struct ChromeSnapshot {
     user_signed_in: bool,
     vault_state: crate::vault_locker::VaultLockState,
     bookmarks_bar_open: bool,
-    bookmarks: Vec<crate::browser::Bookmark>,
     toolbar_extensions: Vec<ToolbarExtensionInfo>,
     is_maximized: bool,
     theme_mode: crate::theme::ThemeMode,
@@ -1860,26 +1875,13 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 }
 
                 // Update tab hover & snapshot bookmarks
-                let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count, toolbar_pins, can_back, can_forward) = {
+                let (tab_count, active_idx, bookmarks_bar_open, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count, toolbar_pins, can_back, can_forward) = {
                     let browser = self.lock_browser();
                     let active_tab = browser.active_tab();
                     (
                         browser.tabs.len(),
                         browser.active_tab,
                         browser.profile.data.settings.show_bookmarks_bar,
-                        if browser.profile.data.settings.show_bookmarks_bar {
-                            browser
-                                .profile
-                                .data
-                                .bookmarks
-                                .iter()
-                                .filter(|b| chrome_menu::is_safe_bookmark_url(&b.url))
-                                .take(8)
-                                .cloned()
-                                .collect()
-                        } else {
-                            Vec::new()
-                        },
                         browser.profile.data.settings.vertical_tabs,
                         browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
                         browser.active_tab_id(),
@@ -2069,15 +2071,25 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 };
                 self.hovered_new_tab = hit == Some(ChromeHit::NewTab);
 
-                // Bookmarks bar hover
-                self.hovered_bookmark_url = if bookmarks_bar_open {
-                    chrome_menu::hit_test_bookmarks_bar(
+                // Bookmarks bar hover (önbellekli görünür çipler; revizyon/genişlik değişmedikçe yeniden hesaplanmaz)
+                self.hovered_bookmark_url = if bookmarks_bar_open
+                    && logical_my >= layout.bookmarks_bar_y
+                    && logical_my < layout.bookmarks_bar_y + BOOKMARKS_BAR_HEIGHT
+                {
+                    let chips = self.ensure_bookmarks_bar_cache(layout.bookmarks_bar_y, logical_width);
+                    match chrome_menu::hit_test_bookmarks_bar_chips(
                         logical_mx,
                         logical_my,
                         layout.bookmarks_bar_y,
                         logical_width,
-                        &bookmarks,
-                    )
+                        chips,
+                    ) {
+                        Some(chrome_menu::BookmarksBarHit::Url(url)) => Some(url),
+                        Some(chrome_menu::BookmarksBarHit::Overflow { .. }) => {
+                            Some(chrome_menu::BOOKMARKS_OVERFLOW_SENTINEL.to_string())
+                        }
+                        None => None,
+                    }
                 } else {
                     None
                 };
@@ -2315,26 +2327,13 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         }
                         return;
                     }
-                    let (tab_count, active_idx, bookmarks_bar_open, bookmarks, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count, toolbar_pins, can_back, can_forward) = {
+                    let (tab_count, active_idx, bookmarks_bar_open, vertical_tabs, tab_ids, active_tab_id, tab_audio_flags, tab_pinned_flags, ext_count, toolbar_pins, can_back, can_forward) = {
                         let browser = self.lock_browser();
                         let active_tab = browser.active_tab();
                         (
                             browser.tabs.len(),
                             browser.active_tab,
                             browser.profile.data.settings.show_bookmarks_bar,
-                            if browser.profile.data.settings.show_bookmarks_bar {
-                                browser
-                                    .profile
-                                    .data
-                                    .bookmarks
-                                    .iter()
-                                    .filter(|b| chrome_menu::is_safe_bookmark_url(&b.url))
-                                    .take(8)
-                                    .cloned()
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            },
                             browser.profile.data.settings.vertical_tabs,
                             browser.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
                             browser.active_tab_id(),
@@ -2406,17 +2405,52 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         return;
                     }
 
-                    // Bookmarks Bar click
-                    if bookmarks_bar_open {
-                        if let Some(url) = chrome_menu::hit_test_bookmarks_bar(
-                            logical_mx,
-                            logical_my,
-                            layout.bookmarks_bar_y,
-                            logical_width,
-                            &bookmarks,
-                        ) {
-                            self.close_omnibox();
-                            self.navigate_active(&url);
+                    // Bookmarks Bar click (önbellekli çipler; taşma listesi yalnızca düğmeye tıklandığında bir kez üretilir)
+                    if bookmarks_bar_open
+                        && logical_my >= layout.bookmarks_bar_y
+                        && logical_my < layout.bookmarks_bar_y + BOOKMARKS_BAR_HEIGHT
+                    {
+                        let hit_action = {
+                            let chips = self.ensure_bookmarks_bar_cache(
+                                layout.bookmarks_bar_y,
+                                logical_width,
+                            );
+                            chrome_menu::hit_test_bookmarks_bar_chips(
+                                logical_mx,
+                                logical_my,
+                                layout.bookmarks_bar_y,
+                                logical_width,
+                                chips,
+                            )
+                        };
+                        if let Some(hit) = hit_action {
+                            match hit {
+                                chrome_menu::BookmarksBarHit::Overflow { anchor_x } => {
+                                    let (rev, overflow_items) = {
+                                        let overflow_start = self
+                                            .bookmarks_bar_cache
+                                            .as_ref()
+                                            .and_then(|c| c.3.overflow_start);
+                                        let browser = self.lock_browser();
+                                        (
+                                            browser.bookmarks_revision(),
+                                            chrome_menu::bookmarks_bar_overflow_from_start(
+                                                &browser.profile.data.bookmarks,
+                                                overflow_start,
+                                            ),
+                                        )
+                                    };
+                                    self.open_bookmarks_overflow_popup(
+                                        anchor_x,
+                                        overflow_items,
+                                        (rev, logical_width.to_bits()),
+                                    );
+                                }
+                                chrome_menu::BookmarksBarHit::Url(url) => {
+                                    self.close_omnibox();
+                                    self.navigate_active(&url);
+                                }
+                            }
                             return;
                         }
                     }
@@ -3305,6 +3339,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         self.drain_pending_shortcuts();
         self.drain_pending_html_fullscreen();
         self.drain_pending_vault_actions();
+        self.drain_pending_bookmark_actions();
         self.drain_pending_copy_texts();
         self.drain_pending_favicon_events();
         self.drain_pending_media_audio();
@@ -8677,9 +8712,12 @@ impl BrowserApp {
 
     fn toggle_menu(&mut self) {
         self.set_focused_toolbar_btn(None);
-        if self.menu_open {
+        if self.menu_open && self.menu_popup_mode == MenuPopupMode::Main {
             self.close_menu_popup(true);
             return;
+        }
+        if self.menu_open {
+            self.close_menu_popup(false);
         }
         // Popup odaktan çıktığında ana penceredeki 3-nokta tıklaması aynı anda gelir; hemen tekrar açılmasını önle.
         if let Some(closed_at) = self.menu_closed_at {
@@ -8689,6 +8727,67 @@ impl BrowserApp {
         }
         self.close_omnibox();
         self.close_quick_panel_popup(false);
+        self.menu_popup_mode = MenuPopupMode::Main;
+        self.menu_needs_open = true;
+    }
+
+    fn ensure_bookmarks_bar_cache(
+        &mut self,
+        bar_y: f32,
+        logical_width: f32,
+    ) -> &[chrome_menu::BookmarksBarChip] {
+        let rev = self.lock_browser().bookmarks_revision();
+        let w_bits = logical_width.to_bits();
+        let y_bits = bar_y.to_bits();
+        let needs_rebuild = !matches!(
+            self.bookmarks_bar_cache.as_ref(),
+            Some(&(cached_rev, cached_w, cached_y, _))
+                if cached_rev == rev && cached_w == w_bits && cached_y == y_bits
+        );
+        if needs_rebuild {
+            let visible = {
+                let browser = self.lock_browser();
+                chrome_menu::layout_bookmarks_bar_visible(
+                    bar_y,
+                    logical_width,
+                    &browser.profile.data.bookmarks,
+                )
+            };
+            self.bookmarks_bar_cache = Some((rev, w_bits, y_bits, visible));
+        }
+        &self.bookmarks_bar_cache.as_ref().unwrap().3.chips
+    }
+
+    fn open_bookmarks_overflow_popup(
+        &mut self,
+        anchor_x: f32,
+        overflow: Vec<crate::browser::Bookmark>,
+        cache_key: (u64, u32),
+    ) {
+        if overflow.is_empty() {
+            return;
+        }
+        if self.menu_open && self.menu_popup_mode == MenuPopupMode::BookmarksOverflow {
+            self.close_menu_popup(true);
+            return;
+        }
+        // Popup odak kaybıyla kapanır kapanmaz aynı tıklamanın hemen yeniden açmasını engelle.
+        if let Some(closed_at) = self.menu_closed_at {
+            if closed_at.elapsed() < std::time::Duration::from_millis(220) {
+                return;
+            }
+        }
+        if self.menu_open {
+            self.close_menu_popup(false);
+        }
+        self.close_omnibox();
+        self.close_quick_panel_popup(false);
+        self.menu_popup_mode = MenuPopupMode::BookmarksOverflow;
+        self.overflow_anchor_x = anchor_x;
+        self.overflow_bookmarks = overflow;
+        self.overflow_cache_key = Some(cache_key);
+        self.overflow_selected = Some(0);
+        self.overflow_scroll = 0;
         self.menu_needs_open = true;
     }
 
@@ -8697,6 +8796,11 @@ impl BrowserApp {
         self.menu_needs_redraw = false;
         let was_open = self.menu_open || self.menu_window.is_some();
         self.menu_open = false;
+        self.menu_popup_mode = MenuPopupMode::Main;
+        self.overflow_bookmarks.clear();
+        self.overflow_cache_key = None;
+        self.overflow_selected = None;
+        self.overflow_scroll = 0;
         self.hovered_menu_action = None;
         self.menu_surface = None;
         self.menu_pixmap = None;
@@ -8721,10 +8825,46 @@ impl BrowserApp {
             .or_else(|_| main_window.outer_position())
             .unwrap_or(PhysicalPosition::new(100, 50));
 
-        let popup_w_px = (POPUP_MENU_WIDTH as f64 * scale).round() as i32;
-        let popup_h_px = (POPUP_MENU_HEIGHT as f64 * scale).round() as i32;
-        let mut x = main_pos.x + main_size.width as i32 - popup_w_px - (8.0 * scale).round() as i32;
-        let mut y = main_pos.y + ((CHROME_HEIGHT - 2.0) as f64 * scale).round() as i32;
+        let logical_monitor_h = main_window
+            .current_monitor()
+            .map(|m| m.size().height as f32 / scale as f32)
+            .unwrap_or(900.0);
+        let (popup_w, popup_h, title, raw_y) = match self.menu_popup_mode {
+            MenuPopupMode::Main => (
+                POPUP_MENU_WIDTH,
+                POPUP_MENU_HEIGHT,
+                "OxiBrowser Menü",
+                main_pos.y + ((CHROME_HEIGHT - 2.0) as f64 * scale).round() as i32,
+            ),
+            MenuPopupMode::BookmarksOverflow => {
+                let max_rows = overflow_max_visible_rows_for_height(logical_monitor_h);
+                let h = chrome_menu::overflow_menu_height(self.overflow_bookmarks.len(), max_rows);
+                (
+                    chrome_menu::OVERFLOW_MENU_WIDTH,
+                    h,
+                    "Diğer yer imleri",
+                    main_pos.y
+                        + ((CHROME_HEIGHT + BOOKMARKS_BAR_HEIGHT - 1.0) as f64 * scale).round()
+                            as i32,
+                )
+            }
+        };
+
+        let popup_w_px = (popup_w as f64 * scale).round() as i32;
+        let popup_h_px = (popup_h as f64 * scale).round() as i32;
+        let mut x = open_menu_popup_mode_check(
+            self.menu_popup_mode,
+            self.overflow_anchor_x,
+            main_pos.x,
+            main_size.width,
+            popup_w_px,
+            scale,
+        );
+        let mut y = raw_y;
+
+        if self.menu_popup_mode == MenuPopupMode::BookmarksOverflow {
+            x = clamp_popup_x_to_window(x, main_pos.x, main_size.width, popup_w_px);
+        }
 
         if let Some(monitor) = main_window.current_monitor() {
             let mpos = monitor.position();
@@ -8742,11 +8882,11 @@ impl BrowserApp {
         }
 
         let mut attrs = WindowAttributes::default()
-            .with_title("OxiBrowser Menü")
+            .with_title(title)
             .with_decorations(false)
             .with_resizable(false)
             .with_visible(true)
-            .with_inner_size(LogicalSize::new(POPUP_MENU_WIDTH, POPUP_MENU_HEIGHT))
+            .with_inner_size(LogicalSize::new(popup_w, popup_h))
             .with_position(PhysicalPosition::new(x, y));
 
         #[cfg(target_os = "windows")]
@@ -8784,7 +8924,9 @@ impl BrowserApp {
         self.menu_surface = surface;
         self.menu_pixmap = pixmap;
         self.menu_open = true;
-        self.hovered_menu_action = chrome_menu::keyboard_action(None, true);
+        if self.menu_popup_mode == MenuPopupMode::Main {
+            self.hovered_menu_action = chrome_menu::keyboard_action(None, true);
+        }
         self.menu_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
         self.sync_nchittest_geometry();
         crate::win_focus::focus_parent_window(&popup);
@@ -8793,6 +8935,10 @@ impl BrowserApp {
     }
 
     fn handle_menu_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        if self.menu_popup_mode == MenuPopupMode::BookmarksOverflow {
+            self.handle_bookmarks_overflow_event(event);
+            return;
+        }
         match event {
             WindowEvent::RedrawRequested => {
                 self.render_menu_popup();
@@ -8868,6 +9014,195 @@ impl BrowserApp {
         }
     }
 
+    fn current_overflow_max_rows(&self) -> usize {
+        let logical_monitor_h = self
+            .window
+            .as_ref()
+            .and_then(|w| {
+                w.current_monitor()
+                    .map(|m| m.size().height as f32 / w.scale_factor() as f32)
+            })
+            .unwrap_or(900.0);
+        overflow_max_visible_rows_for_height(logical_monitor_h)
+    }
+
+    fn current_overflow_actual_max_rows(&self) -> usize {
+        let monitor_max = self.current_overflow_max_rows();
+        let Some(ref popup) = self.menu_window else {
+            return monitor_max;
+        };
+        let scale = popup.scale_factor() as f32;
+        overflow_actual_max_rows(popup.inner_size().height, scale, monitor_max)
+    }
+
+    fn handle_bookmarks_overflow_event(&mut self, event: WindowEvent) {
+        let max_rows = self.current_overflow_actual_max_rows();
+        let total = self.overflow_bookmarks.len();
+        if total == 0 {
+            self.close_menu_popup(false);
+            return;
+        }
+        match event {
+            WindowEvent::RedrawRequested => self.render_menu_popup(),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.menu_cursor_pos = position;
+                let scale = self
+                    .menu_window
+                    .as_ref()
+                    .map(|w| w.scale_factor())
+                    .unwrap_or(self.scale_factor);
+                let mx = position.x as f32 / scale as f32;
+                let my = position.y as f32 / scale as f32;
+                let next = match chrome_menu::overflow_menu_row_hit(
+                    mx,
+                    my,
+                    total,
+                    self.overflow_scroll,
+                    max_rows,
+                ) {
+                    Some(chrome_menu::OverflowMenuHit::Bookmark(idx)) => Some(idx),
+                    Some(chrome_menu::OverflowMenuHit::ManageAll) => Some(total),
+                    None => None,
+                };
+                if let Some(ref w) = self.menu_window {
+                    w.set_cursor(if next.is_some() {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+                }
+                if next != self.overflow_selected {
+                    self.overflow_selected = next;
+                    self.menu_needs_redraw = true;
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.menu_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
+                if let Some(ref w) = self.menu_window {
+                    w.set_cursor(CursorIcon::Default);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 24.0,
+                };
+                let visible = chrome_menu::overflow_menu_visible_rows(total, max_rows);
+                let max_scroll = total.saturating_sub(visible);
+                let prev = self.overflow_scroll;
+                if dy < 0.0 {
+                    self.overflow_scroll = (self.overflow_scroll + 1).min(max_scroll);
+                } else if dy > 0.0 {
+                    self.overflow_scroll = self.overflow_scroll.saturating_sub(1);
+                }
+                if self.overflow_scroll != prev {
+                    self.menu_needs_redraw = true;
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let scale = self
+                    .menu_window
+                    .as_ref()
+                    .map(|w| w.scale_factor())
+                    .unwrap_or(self.scale_factor);
+                let mx = self.menu_cursor_pos.x as f32 / scale as f32;
+                let my = self.menu_cursor_pos.y as f32 / scale as f32;
+                let hit = chrome_menu::overflow_menu_row_hit(
+                    mx,
+                    my,
+                    total,
+                    self.overflow_scroll,
+                    max_rows,
+                );
+                let target_url = match hit {
+                    Some(chrome_menu::OverflowMenuHit::Bookmark(idx)) => self
+                        .overflow_bookmarks
+                        .get(idx)
+                        .filter(|b| chrome_menu::is_safe_bookmark_url(&b.url))
+                        .map(|b| b.url.clone()),
+                    Some(chrome_menu::OverflowMenuHit::ManageAll) => {
+                        Some("about:bookmarks".to_string())
+                    }
+                    None => None,
+                };
+                if let Some(url) = target_url {
+                    self.close_menu_popup(true);
+                    self.navigate_active(&url);
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let count = total + 1; // son satır: "Tüm yer imlerini yönet..."
+                match event.physical_key {
+                    PhysicalKey::Code(KeyCode::Escape) => {
+                        self.close_menu_popup(true);
+                        if let Some(w) = &self.window {
+                            crate::win_focus::focus_parent_window(w);
+                        }
+                        self.request_redraw();
+                    }
+                    PhysicalKey::Code(KeyCode::ArrowDown) => {
+                        let next = self
+                            .overflow_selected
+                            .map(|i| (i + 1) % count)
+                            .unwrap_or(0);
+                        self.overflow_selected = Some(next);
+                        let visible = chrome_menu::overflow_menu_visible_rows(total, max_rows);
+                        if next < total {
+                            if next < self.overflow_scroll {
+                                self.overflow_scroll = next;
+                            } else if next >= self.overflow_scroll + visible {
+                                self.overflow_scroll = next + 1 - visible;
+                            }
+                        }
+                        self.menu_needs_redraw = true;
+                    }
+                    PhysicalKey::Code(KeyCode::ArrowUp) => {
+                        let next = self
+                            .overflow_selected
+                            .map(|i| (i + count - 1) % count)
+                            .unwrap_or(count - 1);
+                        self.overflow_selected = Some(next);
+                        let visible = chrome_menu::overflow_menu_visible_rows(total, max_rows);
+                        if next < total {
+                            if next < self.overflow_scroll {
+                                self.overflow_scroll = next;
+                            } else if next >= self.overflow_scroll + visible {
+                                self.overflow_scroll = next + 1 - visible;
+                            }
+                        }
+                        self.menu_needs_redraw = true;
+                    }
+                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                        let target_url = match self.overflow_selected {
+                            Some(idx) if idx < total => self
+                                .overflow_bookmarks
+                                .get(idx)
+                                .filter(|b| chrome_menu::is_safe_bookmark_url(&b.url))
+                                .map(|b| b.url.clone()),
+                            Some(idx) if idx == total => Some("about:bookmarks".to_string()),
+                            _ => None,
+                        };
+                        if let Some(url) = target_url {
+                            self.close_menu_popup(true);
+                            self.navigate_active(&url);
+                            self.request_redraw();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
+                self.close_menu_popup(true);
+            }
+            _ => {}
+        }
+    }
+
     fn render_menu_popup(&mut self) {
         let Some(ref popup) = self.menu_window else {
             return;
@@ -8876,8 +9211,103 @@ impl BrowserApp {
         let width = size.width.max(1);
         let height = size.height.max(1);
         let scale = popup.scale_factor() as f32;
-
         let palette = self.active_palette();
+
+        if self.menu_popup_mode == MenuPopupMode::BookmarksOverflow {
+            let logical_w = self
+                .window
+                .as_ref()
+                .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+                .unwrap_or(self.window_width);
+            let rev = self.lock_browser().bookmarks_revision();
+            let cache_key = (rev, logical_w.to_bits());
+            let monitor_max_rows = self.current_overflow_max_rows();
+            if self.overflow_cache_key != Some(cache_key) {
+                let (visible, live_overflow) = {
+                    let browser = self.lock_browser();
+                    let visible = chrome_menu::layout_bookmarks_bar_visible(
+                        CHROME_HEIGHT,
+                        logical_w,
+                        &browser.profile.data.bookmarks,
+                    );
+                    let ov = chrome_menu::bookmarks_bar_overflow_from_start(
+                        &browser.profile.data.bookmarks,
+                        visible.overflow_start,
+                    );
+                    (visible, ov)
+                };
+                self.bookmarks_bar_cache =
+                    Some((rev, logical_w.to_bits(), CHROME_HEIGHT.to_bits(), visible));
+                if live_overflow.is_empty() {
+                    self.close_menu_popup(false);
+                    return;
+                }
+                self.overflow_bookmarks = live_overflow;
+                self.overflow_cache_key = Some(cache_key);
+                let visible_rows = chrome_menu::overflow_menu_visible_rows(
+                    self.overflow_bookmarks.len(),
+                    monitor_max_rows,
+                );
+                let max_scroll = self.overflow_bookmarks.len().saturating_sub(visible_rows);
+                self.overflow_scroll = self.overflow_scroll.min(max_scroll);
+                if let Some(sel) = self.overflow_selected {
+                    if sel > self.overflow_bookmarks.len() {
+                        self.overflow_selected = Some(self.overflow_bookmarks.len());
+                    }
+                }
+                let desired_h = chrome_menu::overflow_menu_height(
+                    self.overflow_bookmarks.len(),
+                    monitor_max_rows,
+                );
+                let cur_h = height as f32 / scale;
+                if (desired_h - cur_h).abs() > 1.0 {
+                    let _ = popup.request_inner_size(LogicalSize::new(
+                        chrome_menu::OVERFLOW_MENU_WIDTH,
+                        desired_h,
+                    ));
+                }
+            }
+            if self.overflow_bookmarks.is_empty() {
+                self.close_menu_popup(false);
+                return;
+            }
+            let max_rows = overflow_actual_max_rows(height, scale, monitor_max_rows);
+            if self
+                .menu_pixmap
+                .as_ref()
+                .map(|p| p.width() != width || p.height() != height)
+                .unwrap_or(true)
+            {
+                self.menu_pixmap = Pixmap::new(width, height);
+            }
+            let Some(ref mut pixmap) = self.menu_pixmap else {
+                return;
+            };
+            chrome_menu::draw_bookmarks_overflow_menu(
+                pixmap,
+                width,
+                height,
+                &self.overflow_bookmarks,
+                self.overflow_scroll,
+                self.overflow_selected,
+                max_rows,
+                scale,
+                &palette,
+            );
+            if let Some(ref mut surface) = self.menu_surface {
+                if let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+                    let _ = surface.resize(nz_w, nz_h);
+                }
+                if let Ok(mut buffer) = surface.buffer_mut() {
+                    let buf_w = buffer.width().get() as usize;
+                    let buf_h = buffer.height().get() as usize;
+                    let rows = buf_h.min(height as usize);
+                    blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, buf_w, rows);
+                    let _ = buffer.present();
+                }
+            }
+            return;
+        }
         let state = {
             let browser = self.lock_browser();
             let profile = browser.user_profile();
@@ -9971,6 +10401,7 @@ impl BrowserApp {
         let shortcuts_for_ipc = self.pending_shortcuts.clone();
         let shortcut_limiter_for_ipc = self.shortcut_limiter.clone();
         let vault_actions_for_ipc = self.pending_vault_actions.clone();
+        let bookmark_actions_for_ipc = self.pending_bookmark_actions.clone();
         let copy_texts_for_ipc = self.pending_copy_texts.clone();
         let webview_focus_for_ipc = self.pending_webview_focus.clone();
         let find_results_for_ipc = self.pending_find_results.clone();
@@ -10066,6 +10497,26 @@ impl BrowserApp {
                         if authorized {
                             if let Some(payload) = message.payload {
                                 if let Ok(mut queue) = vault_actions_for_ipc.lock() {
+                                    queue.push((tab_id, source_url, payload));
+                                }
+                            }
+                        }
+                    }
+                    "bookmark-action" => {
+                        let authorized = browser_for_ipc
+                            .lock()
+                            .ok()
+                            .map(|b| {
+                                let tab_url = b.tab(tab_id).map(|t| t.url.as_str());
+                                is_authorized_bookmarks_ipc(&source_url, tab_url)
+                            })
+                            .unwrap_or(false);
+                        if authorized {
+                            if let Some(payload) = message.payload {
+                                if let Ok(mut queue) = bookmark_actions_for_ipc.lock() {
+                                    if queue.len() >= 64 {
+                                        queue.remove(0);
+                                    }
                                     queue.push((tab_id, source_url, payload));
                                 }
                             }
@@ -12222,6 +12673,261 @@ impl BrowserApp {
         self.request_redraw();
     }
 
+    fn drain_pending_bookmark_actions(&mut self) {
+        let actions: Vec<(u32, String, serde_json::Value)> =
+            match self.pending_bookmark_actions.lock() {
+                Ok(mut queue) => queue.drain(..).collect(),
+                Err(_) => return,
+            };
+        if actions.is_empty() {
+            return;
+        }
+        let mut affected_tabs: Vec<u32> = Vec::new();
+        let mut touched_dialog = false;
+        for (tab_id, source_url, raw_payload) in actions {
+            let authorized = {
+                let browser = self.lock_browser();
+                let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                let is_active = browser.active_tab_id() == Some(tab_id);
+                is_active && is_authorized_bookmarks_ipc(&source_url, tab_url)
+            };
+            if !authorized {
+                log::warn!(
+                    "Yetkisiz veya arka plan sekmesinden gelen bookmark-action IPC reddedildi (tab={tab_id}, source={source_url})"
+                );
+                continue;
+            }
+            let Ok(payload) =
+                serde_json::from_value::<crate::browser::BookmarkActionPayload>(raw_payload)
+            else {
+                continue;
+            };
+            match payload.action.as_str() {
+                "export-html" => {
+                    let export_prep = {
+                        let mut browser = self.lock_browser();
+                        let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                        let is_active = browser.active_tab_id() == Some(tab_id);
+                        let cur_rev = browser.bookmarks_revision();
+                        if let Err(err) = validate_bookmark_ipc_precondition(
+                            &payload.action,
+                            is_active,
+                            is_authorized_bookmarks_ipc(&source_url, tab_url),
+                            payload.rev,
+                            cur_rev,
+                            None,
+                            tab_id,
+                        ) {
+                            let msg = err.to_string();
+                            browser.bookmark_ui_feedback = Some((false, msg.clone()));
+                            browser.status_message = msg;
+                            None
+                        } else {
+                            Some((cur_rev, browser.export_bookmarks_netscape_html()))
+                        }
+                    };
+                    if let Some((start_rev, (html, skipped_non_http))) = export_prep {
+                        touched_dialog = true;
+                        let owner = self.window.clone();
+                        if let Some(selected_path) = crate::win_focus::save_file_dialog(
+                            owner.as_deref(),
+                            "Yer imlerini HTML olarak dışa aktar",
+                            "oxibrowser-yer-imleri.html",
+                            "html",
+                        ) {
+                            let still_valid = {
+                                let browser = self.lock_browser();
+                                let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                                let is_active = browser.active_tab_id() == Some(tab_id);
+                                validate_bookmark_ipc_precondition(
+                                    "export-html",
+                                    is_active,
+                                    is_authorized_bookmarks_ipc(&source_url, tab_url),
+                                    Some(start_rev),
+                                    browser.bookmarks_revision(),
+                                    None,
+                                    tab_id,
+                                )
+                            };
+                            let feedback = match still_valid {
+                                Err(err) => (false, err.to_string()),
+                                Ok(()) => match crate::win_focus::validate_bookmark_export_path(
+                                    &selected_path,
+                                ) {
+                                    Ok(valid_path) => match crate::crypto::write_file_atomic(
+                                        &valid_path,
+                                        html.as_bytes(),
+                                        false,
+                                    ) {
+                                        Ok(()) => {
+                                            if skipped_non_http > 0 {
+                                                (
+                                                    true,
+                                                    format!(
+                                                        "Yer imleri dışa aktarıldı ({skipped_non_http} HTTP(S) dışı kayıt atlandı): {}",
+                                                        valid_path.display()
+                                                    ),
+                                                )
+                                            } else {
+                                                (
+                                                    true,
+                                                    format!(
+                                                        "Yer imleri dışa aktarıldı: {}",
+                                                        valid_path.display()
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        Err(err) => (
+                                            false,
+                                            format!("Yer imleri dışa aktarılamadı: {err}"),
+                                        ),
+                                    },
+                                    Err(err) => (false, err),
+                                },
+                            };
+                            let mut browser = self.lock_browser();
+                            browser.status_message = feedback.1.clone();
+                            browser.bookmark_ui_feedback = Some(feedback);
+                        }
+                    }
+                }
+                "import-html-pick" => {
+                    let start_rev = {
+                        let mut browser = self.lock_browser();
+                        let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                        let is_active = browser.active_tab_id() == Some(tab_id);
+                        let cur_rev = browser.bookmarks_revision();
+                        if let Err(err) = validate_bookmark_ipc_precondition(
+                            &payload.action,
+                            is_active,
+                            is_authorized_bookmarks_ipc(&source_url, tab_url),
+                            payload.rev,
+                            cur_rev,
+                            None,
+                            tab_id,
+                        ) {
+                            let msg = err.to_string();
+                            browser.bookmark_ui_feedback = Some((false, msg.clone()));
+                            browser.status_message = msg;
+                            None
+                        } else {
+                            Some(cur_rev)
+                        }
+                    };
+                    if let Some(start_rev) = start_rev {
+                        touched_dialog = true;
+                        let owner = self.window.clone();
+                        if let Some(selected_path) = crate::win_focus::open_file_dialog(
+                            owner.as_deref(),
+                            "İçe aktarılacak HTML yer imi dosyasını seçin",
+                        ) {
+                            let file_res = read_bookmark_import_file_bounded(&selected_path);
+                            let mut browser = self.lock_browser();
+                            let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                            let is_active = browser.active_tab_id() == Some(tab_id);
+                            if let Err(err) = validate_bookmark_ipc_precondition(
+                                "import-html-pick",
+                                is_active,
+                                is_authorized_bookmarks_ipc(&source_url, tab_url),
+                                Some(start_rev),
+                                browser.bookmarks_revision(),
+                                None,
+                                tab_id,
+                            ) {
+                                let msg = err.to_string();
+                                browser.status_message = msg.clone();
+                                browser.bookmark_ui_feedback = Some((false, msg));
+                            } else {
+                                match file_res {
+                                    Ok(content) => {
+                                        let _ = browser
+                                            .preview_bookmarks_html_import(tab_id, &content);
+                                    }
+                                    Err(err) => {
+                                        browser.status_message = err.clone();
+                                        browser.bookmark_ui_feedback = Some((false, err));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "import-html-confirm" => {
+                    let mut browser = self.lock_browser();
+                    let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                    let is_active = browser.active_tab_id() == Some(tab_id);
+                    let preview_tab = browser.bookmark_import_preview.as_ref().map(|p| p.tab_id);
+                    if let Err(err) = validate_bookmark_ipc_precondition(
+                        &payload.action,
+                        is_active,
+                        is_authorized_bookmarks_ipc(&source_url, tab_url),
+                        payload.rev,
+                        browser.bookmarks_revision(),
+                        preview_tab,
+                        tab_id,
+                    ) {
+                        let msg = err.to_string();
+                        browser.status_message = msg.clone();
+                        browser.bookmark_ui_feedback = Some((false, msg));
+                    } else {
+                        let _ = browser.confirm_bookmarks_html_import(tab_id, payload.rev);
+                    }
+                }
+                "import-html-cancel" => {
+                    let mut browser = self.lock_browser();
+                    let tab_url = browser.tab(tab_id).map(|t| t.url.as_str());
+                    let is_active = browser.active_tab_id() == Some(tab_id);
+                    let preview_tab = browser.bookmark_import_preview.as_ref().map(|p| p.tab_id);
+                    if let Err(err) = validate_bookmark_ipc_precondition(
+                        &payload.action,
+                        is_active,
+                        is_authorized_bookmarks_ipc(&source_url, tab_url),
+                        payload.rev,
+                        browser.bookmarks_revision(),
+                        preview_tab,
+                        tab_id,
+                    ) {
+                        let msg = err.to_string();
+                        browser.status_message = msg.clone();
+                        browser.bookmark_ui_feedback = Some((false, msg));
+                    } else {
+                        let _ = browser.cancel_bookmarks_html_import();
+                    }
+                }
+                _ => {
+                    let mut browser = self.lock_browser();
+                    let _ = browser.handle_bookmark_action(&payload);
+                }
+            }
+            if !affected_tabs.contains(&tab_id) {
+                affected_tabs.push(tab_id);
+            }
+        }
+        for tab_id in affected_tabs {
+            let maybe_target = {
+                let browser = self.lock_browser();
+                let is_bookmarks = browser
+                    .tab(tab_id)
+                    .is_some_and(|t| navbar::internal_page_matches(&t.url, "about:bookmarks"));
+                if is_bookmarks {
+                    Some(browser.navigation_target_for_url("about:bookmarks"))
+                } else {
+                    None
+                }
+            };
+            if let Some(target) = maybe_target {
+                if let Some(webview) = self.webviews.get(&tab_id) {
+                    apply_navigation_target(webview, target);
+                }
+            }
+        }
+        if touched_dialog {
+            self.focus_main_window_and_webview();
+        }
+        self.request_redraw();
+    }
+
     fn drain_pending_copy_texts(&mut self) {
         let items: Vec<(u32, String, String)> = match self.pending_copy_texts.lock() {
             Ok(mut queue) => queue.drain(..).collect(),
@@ -13030,6 +13736,10 @@ impl BrowserApp {
         // Pikselleri yalnızca önbellek boşsa, tarayıcı kilidi bırakıldıktan sonra çiz.
         let page_pixmap = self.page_render_cache.rasterize(frame);
 
+        if chrome.bookmarks_bar_open && !fullscreen_active {
+            let _ = self.ensure_bookmarks_bar_cache(layout.bookmarks_bar_y, logical_width);
+        }
+
         let palette = ThemePalette::resolve(chrome.theme_mode, chrome.incognito);
         self.apply_themed_window_style_if_changed(&palette);
         self.sync_nchittest_geometry();
@@ -13177,14 +13887,18 @@ impl BrowserApp {
             self.extension_ui.draw_badges(pixmap, &chrome, logical_width, scale);
         }
         if chrome.bookmarks_bar_open && !self.fullscreen.is_active() {
-            chrome_menu::draw_bookmarks_bar(
+            let chips = self
+                .bookmarks_bar_cache
+                .as_ref()
+                .map(|c| c.3.chips.as_slice())
+                .unwrap_or(&[]);
+            chrome_menu::draw_bookmarks_bar_chips(
                 pixmap,
                 width,
                 layout.bookmarks_bar_y,
-                &chrome.bookmarks,
+                chips,
                 self.hovered_bookmark_url.as_deref(),
                 scale,
-                logical_width,
                 &palette,
             );
         }
@@ -13626,19 +14340,6 @@ impl ChromeSnapshot {
             user_signed_in,
             vault_state: browser.vault_locker.state(),
             bookmarks_bar_open: browser.profile.data.settings.show_bookmarks_bar,
-            bookmarks: if browser.profile.data.settings.show_bookmarks_bar {
-                browser
-                    .profile
-                    .data
-                    .bookmarks
-                    .iter()
-                    .filter(|b| chrome_menu::is_safe_bookmark_url(&b.url))
-                    .take(8)
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            },
             toolbar_extensions: browser
                 .profile
                 .data
@@ -14062,6 +14763,15 @@ pub fn is_authorized_settings_ipc(source_url: &str, tab_url: Option<&str>) -> bo
         && !trimmed.starts_with("file://")
 }
 
+/// Yer imleri (`about:bookmarks`) yönetim IPC mesajları için katı yetki doğrulaması.
+/// `file://` ve harici kökenler/iframe'ler reddedilir; aktif sekmenin gerçek URL'i `about:bookmarks` olmalıdır.
+pub fn is_authorized_bookmarks_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
+    let trimmed = source_url.trim();
+    tab_url.is_some_and(|url| navbar::internal_page_matches(url, "about:bookmarks"))
+        && is_internal_ipc_source(trimmed)
+        && !trimmed.starts_with("file://")
+}
+
 /// İndirilenler (`about:downloads`) iptal IPC mesajı için katı yetki doğrulaması.
 pub fn is_authorized_downloads_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
     let trimmed = source_url.trim();
@@ -14108,10 +14818,103 @@ pub fn is_authorized_extensions_ipc(source_url: &str, tab_url: Option<&str>) -> 
 /// üzerinden başka bir `about:` rotasına geçmesine izin verir; harici web sayfalarının
 /// durum değiştiren iç rotaları (`about:clear-*`, `about:delete-*`, `about:account-*`, vb.)
 /// tetiklemesini engeller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuPopupMode {
+    Main,
+    BookmarksOverflow,
+}
+
+fn overflow_max_visible_rows_for_height(logical_monitor_h: f32) -> usize {
+    let chrome_offset = CHROME_HEIGHT + BOOKMARKS_BAR_HEIGHT + 24.0;
+    let usable = (logical_monitor_h
+        - chrome_offset
+        - chrome_menu::OVERFLOW_HEADER_H
+        - chrome_menu::OVERFLOW_FOOTER_H
+        - 12.0)
+        .max(chrome_menu::OVERFLOW_ROW_H);
+    ((usable / chrome_menu::OVERFLOW_ROW_H).floor() as usize)
+        .clamp(1, chrome_menu::OVERFLOW_MAX_VISIBLE_ROWS)
+}
+
+fn read_bookmark_import_file_bounded(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    if !path.is_file() {
+        return Err("Seçilen yol geçerli bir dosya değil.".to_string());
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("HTML dosyası açılamadı: {e}"))?;
+    let limit = crate::bookmarks_html::MAX_BOOKMARK_IMPORT_BYTES as u64;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("HTML dosyası okunamadı: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err("HTML dosyası çok büyük (en fazla 16 MiB).".to_string());
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| "HTML dosyası geçerli UTF-8 metin değil.".to_string())
+}
+
+fn open_menu_popup_mode_check(mode: MenuPopupMode, anchor_x: f32, main_pos_x: i32, main_size_w: u32, popup_w_px: i32, scale: f64) -> i32 {
+    match mode {
+        MenuPopupMode::Main => main_pos_x + main_size_w as i32 - popup_w_px - (8.0 * scale).round() as i32,
+        MenuPopupMode::BookmarksOverflow => main_pos_x + (anchor_x as f64 * scale).round() as i32,
+    }
+}
+
+fn clamp_popup_x_to_window(x: i32, main_pos_x: i32, main_size_w: u32, popup_w_px: i32) -> i32 {
+    let min_x = main_pos_x + 4;
+    let max_x = main_pos_x + main_size_w as i32 - popup_w_px - 4;
+    if max_x >= min_x {
+        x.clamp(min_x, max_x)
+    } else {
+        main_pos_x
+    }
+}
+
+fn overflow_actual_max_rows(popup_height_px: u32, scale: f32, monitor_max_rows: usize) -> usize {
+    let safe_scale = scale.max(0.5);
+    let logical_h = popup_height_px as f32 / safe_scale;
+    let usable = (logical_h
+        - chrome_menu::OVERFLOW_HEADER_H
+        - chrome_menu::OVERFLOW_FOOTER_H
+        - 11.0)
+        .max(chrome_menu::OVERFLOW_ROW_H);
+    // Tamsayı pencere yüksekliği yuvarlamasında (1.2x/1.25x/1.5x) son satırı kaybetmemek için 1 px tolerans.
+    (((usable + 1.0) / chrome_menu::OVERFLOW_ROW_H).floor() as usize)
+        .clamp(1, monitor_max_rows.max(1))
+}
+
+fn validate_bookmark_ipc_precondition(
+    action: &str,
+    is_active_tab: bool,
+    authorized_source: bool,
+    expected_rev: Option<u64>,
+    current_rev: u64,
+    preview_tab_id: Option<u32>,
+    tab_id: u32,
+) -> Result<(), &'static str> {
+    if !authorized_source || !is_active_tab {
+        return Err("Yer imi işlemi yalnızca etkin yer imleri sekmesinden yapılabilir.");
+    }
+    if expected_rev != Some(current_rev) {
+        return Err("Yer imi listesi değişti; lütfen sayfayı yenileyip tekrar deneyin.");
+    }
+    if matches!(action, "import-html-confirm" | "import-html-cancel")
+        && preview_tab_id != Some(tab_id)
+    {
+        return Err("Bu sekmeye ait etkin bir HTML içe aktarma önizlemesi yok.");
+    }
+    Ok(())
+}
+
 pub fn allow_internal_navigation(tab_url: Option<&str>, target: &str) -> bool {
     let target = target.trim();
     if is_download_page_action(target) {
         return tab_url.is_some_and(|url| navbar::internal_page_matches(url, "about:downloads"));
+    }
+    if target.starts_with("about:bookmark-") {
+        return tab_url.is_some_and(|url| navbar::internal_page_matches(url, "about:bookmarks"));
     }
     if target.starts_with("about:action/toggle-toolbar-pin/")
         || target == "about:action/reset-toolbar-pins"
@@ -17536,7 +18339,6 @@ mod tests {
                     user_signed_in: true,
                     vault_state: crate::vault_locker::VaultLockState::Unlocked,
                     bookmarks_bar_open: false,
-                    bookmarks: Vec::new(),
                     toolbar_extensions: (0..ext_count)
                         .map(|i| ToolbarExtensionInfo {
                             name: format!("Ext {i}"),
@@ -17631,7 +18433,6 @@ mod tests {
             user_signed_in: false,
             vault_state: crate::vault_locker::VaultLockState::Uninitialized,
             bookmarks_bar_open: false,
-            bookmarks: Vec::new(),
             toolbar_extensions: (0..8)
                 .map(|i| ToolbarExtensionInfo {
                     name: if i == 0 {
@@ -18048,6 +18849,44 @@ mod tests {
         assert!(!is_authorized_downloads_ipc("about:blank", Some("about:settings")));
         assert!(!is_authorized_downloads_ipc("about:blank", Some("https://evil.example/")));
         assert!(!is_authorized_downloads_ipc("about:blank", None));
+        // Faz 50: about:bookmarks kaynak sayfa ve dış çerçeve ret testleri
+        assert!(allow_internal_navigation(Some("about:bookmarks"), "about:bookmark-edit"));
+        assert!(!allow_internal_navigation(Some("about:settings"), "about:bookmark-edit"));
+        assert!(!allow_internal_navigation(Some("about:history"), "about:bookmark-edit"));
+        assert!(!allow_internal_navigation(Some("https://evil.example/"), "about:bookmark-edit"));
+        assert!(!allow_internal_navigation(Some("about:blank"), "about:bookmark-edit"));
+        assert!(is_authorized_internal_nav_ipc("about:blank", Some("about:bookmarks"), "about:bookmark-edit"));
+        assert!(!is_authorized_internal_nav_ipc("about:blank", Some("about:settings"), "about:bookmark-edit"));
+        assert!(!is_authorized_internal_nav_ipc("file:///C:/evil.html", Some("about:bookmarks"), "about:bookmark-edit"));
+        assert!(!is_authorized_internal_nav_ipc("data:text/html,hi", Some("https://evil.example/"), "about:bookmark-edit"));
+        assert!(is_authorized_bookmarks_ipc("about:blank", Some("about:bookmarks")));
+        assert!(is_authorized_bookmarks_ipc("", Some("about:bookmarks")));
+        assert!(is_authorized_bookmarks_ipc("data:text/html,ok", Some("about:bookmarks")));
+        assert!(!is_authorized_bookmarks_ipc("file:///C:/evil.html", Some("about:bookmarks")));
+        assert!(!is_authorized_bookmarks_ipc("https://evil.example/", Some("about:bookmarks")));
+        assert!(!is_authorized_bookmarks_ipc("about:blank", Some("about:settings")));
+        assert!(!is_authorized_bookmarks_ipc("about:blank", Some("https://evil.example/")));
+        assert!(!is_authorized_bookmarks_ipc("about:blank", None));
+        // Etkin sekme, güncel revizyon ve preview.tab_id doğrulaması
+        assert!(validate_bookmark_ipc_precondition("import-html-pick", true, true, Some(3), 3, None, 7).is_ok());
+        assert!(validate_bookmark_ipc_precondition("import-html-pick", true, true, Some(2), 3, None, 7).is_err());
+        assert!(validate_bookmark_ipc_precondition("import-html-pick", true, true, None, 3, None, 7).is_err());
+        assert!(validate_bookmark_ipc_precondition("import-html-pick", false, true, Some(3), 3, None, 7).is_err());
+        assert!(validate_bookmark_ipc_precondition("import-html-cancel", true, true, Some(3), 3, Some(7), 7).is_ok());
+        assert!(validate_bookmark_ipc_precondition("import-html-cancel", true, true, Some(3), 3, Some(9), 7).is_err());
+        assert!(validate_bookmark_ipc_precondition("import-html-cancel", true, true, Some(3), 3, None, 7).is_err());
+        assert!(validate_bookmark_ipc_precondition("import-html-cancel", true, true, Some(2), 3, Some(7), 7).is_err());
+        assert!(validate_bookmark_ipc_precondition("export-html", false, true, Some(3), 3, None, 7).is_err());
+        assert!(validate_bookmark_ipc_precondition("export-html", true, false, Some(3), 3, None, 7).is_err());
+        // Taşma penceresi pencere sınırına sıkıştırma ve gerçek satır sayısı hesabı
+        assert_eq!(clamp_popup_x_to_window(900, 100, 800, 280), 616);
+        assert_eq!(clamp_popup_x_to_window(50, 100, 800, 280), 104);
+        assert_eq!(clamp_popup_x_to_window(120, 100, 200, 280), 100);
+        let h_10 = chrome_menu::overflow_menu_height(10, 20);
+        assert_eq!(overflow_actual_max_rows(h_10 as u32, 1.0, 20), 10);
+        assert_eq!(overflow_actual_max_rows((h_10 * 1.5).round() as u32, 1.5, 20), 10);
+        assert_eq!(overflow_actual_max_rows(120, 1.0, 20), 1);
+        assert_eq!(overflow_actual_max_rows(445, 1.2, 20), 10);
         assert!(is_valid_download_action_key("0-0123456789abcdef"));
         assert!(is_valid_download_action_key("123-fedcba9876543210"));
         assert!(!is_valid_download_action_key("0-0123456789ABCDEF"));
@@ -18373,7 +19212,6 @@ mod tests {
                     user_signed_in: false,
                     vault_state: crate::vault_locker::VaultLockState::Unlocked,
                     bookmarks_bar_open: false,
-                    bookmarks: Vec::new(),
                     toolbar_extensions: (0..ext_count)
                         .map(|i| ToolbarExtensionInfo {
                             name: format!("Ext {i}"),
@@ -18586,7 +19424,6 @@ mod tests {
                 user_signed_in: true,
                 vault_state: crate::vault_locker::VaultLockState::Unlocked,
                 bookmarks_bar_open: false,
-                bookmarks: Vec::new(),
                 toolbar_extensions: Vec::new(),
                 is_maximized: false,
                 theme_mode: if palette.is_dark {
@@ -19163,7 +20000,6 @@ mod tests {
             user_signed_in: false,
             vault_state: crate::vault_locker::VaultLockState::Uninitialized,
             bookmarks_bar_open: false,
-            bookmarks: Vec::new(),
             toolbar_extensions: Vec::new(),
             is_maximized: false,
             theme_mode: crate::theme::ThemeMode::Light,
@@ -19435,7 +20271,6 @@ mod tests {
             user_signed_in: false,
             vault_state: crate::vault_locker::VaultLockState::Uninitialized,
             bookmarks_bar_open: false,
-            bookmarks: Vec::new(),
             toolbar_extensions: Vec::new(),
             is_maximized: false,
             theme_mode: crate::theme::ThemeMode::Light,

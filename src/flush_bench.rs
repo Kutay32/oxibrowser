@@ -52,8 +52,10 @@ fn populate(b: &mut Browser) {
         .collect();
     b.profile.data.bookmarks = (0..2_000)
         .map(|i| Bookmark {
+            id: i + 1,
             title: format!("Bookmark {i}"),
             url: format!("https://bookmark-{i}.example/"),
+            folder: String::new(),
             created_at: 1_700_000_000 + i,
         })
         .collect();

@@ -167,6 +167,12 @@ cargo run -- https://example.com
 
 - Windows WebView2 üzerinde indirme paneli ve **Ctrl+J** alınan veri miktarını, hızı ve toplam boyut biliniyorsa yüzdeyi gösterir. Hız kararlı hale gelince kalan süre görünür. **İptal et** yalnızca seçilen aktarımı durdurur. Kaynak sekmeyi kapatmak da indirmeyi keser. Yerel destek yoksa ilerleme belirsiz gösterilir ve iptal düğmesi gizlenir.
 
+## Yer imleri
+
+`about:bookmarks` sayfasında **/** ile başlık, adres veya klasör ara. **Düzenle** ile klasör adını yazabilir veya mevcut bir klasörü seçebilirsin. **Geri al** son ekleme, düzenleme veya silme işlemini geri çevirir. Çubuğa sığmayan kayıtlar **Diğer yer imleri** menüsünde görünür.
+
+**HTML dışa aktar** ile HTTP ve HTTPS bağlantılarını Netscape HTML biçiminde kaydet. **HTML içe aktar** önizlemesinde yinelenen adresleri ve iç içe klasörlerin tek seviyeye nasıl dönüştürüleceğini kontrol edip onayla. Eski sürümler klasör bilgilerini kaybedebilir. Sürüm düşürmeden önce HTML yedeği al.
+
 ## Platform desteği ve sınırlamalar
 
 | Özellik | Windows | macOS | Linux | iOS |
@@ -247,7 +253,7 @@ GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerin
 | `about:version` | Sürüm ve yapı bilgisi |
 | `about:history` | Gelişmiş tarama geçmişi (zaman aralığı temizleme destekli) |
 | `about:downloads` | İndirilenler ve dosya yönetimi |
-| `about:bookmarks` | Yer imleri yönetimi |
+| `about:bookmarks` | Arama, tek seviyeli klasörler, düzenleme, geri alma ve HTML aktarımı |
 | `about:import` | Chrome / Edge salt-okunur geçmiş ve yer imi içe aktarma |
 | `about:import-bookmarks` | Chrome `Bookmarks` JSON içe aktarma |
 | `about:settings` | Tarayıcı ayarları |

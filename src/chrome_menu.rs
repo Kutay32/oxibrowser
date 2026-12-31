@@ -8,7 +8,12 @@ use tiny_skia::Pixmap;
 
 pub const POPUP_MENU_WIDTH: f32 = 304.0;
 pub const BOOKMARKS_BAR_HEIGHT: f32 = 30.0;
-const MAX_BOOKMARKS_BAR_ITEMS: usize = 8;
+pub const BOOKMARKS_OVERFLOW_SENTINEL: &str = "__oxi_bookmarks_overflow__";
+pub const OVERFLOW_MENU_WIDTH: f32 = 280.0;
+pub const OVERFLOW_ROW_H: f32 = 30.0;
+pub const OVERFLOW_HEADER_H: f32 = 26.0;
+pub const OVERFLOW_FOOTER_H: f32 = 34.0;
+pub const OVERFLOW_MAX_VISIBLE_ROWS: usize = 20;
 
 const PAD_X: f32 = 12.0;
 const CARD_W: f32 = POPUP_MENU_WIDTH - PAD_X * 2.0;
@@ -980,55 +985,251 @@ pub fn draw_popup_menu(
     );
 }
 
-/// Bookmarks Bar çip yerleşimini hesaplar: sabit `OxiVault` + en fazla 8 yer imi.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookmarksBarChip {
+    pub label: String,
+    pub url: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub is_overflow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibleBookmarksBar {
+    pub chips: Vec<BookmarksBarChip>,
+    /// İlk taşan kaydın kaynak `bookmarks` dilimindeki indeksi; taşma yoksa `None`.
+    pub overflow_start: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookmarksBarLayout {
+    pub chips: Vec<BookmarksBarChip>,
+    pub overflow: Vec<Bookmark>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BookmarksBarHit {
+    Url(String),
+    Overflow { anchor_x: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowMenuHit {
+    Bookmark(usize),
+    ManageAll,
+}
+
+fn bookmark_bar_label_and_width(bm: &Bookmark) -> (String, f32) {
+    let label = if bm.title.trim().is_empty() {
+        bm.url.trim().to_string()
+    } else {
+        bm.title.trim().to_string()
+    };
+    let char_count = label.chars().count().min(18) as f32;
+    let w = (char_count * 7.0 + 18.0).clamp(52.0, 146.0);
+    (label, w)
+}
+
+/// Bookmarks Bar görünür çip yerleşimini ilk taşmada durarak hesaplar.
+/// Taşan yer imlerini asla klonlamaz; taşma varsa kaynak dilimdeki başlangıç indeksini döndürür.
+pub fn layout_bookmarks_bar_visible(
+    bar_y: f32,
+    logical_width: f32,
+    bookmarks: &[Bookmark],
+) -> VisibleBookmarksBar {
+    let pad_x = 12.0;
+    let gap = 6.0;
+    let chip_h = 22.0;
+    let chip_y = bar_y + (BOOKMARKS_BAR_HEIGHT - chip_h) * 0.5;
+    let right_limit = (logical_width - pad_x).max(pad_x + 1.0);
+
+    let (overflow_label, overflow_w) = if logical_width < 460.0 {
+        ("Diğer ▾".to_string(), 68.0)
+    } else {
+        ("Diğer yer imleri ▾".to_string(), 132.0)
+    };
+
+    let mut chips: Vec<BookmarksBarChip> = Vec::new();
+    let mut x = pad_x;
+
+    let first_safe = bookmarks
+        .iter()
+        .enumerate()
+        .find(|(_, b)| is_safe_bookmark_url(&b.url));
+
+    // Sabit hızlı OxiVault çipi; dar genişlikte taşma düğmesiyle çakışmaması için yer bırak.
+    let vault_w = 78.0;
+    if x + vault_w <= right_limit {
+        let skip_vault_for_overflow = match first_safe {
+            None => false,
+            Some((first_idx, first_bm)) => {
+                let has_second = bookmarks[first_idx + 1..]
+                    .iter()
+                    .any(|b| is_safe_bookmark_url(&b.url));
+                if has_second {
+                    x + vault_w + gap + overflow_w > right_limit
+                } else {
+                    let (_, fw) = bookmark_bar_label_and_width(first_bm);
+                    x + vault_w + gap + fw > right_limit
+                        && x + vault_w + gap + overflow_w > right_limit
+                }
+            }
+        };
+        if !skip_vault_for_overflow {
+            chips.push(BookmarksBarChip {
+                label: "OxiVault".to_string(),
+                url: "about:vault".to_string(),
+                x,
+                y: chip_y,
+                w: vault_w,
+                h: chip_h,
+                is_overflow: false,
+            });
+            x += vault_w + gap;
+        }
+    }
+
+    let mut overflow_start: Option<usize> = None;
+    if let Some((start_idx, _)) = first_safe {
+        for (idx, bm) in bookmarks.iter().enumerate().skip(start_idx) {
+            if !is_safe_bookmark_url(&bm.url) {
+                continue;
+            }
+            let (label, w) = bookmark_bar_label_and_width(bm);
+            let has_more_safe = bookmarks[idx + 1..]
+                .iter()
+                .any(|b| is_safe_bookmark_url(&b.url));
+            let needed_right = if has_more_safe {
+                x + w + gap + overflow_w
+            } else {
+                x + w
+            };
+            if needed_right > right_limit {
+                overflow_start = Some(idx);
+                break;
+            }
+            chips.push(BookmarksBarChip {
+                label,
+                url: bm.url.clone(),
+                x,
+                y: chip_y,
+                w,
+                h: chip_h,
+                is_overflow: false,
+            });
+            x += w + gap;
+        }
+    }
+
+    if overflow_start.is_some() {
+        let avail = (right_limit - x).max(0.0);
+        let ow = if avail >= 1.0 {
+            overflow_w.min(avail)
+        } else {
+            // Hiçbir çip sığmadığında bile önceki çipin üzerine taşma düğmesini çekme.
+            0.0
+        };
+        if ow >= 1.0 {
+            chips.push(BookmarksBarChip {
+                label: overflow_label,
+                url: BOOKMARKS_OVERFLOW_SENTINEL.to_string(),
+                x,
+                y: chip_y,
+                w: ow,
+                h: chip_h,
+                is_overflow: true,
+            });
+        }
+    }
+
+    VisibleBookmarksBar {
+        chips,
+        overflow_start,
+    }
+}
+
+/// Taşma açılır menüsü için yalnızca `overflow_start` sonrasında kalan güvenli yer imlerini kopyalar.
+pub fn bookmarks_bar_overflow_from_start(
+    bookmarks: &[Bookmark],
+    overflow_start: Option<usize>,
+) -> Vec<Bookmark> {
+    let Some(start) = overflow_start else {
+        return Vec::new();
+    };
+    if start >= bookmarks.len() {
+        return Vec::new();
+    }
+    bookmarks[start..]
+        .iter()
+        .filter(|b| is_safe_bookmark_url(&b.url))
+        .cloned()
+        .collect()
+}
+
+/// Bookmarks Bar yerleşimini ortak genişlik hesabıyla üretir:
+/// sabit `OxiVault` çipi + sığan güvenli yer imleri + gerekirse taşma düğmesi (`Diğer yer imleri`).
+/// Görünen ve taşan öğeler aynı filtrelenmiş listeden üretilir.
+pub fn layout_bookmarks_bar(
+    bar_y: f32,
+    logical_width: f32,
+    bookmarks: &[Bookmark],
+) -> BookmarksBarLayout {
+    let visible = layout_bookmarks_bar_visible(bar_y, logical_width, bookmarks);
+    let overflow = bookmarks_bar_overflow_from_start(bookmarks, visible.overflow_start);
+    BookmarksBarLayout {
+        chips: visible.chips,
+        overflow,
+    }
+}
+
+pub fn hit_test_bookmarks_bar_chips(
+    mx: f32,
+    my: f32,
+    bar_y: f32,
+    logical_width: f32,
+    chips: &[BookmarksBarChip],
+) -> Option<BookmarksBarHit> {
+    if my < bar_y || my >= bar_y + BOOKMARKS_BAR_HEIGHT || mx < 0.0 || mx >= logical_width {
+        return None;
+    }
+    for chip in chips {
+        if mx >= chip.x && mx < chip.x + chip.w && my >= chip.y && my < chip.y + chip.h {
+            if chip.is_overflow {
+                return Some(BookmarksBarHit::Overflow { anchor_x: chip.x });
+            }
+            return Some(BookmarksBarHit::Url(chip.url.clone()));
+        }
+    }
+    None
+}
+
+/// Bookmarks Bar çip yerleşimini döndürür (görünen öğeler + gerekiyorsa taşma düğmesi).
 pub fn bookmarks_bar_items(
     bar_y: f32,
     logical_width: f32,
     bookmarks: &[Bookmark],
 ) -> Vec<(String, String, f32, f32, f32, f32)> {
-    let pad_x = 12.0;
-    let gap = 6.0;
-    let chip_h = 22.0;
-    let chip_y = bar_y + (BOOKMARKS_BAR_HEIGHT - chip_h) * 0.5;
-    let right_limit = (logical_width - pad_x).max(pad_x + 40.0);
+    layout_bookmarks_bar(bar_y, logical_width, bookmarks)
+        .chips
+        .into_iter()
+        .map(|c| (c.label, c.url, c.x, c.y, c.w, c.h))
+        .collect()
+}
 
-    let mut items: Vec<(String, String, f32, f32, f32, f32)> = Vec::new();
-    let mut x = pad_x;
-
-    // Sabit hızlı OxiVault çipi
-    let vault_w = 78.0;
-    if x + vault_w <= right_limit {
-        items.push((
-            "OxiVault".to_string(),
-            "about:vault".to_string(),
-            x,
-            chip_y,
-            vault_w,
-            chip_h,
-        ));
-        x += vault_w + gap;
+pub fn hit_test_bookmarks_bar_action(
+    mx: f32,
+    my: f32,
+    bar_y: f32,
+    logical_width: f32,
+    bookmarks: &[Bookmark],
+) -> Option<BookmarksBarHit> {
+    if my < bar_y || my >= bar_y + BOOKMARKS_BAR_HEIGHT || mx < 0.0 || mx >= logical_width {
+        return None;
     }
-
-    for bm in bookmarks
-        .iter()
-        .filter(|b| is_safe_bookmark_url(&b.url))
-        .take(MAX_BOOKMARKS_BAR_ITEMS)
-    {
-        let label = if bm.title.trim().is_empty() {
-            bm.url.trim().to_string()
-        } else {
-            bm.title.trim().to_string()
-        };
-        let char_count = label.chars().count().min(18) as f32;
-        let w = (char_count * 7.0 + 18.0).clamp(52.0, 146.0);
-        if x + w > right_limit {
-            break;
-        }
-        items.push((label, bm.url.clone(), x, chip_y, w, chip_h));
-        x += w + gap;
-    }
-
-    items
+    let visible = layout_bookmarks_bar_visible(bar_y, logical_width, bookmarks);
+    hit_test_bookmarks_bar_chips(mx, my, bar_y, logical_width, &visible.chips)
 }
 
 pub fn hit_test_bookmarks_bar(
@@ -1038,26 +1239,214 @@ pub fn hit_test_bookmarks_bar(
     logical_width: f32,
     bookmarks: &[Bookmark],
 ) -> Option<String> {
-    if my < bar_y || my >= bar_y + BOOKMARKS_BAR_HEIGHT || mx < 0.0 || mx >= logical_width {
+    match hit_test_bookmarks_bar_action(mx, my, bar_y, logical_width, bookmarks) {
+        Some(BookmarksBarHit::Url(url)) => Some(url),
+        Some(BookmarksBarHit::Overflow { .. }) | None => None,
+    }
+}
+
+pub fn overflow_menu_visible_rows(total_items: usize, max_visible_rows: usize) -> usize {
+    total_items.min(max_visible_rows.max(1))
+}
+
+pub fn overflow_menu_height(total_items: usize, max_visible_rows: usize) -> f32 {
+    let rows = overflow_menu_visible_rows(total_items, max_visible_rows).max(1) as f32;
+    OVERFLOW_HEADER_H + rows * OVERFLOW_ROW_H + 5.0 + OVERFLOW_FOOTER_H + 6.0
+}
+
+pub fn overflow_menu_row_hit(
+    mx: f32,
+    my: f32,
+    total_items: usize,
+    scroll: usize,
+    max_visible_rows: usize,
+) -> Option<OverflowMenuHit> {
+    let height = overflow_menu_height(total_items, max_visible_rows);
+    if mx < 0.0 || my < 0.0 || mx >= OVERFLOW_MENU_WIDTH || my >= height {
         return None;
     }
-    for (_, url, x, y, w, h) in bookmarks_bar_items(bar_y, logical_width, bookmarks) {
-        if mx >= x && mx < x + w && my >= y && my < y + h {
-            return Some(url);
+    let visible = overflow_menu_visible_rows(total_items, max_visible_rows);
+    let max_scroll = total_items.saturating_sub(visible);
+    let scroll = scroll.min(max_scroll);
+
+    let list_top = OVERFLOW_HEADER_H;
+    let list_bottom = list_top + visible.max(1) as f32 * OVERFLOW_ROW_H;
+    if my >= list_top && my < list_bottom && mx >= 6.0 && mx < OVERFLOW_MENU_WIDTH - 6.0 {
+        let row = ((my - list_top) / OVERFLOW_ROW_H) as usize;
+        let idx = scroll + row;
+        if idx < total_items {
+            return Some(OverflowMenuHit::Bookmark(idx));
         }
+    }
+
+    let footer_top = list_bottom + 5.0;
+    if my >= footer_top && my < footer_top + OVERFLOW_FOOTER_H {
+        return Some(OverflowMenuHit::ManageAll);
     }
     None
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_bookmarks_bar(
+pub fn draw_bookmarks_overflow_menu(
+    pixmap: &mut Pixmap,
+    width: u32,
+    height: u32,
+    items: &[Bookmark],
+    scroll: usize,
+    selected: Option<usize>,
+    max_visible_rows: usize,
+    scale: f32,
+    palette: &crate::theme::ThemePalette,
+) {
+    fill_solid_rect(pixmap, 0.0, 0.0, width as f32, height as f32, palette.popup_bg);
+
+    let visible = overflow_menu_visible_rows(items.len(), max_visible_rows);
+    let max_scroll = items.len().saturating_sub(visible);
+    let scroll = scroll.min(max_scroll);
+
+    let header_text = if items.len() > visible {
+        format!(
+            "Diğer yer imleri ({}-{} / {})",
+            scroll + 1,
+            (scroll + visible).min(items.len()),
+            items.len()
+        )
+    } else {
+        format!("Diğer yer imleri ({})", items.len())
+    };
+    crate::render::draw_ui_text(
+        pixmap,
+        &header_text,
+        12.0 * scale,
+        8.0 * scale,
+        (OVERFLOW_MENU_WIDTH - 24.0) * scale,
+        11.0 * scale,
+        palette.text_secondary,
+        TextAlign::Left,
+    );
+
+    let list_top = OVERFLOW_HEADER_H;
+    for row in 0..visible {
+        let idx = scroll + row;
+        let Some(bm) = items.get(idx) else { break };
+        let ry = list_top + row as f32 * OVERFLOW_ROW_H;
+        let is_selected = selected == Some(idx);
+        if is_selected {
+            fill_rounded_rect(
+                pixmap,
+                6.0 * scale,
+                (ry + 2.0) * scale,
+                (OVERFLOW_MENU_WIDTH - 12.0) * scale,
+                (OVERFLOW_ROW_H - 4.0) * scale,
+                7.0 * scale,
+                palette.popup_hover_bg,
+            );
+            stroke_rounded_rect(
+                pixmap,
+                6.0 * scale,
+                (ry + 2.0) * scale,
+                (OVERFLOW_MENU_WIDTH - 12.0) * scale,
+                (OVERFLOW_ROW_H - 4.0) * scale,
+                7.0 * scale,
+                1.2 * scale,
+                palette.url_bar_focus_border,
+            );
+        }
+        icons::draw_icon(
+            pixmap,
+            "star_outline",
+            12.0 * scale,
+            (ry + (OVERFLOW_ROW_H - 14.0) * 0.5) * scale,
+            14.0 * scale,
+            palette.icon_default,
+        );
+        let label = if bm.title.trim().is_empty() {
+            bm.url.trim()
+        } else {
+            bm.title.trim()
+        };
+        let has_folder = !bm.folder.trim().is_empty();
+        let text_max_w = if has_folder { 166.0 } else { 232.0 };
+        let fitted = fit_text_exact(label, 12.0 * scale, text_max_w * scale);
+        crate::render::draw_ui_text(
+            pixmap,
+            &fitted,
+            32.0 * scale,
+            (ry + (OVERFLOW_ROW_H - 12.0) * 0.5) * scale,
+            text_max_w * scale,
+            12.0 * scale,
+            palette.text_primary,
+            TextAlign::Left,
+        );
+        if has_folder {
+            let folder_txt = fit_text_exact(bm.folder.trim(), 10.0 * scale, 66.0 * scale);
+            crate::render::draw_ui_text(
+                pixmap,
+                &folder_txt,
+                (OVERFLOW_MENU_WIDTH - 78.0) * scale,
+                (ry + (OVERFLOW_ROW_H - 10.0) * 0.5) * scale,
+                66.0 * scale,
+                10.0 * scale,
+                palette.text_muted,
+                TextAlign::Right,
+            );
+        }
+    }
+
+    let list_bottom = list_top + visible.max(1) as f32 * OVERFLOW_ROW_H;
+    fill_solid_rect(
+        pixmap,
+        0.0,
+        (list_bottom + 2.0) * scale,
+        width as f32,
+        1.0 * scale,
+        palette.toolbar_border,
+    );
+    let footer_y = list_bottom + 5.0;
+    let manage_selected = selected == Some(items.len());
+    if manage_selected {
+        fill_rounded_rect(
+            pixmap,
+            6.0 * scale,
+            (footer_y + 2.0) * scale,
+            (OVERFLOW_MENU_WIDTH - 12.0) * scale,
+            (OVERFLOW_FOOTER_H - 4.0) * scale,
+            7.0 * scale,
+            palette.popup_hover_bg,
+        );
+    }
+    crate::render::draw_ui_text(
+        pixmap,
+        "Tüm yer imlerini yönet...",
+        14.0 * scale,
+        (footer_y + (OVERFLOW_FOOTER_H - 11.5) * 0.5) * scale,
+        (OVERFLOW_MENU_WIDTH - 28.0) * scale,
+        11.5 * scale,
+        palette.accent,
+        TextAlign::Left,
+    );
+
+    let logical_h = overflow_menu_height(items.len(), max_visible_rows);
+    stroke_rounded_rect(
+        pixmap,
+        0.5 * scale,
+        0.5 * scale,
+        (OVERFLOW_MENU_WIDTH - 1.0) * scale,
+        (logical_h - 1.0) * scale,
+        10.0 * scale,
+        1.0 * scale,
+        palette.popup_border,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bookmarks_bar_chips(
     pixmap: &mut Pixmap,
     width: u32,
     bar_y: f32,
-    bookmarks: &[Bookmark],
+    chips: &[BookmarksBarChip],
     hovered_url: Option<&str>,
     scale: f32,
-    logical_width: f32,
     palette: &crate::theme::ThemePalette,
 ) {
     fill_solid_rect(
@@ -1077,37 +1466,66 @@ pub fn draw_bookmarks_bar(
         palette.toolbar_border,
     );
 
-    for (label, url, x, y, w, h) in bookmarks_bar_items(bar_y, logical_width, bookmarks) {
-        let is_hover = hovered_url == Some(url.as_str());
-        let is_vault = url == "about:vault";
-        let bg = if is_vault {
+    for chip in chips {
+        let is_hover = hovered_url == Some(chip.url.as_str());
+        let is_vault = chip.url == "about:vault";
+        let bg = if is_vault || chip.is_overflow {
             if is_hover {
                 palette.btn_hover_bg
-            } else {
+            } else if is_vault {
                 palette.accent_soft
+            } else {
+                palette.popup_hover_bg
             }
         } else if is_hover {
             palette.popup_hover_bg
         } else {
             palette.toolbar_bg
         };
-        let fg = if is_vault {
+        let fg = if is_vault || chip.is_overflow {
             palette.accent
         } else {
             palette.text_secondary
         };
-        fill_rounded_rect(pixmap, x * scale, y * scale, w * scale, h * scale, 11.0 * scale, bg);
+        fill_rounded_rect(
+            pixmap,
+            chip.x * scale,
+            chip.y * scale,
+            chip.w * scale,
+            chip.h * scale,
+            11.0 * scale,
+            bg,
+        );
         crate::render::draw_ui_text(
             pixmap,
-            &label,
-            (x + 8.0) * scale,
-            (y + 5.0) * scale,
-            (w - 16.0).max(16.0) * scale,
+            &chip.label,
+            (chip.x + 8.0) * scale,
+            (chip.y + 5.0) * scale,
+            (chip.w - 16.0).max(16.0) * scale,
             11.0 * scale,
             fg,
-            TextAlign::Left,
+            if chip.is_overflow {
+                TextAlign::Center
+            } else {
+                TextAlign::Left
+            },
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bookmarks_bar(
+    pixmap: &mut Pixmap,
+    width: u32,
+    bar_y: f32,
+    bookmarks: &[Bookmark],
+    hovered_url: Option<&str>,
+    scale: f32,
+    logical_width: f32,
+    palette: &crate::theme::ThemePalette,
+) {
+    let visible = layout_bookmarks_bar_visible(bar_y, logical_width, bookmarks);
+    draw_bookmarks_bar_chips(pixmap, width, bar_y, &visible.chips, hovered_url, scale, palette);
 }
 
 #[cfg(test)]
@@ -1116,8 +1534,10 @@ mod tests {
 
     fn bm(title: &str, url: &str) -> Bookmark {
         Bookmark {
+            id: 0,
             title: title.to_string(),
             url: url.to_string(),
+            folder: String::new(),
             created_at: 1,
         }
     }
@@ -1262,18 +1682,120 @@ mod tests {
     }
 
     #[test]
-    fn bookmarks_bar_caps_at_8_items_plus_vault_and_clips_narrow_window() {
-        let bookmarks: Vec<Bookmark> = (0..15)
+    fn bookmarks_bar_overflow_reaches_all_20_items_at_800_1024_1366_within_two_clicks() {
+        let bookmarks: Vec<Bookmark> = (0..20)
             .map(|i| bm(&format!("Site {i}"), &format!("https://s{i}.example")))
             .collect();
-        let wide = bookmarks_bar_items(93.0, 2000.0, &bookmarks);
-        assert_eq!(wide.len(), MAX_BOOKMARKS_BAR_ITEMS + 1);
 
-        let narrow = bookmarks_bar_items(93.0, 260.0, &bookmarks);
-        assert!(narrow.len() < wide.len());
-        for (_, _, x, _, w, _) in narrow {
-            assert!(x + w <= 260.0);
+        for width in [800.0_f32, 1024.0_f32, 1366.0_f32] {
+            let bar_y = 93.0;
+            let layout = layout_bookmarks_bar(bar_y, width, &bookmarks);
+
+            // Çipler sınır içinde kalmalı ve çakışmamalı.
+            for (i, a) in layout.chips.iter().enumerate() {
+                assert!(a.x + a.w <= width - 12.0 + 0.01, "width={width} chip={a:?}");
+                for b in layout.chips.iter().skip(i + 1) {
+                    assert!(a.x + a.w <= b.x + 0.01, "overlap at width={width}");
+                }
+            }
+
+            let visible_urls: Vec<String> = layout
+                .chips
+                .iter()
+                .filter(|c| !c.is_overflow && c.url != "about:vault")
+                .map(|c| c.url.clone())
+                .collect();
+            let overflow_urls: Vec<String> =
+                layout.overflow.iter().map(|b| b.url.clone()).collect();
+            assert_eq!(visible_urls.len() + overflow_urls.len(), 20);
+
+            let mut all_reachable = visible_urls.clone();
+            if !overflow_urls.is_empty() {
+                let ov_chip = layout
+                    .chips
+                    .iter()
+                    .find(|c| c.is_overflow)
+                    .expect("taşma düğmesi ayrılmalı");
+                // 1. tıklama: taşma düğmesi
+                let hit = hit_test_bookmarks_bar_action(
+                    ov_chip.x + ov_chip.w * 0.5,
+                    ov_chip.y + ov_chip.h * 0.5,
+                    bar_y,
+                    width,
+                    &bookmarks,
+                );
+                assert!(matches!(hit, Some(BookmarksBarHit::Overflow { .. })));
+
+                // 2. tıklama: taşan menüdeki her kayıt tıklanabilir
+                let max_rows = OVERFLOW_MAX_VISIBLE_ROWS;
+                for idx in 0..overflow_urls.len() {
+                    let row_y = OVERFLOW_HEADER_H + idx as f32 * OVERFLOW_ROW_H + OVERFLOW_ROW_H * 0.5;
+                    assert_eq!(
+                        overflow_menu_row_hit(60.0, row_y, overflow_urls.len(), 0, max_rows),
+                        Some(OverflowMenuHit::Bookmark(idx))
+                    );
+                }
+                all_reachable.extend(overflow_urls);
+            }
+
+            let expected: Vec<String> = bookmarks.iter().map(|b| b.url.clone()).collect();
+            assert_eq!(all_reachable, expected, "width={width}");
         }
+
+        // Geniş ekranda 20 öğenin tamamı taşmadan sığmalı
+        let wide = layout_bookmarks_bar(93.0, 3200.0, &bookmarks);
+        assert!(wide.overflow.is_empty());
+        assert_eq!(wide.chips.len(), 21);
+
+        // Çok dar ekranlarda çipler asla çakışmamalı ve sınır içinde kalmalı
+        for narrow_w in [80.0_f32, 100.0, 120.0, 150.0, 200.0, 260.0, 459.0, 460.0] {
+            let narrow = layout_bookmarks_bar(93.0, narrow_w, &bookmarks);
+            assert!(!narrow.overflow.is_empty(), "narrow_w={narrow_w}");
+            for (i, a) in narrow.chips.iter().enumerate() {
+                assert!(
+                    a.x >= 12.0 - 0.01 && a.x + a.w <= narrow_w - 12.0 + 0.01,
+                    "bounds narrow_w={narrow_w} chip={a:?}"
+                );
+                for b in narrow.chips.iter().skip(i + 1) {
+                    assert!(
+                        a.x + a.w <= b.x + 0.01,
+                        "overlap narrow_w={narrow_w} a={a:?} b={b:?}"
+                    );
+                }
+            }
+            let vis = layout_bookmarks_bar_visible(93.0, narrow_w, &bookmarks);
+            assert_eq!(vis.chips, narrow.chips);
+            assert_eq!(
+                bookmarks_bar_overflow_from_start(&bookmarks, vis.overflow_start),
+                narrow.overflow
+            );
+        }
+    }
+
+    #[test]
+    fn visible_split_skips_unsafe_urls_and_matches_full_overflow_list() {
+        let bookmarks = vec![
+            bm("Bad1", "javascript:alert(1)"),
+            bm("Good1", "https://one.example"),
+            bm("Bad2", "data:text/html,hi"),
+            bm("Good2", "https://two.example"),
+            bm("Good3", "https://three.example"),
+            bm("Good4", "https://four.example"),
+        ];
+        let bar_y = 93.0;
+        let width = 320.0;
+        let vis = layout_bookmarks_bar_visible(bar_y, width, &bookmarks);
+        let ov = bookmarks_bar_overflow_from_start(&bookmarks, vis.overflow_start);
+        let full = layout_bookmarks_bar(bar_y, width, &bookmarks);
+        assert_eq!(vis.chips, full.chips);
+        assert_eq!(ov, full.overflow);
+        assert!(ov.iter().all(|b| is_safe_bookmark_url(&b.url)));
+        let visible_safe: usize = vis
+            .chips
+            .iter()
+            .filter(|c| !c.is_overflow && c.url != "about:vault")
+            .count();
+        assert_eq!(visible_safe + ov.len(), 4);
     }
 
     #[test]
