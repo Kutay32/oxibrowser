@@ -67,6 +67,13 @@ pub struct ClosedTab {
     pub pinned: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabSwitchResult {
+    pub found: bool,
+    pub active_changed: bool,
+    pub group_expanded: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bookmark {
     pub title: String,
@@ -216,6 +223,8 @@ pub struct BrowserSettings {
     #[serde(default)]
     pub vertical_tabs: bool,
     #[serde(default)]
+    pub ctrl_tab_mru: bool,
+    #[serde(default)]
     pub toolbar_pins: crate::navbar::ToolbarPins,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shield_enabled: Option<bool>,
@@ -246,6 +255,7 @@ impl Default for BrowserSettings {
             site_permissions: HashMap::new(),
             theme_mode: crate::theme::ThemeMode::System,
             vertical_tabs: false,
+            ctrl_tab_mru: false,
             toolbar_pins: crate::navbar::ToolbarPins::default(),
             shield_enabled: None,
             shield_https_only: false,
@@ -273,6 +283,8 @@ pub struct ProfileData {
     pub extensions: Vec<ExtensionItem>,
     #[serde(default)]
     pub session_tabs: Vec<Tab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_tab_mru: Vec<u32>,
     #[serde(default)]
     pub active_tab: usize,
 }
@@ -541,6 +553,10 @@ struct TabSnapshot {
     group_id: Option<u32>,
 }
 
+fn shared_slice_is_empty<T>(slice: &Shared<[T]>) -> bool {
+    slice.0.is_empty()
+}
+
 #[derive(Serialize)]
 struct ProfileSnapshot {
     tab_groups: Shared<[crate::tab_groups::TabGroup]>,
@@ -553,6 +569,8 @@ struct ProfileSnapshot {
     cookies: Shared<[CookieItem]>,
     extensions: Shared<[ExtensionItem]>,
     session_tabs: Shared<[TabSnapshot]>,
+    #[serde(skip_serializing_if = "shared_slice_is_empty")]
+    session_tab_mru: Shared<[u32]>,
     active_tab: usize,
 }
 
@@ -589,6 +607,7 @@ struct CachedProfileSnapshot {
     cookies: TrackedSlice<CookieItem>,
     extensions: TrackedSlice<ExtensionItem>,
     session_tabs: Shared<[TabSnapshot]>,
+    session_tab_mru: Shared<[u32]>,
     active_tab: usize,
 }
 
@@ -606,6 +625,7 @@ impl Default for CachedProfileSnapshot {
             cookies: TrackedSlice::default(),
             extensions: TrackedSlice::default(),
             session_tabs: empty_shared_slice(),
+            session_tab_mru: empty_shared_slice(),
             active_tab: 0,
         }
     }
@@ -740,6 +760,7 @@ impl CachedProfileSnapshot {
             cookies: refresh_tracked_slice_full(&mut self.cookies, &data.cookies, keep_rev),
             extensions: refresh_tracked_slice_full(&mut self.extensions, &data.extensions, keep_rev),
             session_tabs: refresh_session_tabs(&mut self.session_tabs, &data.session_tabs),
+            session_tab_mru: refresh_shared_slice(&mut self.session_tab_mru, &data.session_tab_mru),
             active_tab: data.active_tab,
         };
         self.active_tab = data.active_tab;
@@ -827,6 +848,7 @@ impl CachedProfileSnapshot {
                 &mut skipped_non_empty,
             ),
             session_tabs: refresh_session_tabs(&mut self.session_tabs, &data.session_tabs),
+            session_tab_mru: refresh_shared_slice(&mut self.session_tab_mru, &data.session_tab_mru),
             active_tab: data.active_tab,
         };
         self.active_tab = data.active_tab;
@@ -855,6 +877,10 @@ impl CachedProfileSnapshot {
         changed |= verify_tracked_slice(&mut self.extensions, &data.extensions);
         let (_, tabs_changed) = refresh_session_tabs_checked(&mut self.session_tabs, &data.session_tabs);
         changed |= tabs_changed;
+        if self.session_tab_mru.0.as_ref() != data.session_tab_mru.as_slice() {
+            self.session_tab_mru.0 = Arc::from(data.session_tab_mru.as_slice());
+            changed = true;
+        }
         if self.active_tab != data.active_tab {
             self.active_tab = data.active_tab;
             changed = true;
@@ -889,6 +915,7 @@ impl CachedProfileSnapshot {
             cookies: self.cookies.shared.clone(),
             extensions: self.extensions.shared.clone(),
             session_tabs: self.session_tabs.clone(),
+            session_tab_mru: self.session_tab_mru.clone(),
             active_tab: self.active_tab,
         }
     }
@@ -1291,6 +1318,7 @@ pub struct Browser {
     pub tab_groups: crate::tab_groups::TabGroupRegistry,
     sync_preview: Option<SyncPreview>,
     pub tabs: Vec<Tab>,
+    pub(crate) tab_mru: Vec<u32>,
     pub active_tab: usize,
     pub current_url: String,
     pub page_title: String,
@@ -1388,6 +1416,7 @@ impl Browser {
             cookies_rev: 0,
             ui_managed_fast_persist: false,
             tabs: Vec::new(),
+            tab_mru: Vec::new(),
             tab_groups: Default::default(),
             private_permissions: HashMap::new(),
             private_cookies: Vec::new(),
@@ -1463,6 +1492,112 @@ impl Browser {
 
     pub(crate) fn search_data_owner_id(&self) -> u64 {
         self.search_owner_id
+    }
+
+    pub fn window_owner_id(&self) -> u64 {
+        self.search_owner_id
+    }
+
+    pub fn mru_tab_ids_into(&self, out: &mut Vec<u32>) {
+        out.clear();
+        out.reserve(self.tabs.len());
+        if self.tabs.is_empty() {
+            return;
+        }
+        let use_set = self.tabs.len() > 16;
+        let open_ids: Option<std::collections::HashSet<u32>> =
+            use_set.then(|| self.tabs.iter().map(|t| t.id).collect());
+        let mut seen: Option<std::collections::HashSet<u32>> =
+            use_set.then(|| std::collections::HashSet::with_capacity(self.tabs.len()));
+        if let Some(active_id) = self.active_tab_id() {
+            out.push(active_id);
+            if let Some(ref mut s) = seen {
+                s.insert(active_id);
+            }
+        }
+        for &id in &self.tab_mru {
+            let is_open = match &open_ids {
+                Some(set) => set.contains(&id),
+                None => self.tabs.iter().any(|t| t.id == id),
+            };
+            if !is_open {
+                continue;
+            }
+            let is_new = match &mut seen {
+                Some(s) => s.insert(id),
+                None => !out.contains(&id),
+            };
+            if is_new {
+                out.push(id);
+            }
+        }
+        for tab in &self.tabs {
+            let is_new = match &mut seen {
+                Some(s) => s.insert(tab.id),
+                None => !out.contains(&tab.id),
+            };
+            if is_new {
+                out.push(tab.id);
+            }
+        }
+    }
+
+    pub fn mru_tab_ids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.mru_tab_ids_into(&mut out);
+        out
+    }
+
+    pub fn previous_active_tab_id(&self) -> Option<u32> {
+        let active_id = self.active_tab_id();
+        self.tab_mru
+            .iter()
+            .copied()
+            .find(|&id| Some(id) != active_id && self.tabs.iter().any(|t| t.id == id))
+    }
+
+    fn record_tab_mru(&mut self, id: u32) {
+        if self.tab_mru.first() == Some(&id) {
+            return;
+        }
+        if let Some(pos) = self.tab_mru.iter().position(|&existing| existing == id) {
+            self.tab_mru.remove(pos);
+        }
+        self.tab_mru.insert(0, id);
+    }
+
+    fn sanitize_session_tab_mru(
+        dst: &mut Vec<u32>,
+        session_tabs: &[Tab],
+        source_mru: &[u32],
+        persist_mru: bool,
+    ) {
+        dst.clear();
+        if !persist_mru || session_tabs.is_empty() {
+            return;
+        }
+        let use_set = session_tabs.len() > 16 || source_mru.len() > 16;
+        let open_ids: Option<std::collections::HashSet<u32>> =
+            use_set.then(|| session_tabs.iter().map(|t| t.id).collect());
+        let mut seen: Option<std::collections::HashSet<u32>> =
+            use_set.then(|| std::collections::HashSet::with_capacity(session_tabs.len()));
+        dst.reserve(source_mru.len().min(session_tabs.len()));
+        for &id in source_mru {
+            let is_open = match &open_ids {
+                Some(set) => set.contains(&id),
+                None => session_tabs.iter().any(|t| t.id == id),
+            };
+            if !is_open {
+                continue;
+            }
+            let is_new = match &mut seen {
+                Some(s) => s.insert(id),
+                None => !dst.contains(&id),
+            };
+            if is_new {
+                dst.push(id);
+            }
+        }
     }
 
     pub(crate) fn last_history_append(&self) -> Option<(u64, usize)> {
@@ -1739,6 +1874,7 @@ impl Browser {
         if let Some(url) = initial_url {
             if !self.profile.data.settings.restore_session {
                 self.tabs.clear();
+                self.tab_mru.clear();
                 self.active_tab = 0;
                 self.new_tab(url);
                 self.sync_active_tab_to_globals();
@@ -1765,6 +1901,12 @@ impl Browser {
             self.tab_groups = crate::tab_groups::TabGroupRegistry::restore(
                 &self.profile.data.tab_groups, &mut self.tabs,
             );
+            Self::sanitize_session_tab_mru(
+                &mut self.tab_mru,
+                &self.tabs,
+                &self.profile.data.session_tab_mru,
+                self.profile.data.settings.ctrl_tab_mru,
+            );
             self.active_tab = self
                 .profile
                 .data
@@ -1777,6 +1919,8 @@ impl Browser {
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);
+        } else {
+            self.tab_mru.clear();
         }
 
         if let Some(url) = initial_url {
@@ -1809,14 +1953,50 @@ impl Browser {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
-    pub fn switch_to_tab_id(&mut self, id: u32) -> bool {
+    pub fn switch_to_tab_id_detailed(&mut self, id: u32) -> TabSwitchResult {
         if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+            let group_id = self.tabs[index].group_id;
+            let expanded_by_tab = self.tab_groups.expand_group_for_tab(id);
+            let expanded_by_field = group_id.is_some_and(|gid| self.tab_groups.expand_group(gid));
+            let active_changed = self.active_tab != index;
             self.active_tab = index;
             self.sync_active_tab_to_globals();
-            true
+            TabSwitchResult {
+                found: true,
+                active_changed,
+                group_expanded: expanded_by_tab || expanded_by_field,
+            }
         } else {
-            false
+            TabSwitchResult {
+                found: false,
+                active_changed: false,
+                group_expanded: false,
+            }
         }
+    }
+
+    pub fn switch_to_tab_id_for_window(
+        &mut self,
+        expected_window_id: u64,
+        id: u32,
+    ) -> TabSwitchResult {
+        if expected_window_id != self.search_owner_id {
+            return TabSwitchResult {
+                found: false,
+                active_changed: false,
+                group_expanded: false,
+            };
+        }
+        self.switch_to_tab_id_detailed(id)
+    }
+
+    pub fn switch_to_tab_id(&mut self, id: u32) -> bool {
+        self.switch_to_tab_id_detailed(id).found
+    }
+
+    pub fn switch_to_previous_active_tab(&mut self) -> Option<u32> {
+        let prev_id = self.previous_active_tab_id()?;
+        self.switch_to_tab_id(prev_id).then_some(prev_id)
     }
 
     pub fn close_tab_by_id(&mut self, id: u32) -> bool {
@@ -1832,6 +2012,7 @@ impl Browser {
         }
         self.shield.clear_tab(id);
         let removed = self.tabs.remove(index);
+        self.tab_mru.retain(|&existing| existing != id);
         if index < self.active_tab { self.active_tab -= 1; }
         if removed.incognito && !self.tabs.iter().any(|tab| tab.incognito) {
             self.private_permissions.clear();
@@ -1898,12 +2079,10 @@ impl Browser {
     }
 
     pub fn switch_to_tab_index(&mut self, idx: usize) -> bool {
-        if idx >= self.tabs.len() {
+        let Some(id) = self.tabs.get(idx).map(|t| t.id) else {
             return false;
-        }
-        self.active_tab = idx;
-        self.sync_active_tab_to_globals();
-        true
+        };
+        self.switch_to_tab_id(id)
     }
 
     /// Sekmeyi yeni indekse taşır; sabitlenmiş (pinned) / normal grup sınırını korur
@@ -1943,13 +2122,13 @@ impl Browser {
         if self.tabs.is_empty() {
             return None;
         }
-        self.active_tab = if self.active_tab == 0 {
+        let idx = if self.active_tab == 0 {
             self.tabs.len() - 1
         } else {
             self.active_tab - 1
         };
-        self.sync_active_tab_to_globals();
-        self.active_tab_id()
+        let id = self.tabs[idx].id;
+        self.switch_to_tab_id(id).then_some(id)
     }
 
     pub fn toggle_bookmarks_bar(&mut self) -> bool {
@@ -1972,6 +2151,18 @@ impl Browser {
             crate::theme::ThemeMode::Dark => crate::theme::ThemeMode::System,
         };
         self.set_theme_mode(next);
+        next
+    }
+
+    pub fn toggle_ctrl_tab_mru(&mut self) -> bool {
+        let next = !self.profile.data.settings.ctrl_tab_mru;
+        self.profile.data.settings.ctrl_tab_mru = next;
+        self.status_message = if next {
+            "Ctrl+Tab sırası: Son kullanım (MRU).".to_string()
+        } else {
+            "Ctrl+Tab sırası: Sıralı sekme düzeni.".to_string()
+        };
+        self.persist_session_internal();
         next
     }
 
@@ -2156,6 +2347,10 @@ impl Browser {
             }
             "about:action/toggle-vertical-tabs" => {
                 self.toggle_vertical_tabs();
+                Some(self.finish_internal_action("about:settings"))
+            }
+            "about:action/toggle-ctrl-tab-mru" => {
+                self.toggle_ctrl_tab_mru();
                 Some(self.finish_internal_action("about:settings"))
             }
             "about:action/reset-toolbar-pins" => {
@@ -4141,10 +4336,17 @@ impl Browser {
         let path = self.snapshot_path();
         let mut data = self.profile.data.clone();
         if !self.tabs.is_empty() {
-            Self::store_session(&mut data, &self.tabs, self.active_tab, &self.tab_groups);
+            Self::store_session(&mut data, &self.tabs, self.active_tab, &self.tab_groups, &self.tab_mru);
         }
         data.passwords.clear();
         data.session_tabs.retain(|tab| !tab.incognito);
+        let prev_mru = data.session_tab_mru.clone();
+        Self::sanitize_session_tab_mru(
+            &mut data.session_tab_mru,
+            &data.session_tabs,
+            &prev_mru,
+            data.settings.ctrl_tab_mru,
+        );
         data.cookies.clear();
         data.extensions.clear();
         let bytes = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
@@ -4402,7 +4604,7 @@ impl Browser {
         }
         let new_count = tabs.len() - self.tabs.len();
         if !tabs.is_empty() {
-            Self::store_session(&mut staged.data, &tabs, active, &groups);
+            Self::store_session(&mut staged.data, &tabs, active, &groups, &self.tab_mru);
         }
         staged.save()?;
         let bm_len_changed = self.profile.data.bookmarks.len() != staged.data.bookmarks.len();
@@ -4418,6 +4620,8 @@ impl Browser {
         self.tabs = tabs;
         self.active_tab = active;
         self.next_tab_id = next_id;
+        let prev_mru = self.tab_mru.clone();
+        Self::sanitize_session_tab_mru(&mut self.tab_mru, &self.tabs, &prev_mru, true);
         self.sync_active_tab_to_globals();
         Ok(format!("{added} yer imi ve geçmiş kaydı, {new_count} sekme eklendi."))
     }
@@ -4690,13 +4894,13 @@ impl Browser {
 
     pub fn persist_session(&mut self) {
         self.tab_groups.sync_with_tabs(&mut self.tabs);
-        Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab, &self.tab_groups);
+        Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab, &self.tab_groups, &self.tab_mru);
         self.profile.save_background();
     }
 
     pub(crate) fn persist_session_ui(&mut self) {
         self.tab_groups.sync_with_tabs(&mut self.tabs);
-        Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab, &self.tab_groups);
+        Self::store_session(&mut self.profile.data, &self.tabs, self.active_tab, &self.tab_groups, &self.tab_mru);
         self.profile.save_session_background(
             self.bookmarks_rev,
             self.history_rev,
@@ -4757,7 +4961,13 @@ impl Browser {
         }
     }
 
-    fn store_session(data: &mut ProfileData, tabs: &[Tab], active: usize, groups: &crate::tab_groups::TabGroupRegistry) {
+    fn store_session(
+        data: &mut ProfileData,
+        tabs: &[Tab],
+        active: usize,
+        groups: &crate::tab_groups::TabGroupRegistry,
+        tab_mru: &[u32],
+    ) {
         let mut pos = 0usize;
         for tab in tabs.iter().filter(|tab| !tab.incognito && tab.url != "about:profile-save") {
             if let Some(dst) = data.session_tabs.get_mut(pos) {
@@ -4768,6 +4978,12 @@ impl Browser {
             pos += 1;
         }
         data.session_tabs.truncate(pos);
+        Self::sanitize_session_tab_mru(
+            &mut data.session_tab_mru,
+            &data.session_tabs,
+            tab_mru,
+            data.settings.ctrl_tab_mru,
+        );
         data.active_tab = tabs.get(active)
             .and_then(|selected| data.session_tabs.iter().position(|tab| tab.id == selected.id))
             .unwrap_or_else(|| active.min(data.session_tabs.len().saturating_sub(1)));
@@ -4813,6 +5029,7 @@ impl Browser {
 
     fn sync_active_tab_to_globals(&mut self) {
         if let Some(tab) = self.active_tab() {
+            let id = tab.id;
             let url = tab.url.clone();
             let title = tab.title.clone();
             let loading = tab.loading;
@@ -4820,6 +5037,9 @@ impl Browser {
             self.url_bar_text = url;
             self.page_title = title;
             self.loading = loading;
+            self.record_tab_mru(id);
+        } else {
+            self.tab_mru.clear();
         }
     }
 
@@ -5303,9 +5523,13 @@ impl Browser {
     pub fn close_tab(&mut self, index: usize) {
         if index < self.tabs.len() && self.tabs.len() > 1 {
             let removed = self.tabs.remove(index);
+            self.tab_mru.retain(|&existing| existing != removed.id);
             self.shield.clear_tab(removed.id);
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
+            }
+            if let Some(id) = self.active_tab_id() {
+                self.record_tab_mru(id);
             }
             self.reload_active_tab_without_history();
         }
@@ -5315,6 +5539,9 @@ impl Browser {
     pub fn switch_to_next_tab(&mut self) {
         if self.tabs.len() > 1 {
             self.active_tab = (self.active_tab + 1) % self.tabs.len();
+            if let Some(id) = self.active_tab_id() {
+                self.record_tab_mru(id);
+            }
             self.reload_active_tab_without_history();
         }
     }
@@ -5952,7 +6179,7 @@ document.addEventListener('click', function (e) {
                     <a class="pill-link {cls_theme_light}" href="about:action/set-theme/light">Açık</a>
                     <a class="pill-link {cls_theme_dark}" href="about:action/set-theme/dark">Koyu</a>
                 </div>
-                <div class="item-actions"><a href="about:action/toggle-vertical-tabs">{vertical_tabs_label}</a></div>
+                <div class="item-actions"><a href="about:action/toggle-vertical-tabs">{vertical_tabs_label}</a><a href="about:action/toggle-ctrl-tab-mru">{ctrl_tab_mru_label}</a></div>
             </li>
             <li>
                 <strong>Araç çubuğu kısayolları</strong>
@@ -6042,6 +6269,11 @@ document.addEventListener('click', function (e) {
                 "Dikey sekmeler: Açık (yatay sekmelere dön)"
             } else {
                 "Dikey sekmeler: Kapalı (sol kenar çubuğunu aç)"
+            },
+            ctrl_tab_mru_label = if settings.ctrl_tab_mru {
+                "Ctrl+Tab sırası: Son kullanım (sıralıya dön)"
+            } else {
+                "Ctrl+Tab sırası: Sıralı (son kullanım MRU aç)"
             },
             cls_welcome = if settings.home_url == "about:welcome" { "pill-active" } else { "" },
             cls_google = if settings.home_url == "https://www.google.com/" { "pill-active" } else { "" },
@@ -11900,5 +12132,93 @@ mod tests {
         assert_eq!(reloaded.data.history, legacy.history);
         assert_eq!(reloaded.data.settings, legacy.settings);
         assert_eq!(reloaded.data.active_tab, legacy.active_tab);
+    }
+
+    #[test]
+    fn phase_47_mru_persistence_window_guard_and_collapsed_group_reveal() {
+        let guard = TempProfileGuard::new("phase47_mru");
+        // Legacy profile without ctrl_tab_mru or session_tab_mru defaults to sequential Ctrl+Tab.
+        std::fs::write(
+            &guard.path,
+            r#"{"settings":{"restore_session":true,"home_url":"about:welcome"}}"#,
+        )
+        .unwrap();
+        let legacy = ProfileStore::load_from_path(guard.path.clone());
+        assert!(!legacy.data.settings.ctrl_tab_mru);
+        assert!(legacy.data.session_tab_mru.is_empty());
+
+        let mut b = Browser::with_profile(legacy);
+        let t1 = b.new_tab("https://one.example/");
+        let t2 = b.new_tab("https://two.example/");
+        let t3 = b.new_tab("https://three.example/");
+        let incog = b.new_tab_with_options("https://secret.example/", true);
+        let gid = b.tab_groups.create_group("Araştırma", crate::tab_groups::TabGroupColor::Teal);
+        assert!(b.tab_groups.assign_tab(t2, gid));
+        b.tab_mut(t2).unwrap().group_id = Some(gid);
+        assert!(b.tab_groups.toggle_collapse(gid));
+
+        assert!(b.switch_to_tab_id(t1));
+        assert!(b.switch_to_tab_id(t3));
+        assert_eq!(b.previous_active_tab_id(), Some(t1));
+        assert_eq!(b.switch_to_previous_active_tab(), Some(t1));
+        assert_eq!(b.previous_active_tab_id(), Some(t3));
+
+        // Closing previous active tab falls back cleanly to next open MRU entry.
+        assert!(b.switch_to_tab_id(incog));
+        assert!(b.switch_to_tab_id(t3));
+        assert_eq!(b.previous_active_tab_id(), Some(incog));
+        assert!(b.close_tab_by_id(incog));
+        assert_eq!(b.previous_active_tab_id(), Some(t1));
+
+        // Wrong window owner or closed tab ID never switches.
+        let other_guard = TempProfileGuard::new("phase47_other_win");
+        let other = other_guard.browser();
+        assert_ne!(b.window_owner_id(), other.window_owner_id());
+        let wrong_win = b.switch_to_tab_id_for_window(other.window_owner_id(), t1);
+        assert!(!wrong_win.found && !wrong_win.active_changed);
+        let closed_res = b.switch_to_tab_id_for_window(b.window_owner_id(), incog);
+        assert!(!closed_res.found && !closed_res.active_changed);
+        assert_eq!(b.active_tab_id(), Some(t3));
+
+        // Switching to a tab in a collapsed group expands it and reveals it.
+        let reveal_res = b.switch_to_tab_id_for_window(b.window_owner_id(), t2);
+        assert!(reveal_res.found && reveal_res.active_changed && reveal_res.group_expanded);
+        assert!(!b.tab_groups.group(gid).unwrap().collapsed);
+        assert_eq!(b.active_tab_id(), Some(t2));
+        assert_eq!(b.previous_active_tab_id(), Some(t3));
+
+        // Default mode does not persist session_tab_mru.
+        b.persist_session();
+        assert!(b.profile.data.session_tab_mru.is_empty());
+
+        // Enabling ctrl_tab_mru persists sanitized MRU without incognito IDs.
+        let incog2 = b.new_tab_with_options("https://private2.example/", true);
+        assert!(b.toggle_ctrl_tab_mru());
+        assert!(b.switch_to_tab_id(t1));
+        b.persist_session();
+        assert!(!b.profile.data.session_tab_mru.contains(&incog2));
+        assert_eq!(b.profile.data.session_tab_mru, vec![t1, t2, t3]);
+        b.profile.flush().unwrap();
+
+        let mut restored = Browser::with_profile(ProfileStore::load_from_path(guard.path.clone()));
+        assert!(restored.profile.data.settings.ctrl_tab_mru);
+        restored.restore_session_or_welcome(None);
+        assert_eq!(restored.active_tab_id(), Some(t1));
+        assert_eq!(restored.previous_active_tab_id(), Some(t2));
+
+        // Settings action toggles ctrl_tab_mru off and clears persisted MRU.
+        let html = match restored.plan_navigation("about:action/toggle-ctrl-tab-mru") {
+            NavigationTarget::Html { url, html } => {
+                assert_eq!(url, "about:settings");
+                html
+            }
+            NavigationTarget::Url(_) => panic!("about:settings HTML bekleniyordu"),
+        };
+        assert!(!restored.profile.data.settings.ctrl_tab_mru);
+        assert!(restored.profile.data.session_tab_mru.is_empty());
+        assert!(html.contains("about:action/toggle-ctrl-tab-mru"));
+        restored.profile.flush().unwrap();
+        let disk_json = std::fs::read_to_string(&guard.path).unwrap();
+        assert!(!disk_json.contains("session_tab_mru"));
     }
 }

@@ -434,6 +434,24 @@ impl TabGroupRegistry {
         false
     }
 
+    pub fn expand_group(&mut self, group_id: u32) -> bool {
+        if let Some(idx) = self.group_position(group_id) {
+            if self.groups[idx].collapsed {
+                self.groups[idx].collapsed = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Verilen sekmeyi içeren daraltılmış grubu genişletir; değişiklik olduysa `true` döndürür.
+    pub fn expand_group_for_tab(&mut self, tab_id: u32) -> bool {
+        let Some(&gid) = self.tab_to_group.get(&tab_id) else {
+            return false;
+        };
+        self.expand_group(gid)
+    }
+
     pub fn remove_tab(&mut self, tab_id: u32) {
         self.unassign_tab(tab_id);
     }
@@ -1158,5 +1176,26 @@ mod tests {
         let g3 = reg.create_group("Üçüncü", TabGroupColor::Amber);
         assert_ne!(g3, new_id);
         assert_eq!(reg.group(g3).unwrap().title, "Üçüncü");
+    }
+
+    #[test]
+    fn expand_group_for_tab_reveals_collapsed_members_only_when_needed() {
+        let mut reg = TabGroupRegistry::default();
+        let g1 = reg.create_group("Araştırma", TabGroupColor::Blue);
+        let g2 = reg.create_group("Medya", TabGroupColor::Teal);
+        assert!(reg.assign_tab(10, g1));
+        assert!(reg.assign_tab(20, g1));
+        assert!(reg.assign_tab(30, g2));
+        assert!(reg.toggle_collapse(g1));
+
+        assert!(!reg.expand_group_for_tab(999));
+        assert!(!reg.expand_group_for_tab(30));
+        assert!(reg.group(g1).unwrap().collapsed);
+
+        assert!(reg.expand_group_for_tab(20));
+        assert!(!reg.group(g1).unwrap().collapsed);
+        assert!(!reg.expand_group_for_tab(10));
+        assert_eq!(reg.visible_tab_indices(&[10, 20, 30], Some(30)), vec![0, 1, 2]);
+        assert!(!reg.expand_group(999));
     }
 }

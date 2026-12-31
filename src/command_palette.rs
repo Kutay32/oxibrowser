@@ -14,6 +14,7 @@ pub const PALETTE_WIDTH: f32 = 520.0;
 pub const PALETTE_INPUT_HEIGHT: f32 = 46.0;
 pub const PALETTE_ROW_HEIGHT: f32 = 38.0;
 pub const PALETTE_MAX_ITEMS: usize = 8;
+pub const MAX_TAB_SEARCH_ITEMS: usize = 256;
 
 const PALETTE_PAD: f32 = 8.0;
 const PALETTE_DIVIDER: f32 = 1.0;
@@ -22,6 +23,8 @@ const MAX_QUERY_CHARS: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
     SwitchTab(u32),
+    SwitchPreviousTab,
+    ToggleCtrlTabMru,
     Navigate(String),
     NewTab,
     IncognitoTab,
@@ -43,6 +46,20 @@ pub enum CommandAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabResultMeta {
+    pub window_id: Option<u64>,
+    pub domain: String,
+    pub group_title: Option<String>,
+    pub group_color: Option<crate::tab_groups::TabGroupColor>,
+    pub pinned: bool,
+    pub audible: bool,
+    pub muted: bool,
+    pub active: bool,
+    pub sleeping: bool,
+    pub mru_rank: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandItem {
     pub title: String,
     pub subtitle: String,
@@ -50,6 +67,7 @@ pub struct CommandItem {
     pub badge: String,
     pub action: CommandAction,
     pub score: u16,
+    pub tab_meta: Option<TabResultMeta>,
 }
 
 /// Komut paletinin mantıksal piksel yüksekliğini hesaplar.
@@ -71,12 +89,114 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
+pub fn tab_result_scroll_for_selection(
+    item_count: usize,
+    selected: Option<usize>,
+    current_scroll: usize,
+) -> usize {
+    let max_scroll = item_count.saturating_sub(PALETTE_MAX_ITEMS);
+    let mut scroll = current_scroll.min(max_scroll);
+    if let Some(sel) = selected {
+        let clamped_sel = sel.min(item_count.saturating_sub(1));
+        if clamped_sel < scroll {
+            scroll = clamped_sel;
+        } else if clamped_sel >= scroll + PALETTE_MAX_ITEMS {
+            scroll = clamped_sel + 1 - PALETTE_MAX_ITEMS;
+        }
+    }
+    scroll.min(max_scroll)
+}
+
+pub fn extract_tab_domain(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let rest = if let Some(after) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        after
+    } else if let Some((scheme, after)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            after
+        } else if scheme.eq_ignore_ascii_case("about")
+            || scheme.eq_ignore_ascii_case("data")
+            || scheme.eq_ignore_ascii_case("file")
+        {
+            return Cow::Borrowed("");
+        } else {
+            return Cow::Owned(
+                url::Url::parse(trimmed)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                    .unwrap_or_default(),
+            );
+        }
+    } else {
+        if trimmed
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("about:"))
+            || trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+            || trimmed
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+        {
+            return Cow::Borrowed("");
+        }
+        return Cow::Owned(
+            url::Url::parse(trimmed)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                .unwrap_or_default(),
+        );
+    };
+    let auth_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty()
+        || !authority.is_ascii()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'@' | b'%' | b'[' | b']') || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Cow::Owned(
+            url::Url::parse(trimmed)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                .unwrap_or_default(),
+        );
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if !port.is_empty()
+                && (!port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err())
+            {
+                return Cow::Owned(
+                    url::Url::parse(trimmed)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                        .unwrap_or_default(),
+                );
+            }
+            h
+        }
+        None => authority,
+    };
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(host.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(host)
+    }
+}
+
 pub fn group_commands(query: &str, groups: &[crate::tab_groups::TabGroup], current: Option<u32>) -> Vec<CommandItem> {
     use crate::tab_groups::TabGroupColor::*;
     let mut items = Vec::new();
     let mut push = |title: String, action| items.push(CommandItem {
         title, subtitle: "grup ekle · grup ad <isim> · grup renk · grup çıkar".into(),
-        shortcut: String::new(), badge: "Grup".into(), action, score: 100,
+        shortcut: String::new(), badge: "Grup".into(), action, score: 100, tab_meta: None,
     });
     let query = query.trim();
     if !query.starts_with(['g', 'G']) { return items; }
@@ -114,11 +234,13 @@ enum QuickActionKind {
     ToggleTheme,
     ToggleVerticalTabs,
     ToggleSplitView,
+    SwitchPreviousTab,
     SnapLeft,
     SnapRight,
     ToggleFullscreen,
     TogglePinActiveTab,
     GroupActiveTab,
+    ToggleCtrlTabMru,
     OpenSettings,
     OpenHistory,
     OpenDownloads,
@@ -133,11 +255,13 @@ impl QuickActionKind {
             QuickActionKind::ToggleTheme => CommandAction::ToggleTheme,
             QuickActionKind::ToggleVerticalTabs => CommandAction::ToggleVerticalTabs,
             QuickActionKind::ToggleSplitView => CommandAction::ToggleSplitView,
+            QuickActionKind::SwitchPreviousTab => CommandAction::SwitchPreviousTab,
             QuickActionKind::SnapLeft => CommandAction::SnapLeft,
             QuickActionKind::SnapRight => CommandAction::SnapRight,
             QuickActionKind::ToggleFullscreen => CommandAction::ToggleFullscreen,
             QuickActionKind::TogglePinActiveTab => CommandAction::TogglePinActiveTab,
             QuickActionKind::GroupActiveTab => CommandAction::GroupActiveTab,
+            QuickActionKind::ToggleCtrlTabMru => CommandAction::ToggleCtrlTabMru,
             QuickActionKind::OpenSettings => CommandAction::OpenSettings,
             QuickActionKind::OpenHistory => CommandAction::OpenHistory,
             QuickActionKind::OpenDownloads => CommandAction::OpenDownloads,
@@ -166,6 +290,7 @@ impl QuickActionDef {
             badge: self.badge.to_string(),
             action: self.kind.into_action(),
             score,
+            tab_meta: None,
         }
     }
 }
@@ -222,6 +347,16 @@ const QUICK_ACTIONS: &[QuickActionDef] = &[
         score: 88,
     },
     QuickActionDef {
+        title: "Önceki etkin sekmeye dön",
+        title_lower: "önceki etkin sekmeye dön",
+        subtitle: "Son etkin sekmeye geri dön",
+        subtitle_lower: "son etkin sekmeye geri dön",
+        shortcut: "",
+        badge: "Sekme",
+        kind: QuickActionKind::SwitchPreviousTab,
+        score: 86,
+    },
+    QuickActionDef {
         title: "Sola yasla",
         title_lower: "sola yasla",
         subtitle: "Pencereyi ekranın sol yarısına yasla",
@@ -270,6 +405,16 @@ const QUICK_ACTIONS: &[QuickActionDef] = &[
         badge: "Sekme",
         kind: QuickActionKind::GroupActiveTab,
         score: 80,
+    },
+    QuickActionDef {
+        title: "Ctrl+Tab son kullanım sırası",
+        title_lower: "ctrl+tab son kullanım sırası",
+        subtitle: "Sıralı veya son kullanım (MRU) geçişi",
+        subtitle_lower: "sıralı veya son kullanım (mru) geçişi",
+        shortcut: "",
+        badge: "Görünüm",
+        kind: QuickActionKind::ToggleCtrlTabMru,
+        score: 79,
     },
     QuickActionDef {
         title: "Ayarlar",
@@ -1027,6 +1172,7 @@ impl PaletteIndex {
                         badge: "Sekme".to_string(),
                         action: CommandAction::SwitchTab(id),
                         score,
+                        tab_meta: None,
                     });
                 }
                 HitRef::Bookmark(idx) => {
@@ -1039,6 +1185,7 @@ impl PaletteIndex {
                         badge: "Yer İmi".to_string(),
                         action: CommandAction::Navigate(url.to_string()),
                         score,
+                        tab_meta: None,
                     });
                 }
                 HitRef::History(idx) => {
@@ -1051,6 +1198,7 @@ impl PaletteIndex {
                         badge: "Geçmiş".to_string(),
                         action: CommandAction::Navigate(url.to_string()),
                         score,
+                        tab_meta: None,
                     });
                 }
             }
@@ -1108,7 +1256,11 @@ pub(crate) struct PaletteCache {
     history_build_count: u64,
     query_buf: String,
     title_buf: String,
+    domain_buf: String,
+    group_buf: String,
     sec_buf: String,
+    mru_buf: Vec<u32>,
+    mru_rank_map: HashMap<u32, usize>,
 }
 
 impl PaletteCache {
@@ -1229,6 +1381,407 @@ impl PaletteCache {
         actions.truncate(cap);
         actions
     }
+
+    fn tab_recency_bonus(mru_rank: Option<usize>) -> u16 {
+        match mru_rank {
+            Some(1) => 30,
+            Some(0) => 1,
+            Some(rank) => 28usize.saturating_sub(rank.min(27)) as u16,
+            None => 0,
+        }
+    }
+
+    fn tab_badge_for_rank(active: bool, mru_rank: Option<usize>) -> &'static str {
+        if active || mru_rank == Some(0) {
+            "Etkin"
+        } else if mru_rank == Some(1) {
+            "Önceki"
+        } else if mru_rank.is_some_and(|r| r <= 4) {
+            "Son"
+        } else {
+            "Sekme"
+        }
+    }
+
+    fn build_rich_tab_item(
+        browser: &crate::browser::Browser,
+        tab: &crate::browser::Tab,
+        window_id: u64,
+        active_id: Option<u32>,
+        sleeping_ids: Option<&HashSet<u32>>,
+        mru_rank: Option<usize>,
+        score: u16,
+    ) -> CommandItem {
+        let domain = extract_tab_domain(&tab.url).into_owned();
+        let group = browser.tab_groups.group_for_tab(tab.id).or_else(|| {
+            tab.group_id.and_then(|gid| browser.tab_groups.group(gid))
+        });
+        let group_title = group.map(|g| g.title.clone()).filter(|s| !s.is_empty());
+        let group_color = group.map(|g| g.color);
+        let active = active_id == Some(tab.id);
+        let sleeping = sleeping_ids.is_some_and(|set| set.contains(&tab.id));
+        let display_title = if tab.title.trim().is_empty() {
+            tab.url.as_str()
+        } else {
+            tab.title.as_str()
+        };
+        let host_or_url = if domain.is_empty() {
+            tab.url.as_str()
+        } else {
+            domain.as_str()
+        };
+        let subtitle = match group_title.as_deref() {
+            Some(gtitle) => format!("{host_or_url} · Grup: {gtitle}"),
+            None => host_or_url.to_string(),
+        };
+        let badge = Self::tab_badge_for_rank(active, mru_rank).to_string();
+        CommandItem {
+            title: display_title.to_string(),
+            subtitle,
+            shortcut: String::new(),
+            badge,
+            action: CommandAction::SwitchTab(tab.id),
+            score,
+            tab_meta: Some(TabResultMeta {
+                window_id: Some(window_id),
+                domain,
+                group_title,
+                group_color,
+                pinned: tab.pinned,
+                audible: tab.audible,
+                muted: tab.muted,
+                active,
+                sleeping,
+                mru_rank,
+            }),
+        }
+    }
+
+    fn rich_tab_match_score(
+        needle: &str,
+        needle_bytes: &[u8],
+        needle_first: u8,
+        title_lower: &str,
+        domain_lower: &str,
+        group_lower: &str,
+        url_lower: &str,
+        mru_rank: Option<usize>,
+        audible: bool,
+        pinned: bool,
+    ) -> Option<u16> {
+        let title_first = title_lower.as_bytes().first().copied().unwrap_or(0);
+        let domain_first = domain_lower.as_bytes().first().copied().unwrap_or(0);
+        let group_first = group_lower.as_bytes().first().copied().unwrap_or(0);
+        let tier = if title_first == needle_first
+            && title_lower.len() == needle.len()
+            && title_lower == needle
+        {
+            10u16
+        } else if !domain_lower.is_empty()
+            && domain_first == needle_first
+            && domain_lower.len() == needle.len()
+            && domain_lower == needle
+        {
+            9
+        } else if !group_lower.is_empty()
+            && group_first == needle_first
+            && group_lower.len() == needle.len()
+            && group_lower == needle
+        {
+            8
+        } else if title_first == needle_first && title_lower.starts_with(needle) {
+            7
+        } else if !domain_lower.is_empty()
+            && domain_first == needle_first
+            && domain_lower.starts_with(needle)
+        {
+            6
+        } else if !group_lower.is_empty()
+            && group_first == needle_first
+            && group_lower.starts_with(needle)
+        {
+            5
+        } else if contains_fast(title_lower, needle, needle_bytes) {
+            4
+        } else if !group_lower.is_empty() && contains_fast(group_lower, needle, needle_bytes) {
+            3
+        } else if !domain_lower.is_empty() && contains_fast(domain_lower, needle, needle_bytes) {
+            2
+        } else if contains_fast(url_lower, needle, needle_bytes) {
+            1
+        } else {
+            return None;
+        };
+        let tie = Self::tab_recency_bonus(mru_rank)
+            .saturating_add(u16::from(audible) * 2)
+            .saturating_add(u16::from(pinned));
+        Some(tier * 64 + tie.min(63))
+    }
+
+    pub(crate) fn mru_items_for_browser(
+        &mut self,
+        browser: &crate::browser::Browser,
+        sleeping_ids: Option<&HashSet<u32>>,
+    ) -> Vec<CommandItem> {
+        let window_id = browser.window_owner_id();
+        let active_id = browser.active_tab_id();
+        browser.mru_tab_ids_into(&mut self.mru_buf);
+        let mut items = Vec::with_capacity(self.mru_buf.len());
+        for (rank, &tab_id) in self.mru_buf.iter().enumerate() {
+            if let Some(tab) = browser.tab(tab_id) {
+                items.push(Self::build_rich_tab_item(
+                    browser,
+                    tab,
+                    window_id,
+                    active_id,
+                    sleeping_ids,
+                    Some(rank),
+                    (self.mru_buf.len().saturating_sub(rank)).min(u16::MAX as usize) as u16,
+                ));
+            }
+        }
+        items
+    }
+
+    /// Zengin sekme metaverisiyle (alan adı, grup, MRU sırası, sabitlenme, ses/sessiz, uyku)
+    /// komut paleti veya `@sekme` aramasını çalıştırır.
+    pub(crate) fn filter_for_browser_tabs_rich(
+        &mut self,
+        query: &str,
+        browser: &crate::browser::Browser,
+        sleeping_ids: Option<&HashSet<u32>>,
+        limit: usize,
+    ) -> Vec<CommandItem> {
+        let (tabs_only, needle) = parse_query_mode(query.trim(), &mut self.query_buf);
+        let cap = if tabs_only {
+            limit.min(MAX_TAB_SEARCH_ITEMS)
+        } else {
+            limit.min(PALETTE_MAX_ITEMS)
+        };
+        if cap == 0 {
+            return Vec::new();
+        }
+
+        let window_id = browser.window_owner_id();
+        let active_id = browser.active_tab_id();
+        browser.mru_tab_ids_into(&mut self.mru_buf);
+        self.mru_rank_map.clear();
+        self.mru_rank_map.reserve(self.mru_buf.len());
+        for (rank, &tab_id) in self.mru_buf.iter().enumerate() {
+            self.mru_rank_map.insert(tab_id, rank);
+        }
+
+        if tabs_only {
+            if needle.is_empty() {
+                let mut ordered: Vec<(u16, usize, Option<usize>)> =
+                    Vec::with_capacity(browser.tabs.len());
+                for (idx, tab) in browser.tabs.iter().enumerate() {
+                    let rank = self.mru_rank_map.get(&tab.id).copied();
+                    // Empty `@sekme` places the previous active tab (rank 1) first so
+                    // Ctrl+Shift+K + Enter returns straight to it, followed by active/MRU order.
+                    let key = match rank {
+                        Some(1) => 0u16,
+                        Some(0) => 1u16,
+                        Some(r) => (r + 1).min(u16::MAX as usize) as u16,
+                        None => u16::MAX,
+                    };
+                    ordered.push((key, idx, rank));
+                }
+                ordered.sort_by_key(|&(key, idx, _)| (key, idx));
+                return ordered
+                    .into_iter()
+                    .take(cap)
+                    .map(|(key, idx, rank)| {
+                        Self::build_rich_tab_item(
+                            browser,
+                            &browser.tabs[idx],
+                            window_id,
+                            active_id,
+                            sleeping_ids,
+                            rank,
+                            1000u16.saturating_sub(key),
+                        )
+                    })
+                    .collect();
+            }
+
+            let needle_bytes = needle.as_bytes();
+            let needle_first = needle_bytes[0];
+            let mut top: TopMatches<(usize, Option<usize>)> = TopMatches::new(cap);
+            for (idx, tab) in browser.tabs.iter().enumerate() {
+                let display_title = if tab.title.trim().is_empty() {
+                    tab.url.as_str()
+                } else {
+                    tab.title.as_str()
+                };
+                tr_lowercase_into(display_title, &mut self.title_buf);
+                let domain = extract_tab_domain(&tab.url);
+                tr_lowercase_into(domain.as_ref(), &mut self.domain_buf);
+                let group_title = browser
+                    .tab_groups
+                    .group_for_tab(tab.id)
+                    .or_else(|| tab.group_id.and_then(|gid| browser.tab_groups.group(gid)))
+                    .map(|g| g.title.as_str())
+                    .unwrap_or("");
+                tr_lowercase_into(group_title, &mut self.group_buf);
+                tr_lowercase_into(&tab.url, &mut self.sec_buf);
+                let mru_rank = self.mru_rank_map.get(&tab.id).copied();
+                if let Some(score) = Self::rich_tab_match_score(
+                    needle,
+                    needle_bytes,
+                    needle_first,
+                    &self.title_buf,
+                    &self.domain_buf,
+                    &self.group_buf,
+                    &self.sec_buf,
+                    mru_rank,
+                    tab.audible,
+                    tab.pinned,
+                ) {
+                    top.push(score, (idx, mru_rank));
+                }
+            }
+            return top
+                .items
+                .into_iter()
+                .map(|(score, (idx, rank))| {
+                    Self::build_rich_tab_item(
+                        browser,
+                        &browser.tabs[idx],
+                        window_id,
+                        active_id,
+                        sleeping_ids,
+                        rank,
+                        score,
+                    )
+                })
+                .collect();
+        }
+
+        let needle_owned = needle.to_owned();
+        let mut actions = group_commands(
+            query,
+            browser.tab_groups.groups(),
+            browser.active_tab().and_then(|t| t.group_id),
+        );
+        if actions.len() >= cap {
+            actions.truncate(cap);
+        } else {
+            let remaining = cap - actions.len();
+            if needle_owned.is_empty() {
+                let mut quick_and_tabs: Vec<CommandItem> = Vec::with_capacity(remaining);
+                for def in QUICK_ACTIONS {
+                    if quick_and_tabs.len() >= remaining {
+                        break;
+                    }
+                    quick_and_tabs.push(def.to_item(def.score));
+                }
+                actions.extend(quick_and_tabs);
+            } else {
+                let needle_str = needle_owned.as_str();
+                let needle_bytes = needle_str.as_bytes();
+                let needle_first = needle_bytes[0];
+                let mut tab_top: TopMatches<(usize, Option<usize>)> = TopMatches::new(remaining);
+                for (idx, tab) in browser.tabs.iter().enumerate() {
+                    let display_title = if tab.title.trim().is_empty() {
+                        tab.url.as_str()
+                    } else {
+                        tab.title.as_str()
+                    };
+                    tr_lowercase_into(display_title, &mut self.title_buf);
+                    let domain = extract_tab_domain(&tab.url);
+                    tr_lowercase_into(domain.as_ref(), &mut self.domain_buf);
+                    let group_title = browser
+                        .tab_groups
+                        .group_for_tab(tab.id)
+                        .or_else(|| tab.group_id.and_then(|gid| browser.tab_groups.group(gid)))
+                        .map(|g| g.title.as_str())
+                        .unwrap_or("");
+                    tr_lowercase_into(group_title, &mut self.group_buf);
+                    tr_lowercase_into(&tab.url, &mut self.sec_buf);
+                    let mru_rank = self.mru_rank_map.get(&tab.id).copied();
+                    if let Some(score) = Self::rich_tab_match_score(
+                        needle_str,
+                        needle_bytes,
+                        needle_first,
+                        &self.title_buf,
+                        &self.domain_buf,
+                        &self.group_buf,
+                        &self.sec_buf,
+                        mru_rank,
+                        tab.audible,
+                        tab.pinned,
+                    ) {
+                        tab_top.push(score, (idx, mru_rank));
+                    }
+                }
+                let mut merged = self.filter_for_browser(query, browser, remaining);
+                merged.retain(|item| !matches!(item.action, CommandAction::SwitchTab(_)));
+                // Filter out group commands already added above.
+                let group_len = actions.len();
+                merged.drain(0..group_len.min(merged.len()));
+                let mut rich_tabs: Vec<CommandItem> = tab_top
+                    .items
+                    .into_iter()
+                    .map(|(raw_score, (idx, rank))| {
+                        let tab = &browser.tabs[idx];
+                        // Map rich tab tier (1..=10) into command palette band (140..=540)
+                        // while preserving tie-break order.
+                        let tier = raw_score / 64;
+                        let mapped = match tier {
+                            10 => 540,
+                            9 => 520,
+                            8 => 500,
+                            7 => 440,
+                            6 => 420,
+                            5 => 400,
+                            4 => 340,
+                            3 => 320,
+                            2 => 300,
+                            _ => 240,
+                        };
+                        Self::build_rich_tab_item(
+                            browser,
+                            tab,
+                            window_id,
+                            active_id,
+                            sleeping_ids,
+                            rank,
+                            mapped,
+                        )
+                    })
+                    .collect();
+                merged.append(&mut rich_tabs);
+                merged.sort_by(|a, b| b.score.cmp(&a.score));
+                merged.truncate(remaining);
+                actions.extend(merged);
+            }
+        }
+
+        let active_pinned = browser.active_tab().is_some_and(|t| t.pinned);
+        let ctrl_tab_mru = browser.profile.data.settings.ctrl_tab_mru;
+        for item in &mut actions {
+            match item.action {
+                CommandAction::TogglePinActiveTab => {
+                    item.title = if active_pinned {
+                        "Sabitlemeyi kaldır".to_string()
+                    } else {
+                        "Sekmeyi sabitle".to_string()
+                    };
+                }
+                CommandAction::ToggleCtrlTabMru => {
+                    item.title = if ctrl_tab_mru {
+                        "Ctrl+Tab sırası: Son kullanım (sıralıya dön)".to_string()
+                    } else {
+                        "Ctrl+Tab sırası: Sıralı (son kullanım MRU aç)".to_string()
+                    };
+                }
+                _ => {}
+            }
+        }
+        actions.truncate(cap);
+        actions
+    }
 }
 
 fn filter_quick_and_tabs_parsed(
@@ -1312,6 +1865,7 @@ fn filter_quick_and_tabs_parsed(
                     badge: "Sekme".to_string(),
                     action: CommandAction::SwitchTab(id),
                     score,
+                    tab_meta: None,
                 });
             }
         }
@@ -1509,6 +2063,7 @@ pub fn filter_commands(
                     badge: "Sekme".to_string(),
                     action: CommandAction::SwitchTab(*id),
                     score,
+                    tab_meta: None,
                 });
             }
             HitRef::Bookmark(idx) => {
@@ -1521,6 +2076,7 @@ pub fn filter_commands(
                     badge: "Yer İmi".to_string(),
                     action: CommandAction::Navigate(url.clone()),
                     score,
+                    tab_meta: None,
                 });
             }
             HitRef::History(idx) => {
@@ -1533,6 +2089,7 @@ pub fn filter_commands(
                     badge: "Geçmiş".to_string(),
                     action: CommandAction::Navigate(url.clone()),
                     score,
+                    tab_meta: None,
                 });
             }
         }
@@ -1549,8 +2106,45 @@ pub fn draw_command_palette(
     is_dark: bool,
     scale: f32,
 ) {
+    draw_command_palette_with_scroll(pixmap, query, items, selected, 0, is_dark, scale);
+}
+
+fn format_tab_status_tags(meta: &TabResultMeta) -> String {
+    let mut tags = String::new();
+    let mut push = |label: &str| {
+        if !tags.is_empty() {
+            tags.push_str(" · ");
+        }
+        tags.push_str(label);
+    };
+    if meta.pinned {
+        push("Sabit");
+    }
+    if meta.muted {
+        push("Sessiz");
+    } else if meta.audible {
+        push("Ses");
+    }
+    if meta.sleeping {
+        push("Uyku");
+    }
+    tags
+}
+
+/// Komut paletini kaydırma penceresiyle verilen `pixmap` üzerine çizer.
+pub fn draw_command_palette_with_scroll(
+    pixmap: &mut tiny_skia::Pixmap,
+    query: &str,
+    items: &[CommandItem],
+    selected: Option<usize>,
+    scroll_offset: usize,
+    is_dark: bool,
+    scale: f32,
+) {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let visible = items.len().min(PALETTE_MAX_ITEMS);
+    let total = items.len();
+    let safe_scroll = scroll_offset.min(total.saturating_sub(PALETTE_MAX_ITEMS));
+    let visible = total.saturating_sub(safe_scroll).min(PALETTE_MAX_ITEMS);
     let w = PALETTE_WIDTH * s;
     let h = palette_height(visible) * s;
 
@@ -1587,6 +2181,7 @@ pub fn draw_command_palette(
 
     // Giriş alanı metni
     let input_font = 14.0 * s;
+    let counter_w = if total > PALETTE_MAX_ITEMS { 64.0 * s } else { 0.0 };
     let input_text = if query.is_empty() {
         "Komut yazın veya @sekme ile arayın…"
     } else {
@@ -1597,17 +2192,32 @@ pub fn draw_command_palette(
     } else {
         text_primary
     };
-    let fitted_input = fit_text_exact(input_text, input_font, (PALETTE_WIDTH - 36.0) * s);
+    let input_max_w = (PALETTE_WIDTH - 36.0) * s - counter_w;
+    let fitted_input = fit_text_exact(input_text, input_font, input_max_w);
     draw_ui_text(
         pixmap,
         &fitted_input,
         16.0 * s,
         (PALETTE_INPUT_HEIGHT - 18.0) * 0.5 * s,
-        (PALETTE_WIDTH - 36.0) * s,
+        input_max_w,
         input_font,
         input_color,
         TextAlign::Left,
     );
+    if total > PALETTE_MAX_ITEMS {
+        let cur = selected.map_or(0, |i| i.min(total - 1) + 1);
+        let counter = format!("{cur}/{total}");
+        draw_ui_text(
+            pixmap,
+            &counter,
+            PALETTE_WIDTH * s - counter_w - 14.0 * s,
+            (PALETTE_INPUT_HEIGHT - 14.0) * 0.5 * s,
+            counter_w,
+            10.5 * s,
+            text_secondary,
+            TextAlign::Right,
+        );
+    }
 
     if visible == 0 {
         return;
@@ -1627,9 +2237,10 @@ pub fn draw_command_palette(
     let list_top = (PALETTE_INPUT_HEIGHT + PALETTE_DIVIDER + PALETTE_PAD) * s;
     let row_h = PALETTE_ROW_HEIGHT * s;
 
-    for (idx, item) in items.iter().take(visible).enumerate() {
-        let ry = list_top + (idx as f32) * row_h;
-        let is_selected = selected == Some(idx);
+    for (row_idx, item) in items.iter().skip(safe_scroll).take(visible).enumerate() {
+        let abs_idx = safe_scroll + row_idx;
+        let ry = list_top + (row_idx as f32) * row_h;
+        let is_selected = selected == Some(abs_idx);
 
         if is_selected {
             fill_rounded_rect(
@@ -1656,7 +2267,19 @@ pub fn draw_command_palette(
         let badge_w = 56.0 * s;
         let badge_x = 18.0 * s;
         let badge_y = ry + (row_h - 20.0 * s) * 0.5;
-        fill_rounded_rect(pixmap, badge_x, badge_y, badge_w, 18.0 * s, 5.0 * s, badge_bg);
+        let is_accent_badge = item
+            .tab_meta
+            .as_ref()
+            .is_some_and(|m| m.active || m.mru_rank == Some(1));
+        fill_rounded_rect(
+            pixmap,
+            badge_x,
+            badge_y,
+            badge_w,
+            18.0 * s,
+            5.0 * s,
+            if is_accent_badge { accent } else { badge_bg },
+        );
         let fitted_badge = fit_text_exact(&item.badge, 10.0 * s, badge_w - 6.0 * s);
         draw_ui_text(
             pixmap,
@@ -1665,14 +2288,37 @@ pub fn draw_command_palette(
             badge_y + 3.0 * s,
             badge_w,
             10.0 * s,
-            badge_fg,
+            if is_accent_badge {
+                Color::new(255, 255, 255, 255)
+            } else {
+                badge_fg
+            },
             TextAlign::Center,
         );
 
-        // Başlık + kısayol
+        let right_label = if !item.shortcut.is_empty() {
+            Cow::Borrowed(item.shortcut.as_str())
+        } else if let Some(ref meta) = item.tab_meta {
+            let tags = format_tab_status_tags(meta);
+            if tags.is_empty() {
+                Cow::Borrowed("")
+            } else {
+                Cow::Owned(tags)
+            }
+        } else {
+            Cow::Borrowed("")
+        };
+
+        // Başlık + kısayol / durum etiketleri
         let title_x = badge_x + badge_w + 10.0 * s;
-        let shortcut_w = if item.shortcut.is_empty() { 0.0 } else { 90.0 * s };
-        let title_max_w = (PALETTE_WIDTH * s - title_x - shortcut_w - 18.0 * s).max(40.0 * s);
+        let right_w = if right_label.is_empty() {
+            0.0
+        } else if !item.shortcut.is_empty() {
+            90.0 * s
+        } else {
+            112.0 * s
+        };
+        let title_max_w = (PALETTE_WIDTH * s - title_x - right_w - 18.0 * s).max(40.0 * s);
         let fitted_title = fit_text_exact(&item.title, 12.5 * s, title_max_w);
         draw_ui_text(
             pixmap,
@@ -1686,29 +2332,44 @@ pub fn draw_command_palette(
         );
 
         if !item.subtitle.is_empty() {
-            let fitted_sub = fit_text_exact(&item.subtitle, 10.5 * s, title_max_w);
+            let mut sub_x = title_x;
+            let mut sub_max_w = title_max_w;
+            if let Some(color) = item.tab_meta.as_ref().and_then(|m| m.group_color) {
+                fill_rounded_rect(
+                    pixmap,
+                    sub_x,
+                    ry + 23.0 * s,
+                    6.0 * s,
+                    6.0 * s,
+                    3.0 * s,
+                    color.rgb(is_dark),
+                );
+                sub_x += 10.0 * s;
+                sub_max_w = (sub_max_w - 10.0 * s).max(30.0 * s);
+            }
+            let fitted_sub = fit_text_exact(&item.subtitle, 10.5 * s, sub_max_w);
             draw_ui_text(
                 pixmap,
                 &fitted_sub,
-                title_x,
+                sub_x,
                 ry + 20.0 * s,
-                title_max_w,
+                sub_max_w,
                 10.5 * s,
                 text_secondary,
                 TextAlign::Left,
             );
         }
 
-        if !item.shortcut.is_empty() {
-            let sx = PALETTE_WIDTH * s - shortcut_w - 16.0 * s;
-            let fitted_sc = fit_text_exact(&item.shortcut, 10.5 * s, shortcut_w);
+        if !right_label.is_empty() {
+            let sx = PALETTE_WIDTH * s - right_w - 16.0 * s;
+            let fitted_sc = fit_text_exact(&right_label, 10.0 * s, right_w);
             draw_ui_text(
                 pixmap,
                 &fitted_sc,
                 sx,
                 ry + 11.0 * s,
-                shortcut_w,
-                10.5 * s,
+                right_w,
+                10.0 * s,
                 text_secondary,
                 TextAlign::Right,
             );
@@ -2307,6 +2968,122 @@ mod tests {
         assert_eq!(cross.bookmark_build_count(), 2);
         assert_eq!(cross.history_build_count(), 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_47_rich_tab_search_filters_title_domain_group_and_distinguishes_state() {
+        use crate::browser::{Browser, ProfileStore};
+        use crate::tab_groups::TabGroupColor;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "oxibrowser-phase47-search-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for n in [50usize, 100] {
+            let mut b = Browser::with_profile(ProfileStore::load_from_path(
+                dir.join(format!("p-{n}.json")),
+            ));
+            let g_research = b.tab_groups.create_group("Araştırma", TabGroupColor::Blue);
+            let g_media = b.tab_groups.create_group("Medya", TabGroupColor::Rose);
+            let mut ids = Vec::with_capacity(n);
+            for i in 0..n {
+                let url = if i == 12 {
+                    "https://DOCS.RUST-LANG.ORG/book/".to_string()
+                } else {
+                    format!("https://site{}.example/page/{i}", i % 10)
+                };
+                let id = b.new_tab(&url);
+                let tab = b.tab_mut(id).unwrap();
+                tab.title = if i == 12 {
+                    "İstanbul Rust Rehberi".to_string()
+                } else {
+                    format!("Sekme {i:03} içerik")
+                };
+                tab.pinned = i < 2;
+                tab.audible = i == 7;
+                tab.muted = i == 9;
+                if i == 12 || i == 25 {
+                    tab.group_id = Some(g_research);
+                    b.tab_groups.assign_tab(id, g_research);
+                } else if i == 7 {
+                    tab.group_id = Some(g_media);
+                    b.tab_groups.assign_tab(id, g_media);
+                }
+                ids.push(id);
+            }
+            assert!(b.switch_to_tab_id(ids[7]));
+            assert!(b.switch_to_tab_id(ids[12]));
+            assert!(b.switch_to_tab_id(ids[0]));
+
+            let mut sleeping = HashSet::new();
+            sleeping.insert(ids[25]);
+
+            let mut cache = PaletteCache::new();
+            // Empty @sekme puts previous active tab (ids[12]) first, active (ids[0]) second.
+            let mru_list = cache.filter_for_browser_tabs_rich("@sekme ", &b, Some(&sleeping), MAX_TAB_SEARCH_ITEMS);
+            assert_eq!(mru_list.len(), n);
+            assert_eq!(mru_list[0].action, CommandAction::SwitchTab(ids[12]));
+            assert_eq!(mru_list[0].badge, "Önceki");
+            assert_eq!(mru_list[1].action, CommandAction::SwitchTab(ids[0]));
+            assert_eq!(mru_list[1].badge, "Etkin");
+            assert!(mru_list[1].tab_meta.as_ref().unwrap().pinned);
+            assert_eq!(mru_list[2].action, CommandAction::SwitchTab(ids[7]));
+            assert!(mru_list[2].tab_meta.as_ref().unwrap().audible);
+            assert!(mru_list.iter().all(|item| item.tab_meta.as_ref().unwrap().window_id == Some(b.window_owner_id())));
+
+            // Title search (Turkish dotted i).
+            let by_title = cache.filter_for_browser_tabs_rich("@sekme istanbul rust", &b, Some(&sleeping), MAX_TAB_SEARCH_ITEMS);
+            assert_eq!(by_title[0].action, CommandAction::SwitchTab(ids[12]));
+
+            // Domain search.
+            let by_domain = cache.filter_for_browser_tabs_rich("@sekme docs.rust-lang.org", &b, Some(&sleeping), MAX_TAB_SEARCH_ITEMS);
+            assert_eq!(by_domain[0].action, CommandAction::SwitchTab(ids[12]));
+            assert_eq!(by_domain[0].tab_meta.as_ref().unwrap().domain, "docs.rust-lang.org");
+
+            // Group search includes both sleeping and active group members.
+            let by_group = cache.filter_for_browser_tabs_rich("@sekme araştırma", &b, Some(&sleeping), MAX_TAB_SEARCH_ITEMS);
+            assert_eq!(by_group.len(), 2);
+            let sleeping_item = by_group.iter().find(|it| it.action == CommandAction::SwitchTab(ids[25])).unwrap();
+            assert!(sleeping_item.tab_meta.as_ref().unwrap().sleeping);
+            assert_eq!(sleeping_item.tab_meta.as_ref().unwrap().group_title.as_deref(), Some("Araştırma"));
+
+            // Status tags cover pinned, audible, muted, sleeping.
+            let muted_item = mru_list.iter().find(|it| it.action == CommandAction::SwitchTab(ids[9])).unwrap();
+            assert_eq!(format_tab_status_tags(muted_item.tab_meta.as_ref().unwrap()), "Sessiz");
+            assert_eq!(format_tab_status_tags(mru_list[1].tab_meta.as_ref().unwrap()), "Sabit");
+            assert_eq!(format_tab_status_tags(mru_list[2].tab_meta.as_ref().unwrap()), "Ses");
+            assert_eq!(format_tab_status_tags(sleeping_item.tab_meta.as_ref().unwrap()), "Uyku");
+
+            // General palette includes SwitchPreviousTab and ToggleCtrlTabMru.
+            assert!(cache
+                .filter_for_browser_tabs_rich("önceki etkin", &b, Some(&sleeping), PALETTE_MAX_ITEMS)
+                .iter()
+                .any(|it| it.action == CommandAction::SwitchPreviousTab));
+            assert!(cache
+                .filter_for_browser_tabs_rich("mru", &b, Some(&sleeping), PALETTE_MAX_ITEMS)
+                .iter()
+                .any(|it| it.action == CommandAction::ToggleCtrlTabMru));
+
+            // Scroll clamping and rendering with 50/100 rows.
+            let scroll = tab_result_scroll_for_selection(mru_list.len(), Some(n - 1), 0);
+            assert_eq!(scroll, n - PALETTE_MAX_ITEMS);
+            let h = palette_height(mru_list.len()).ceil() as u32;
+            let mut pixmap = tiny_skia::Pixmap::new(PALETTE_WIDTH as u32, h).unwrap();
+            draw_command_palette_with_scroll(&mut pixmap, "@sekme ", &mru_list, Some(0), 0, true, 1.0);
+            assert!(pixmap.pixel(20, 20).unwrap().alpha() > 0);
+            draw_command_palette_with_scroll(&mut pixmap, "@sekme ", &mru_list, Some(n - 1), scroll, false, 1.0);
+            assert!(pixmap.pixel(20, 20).unwrap().alpha() > 0);
+        }
+
+        assert_eq!(extract_tab_domain("HTTPS://Example.COM:8080/path?q=1"), "example.com");
+        assert_eq!(extract_tab_domain("about:settings"), "");
+        assert_eq!(extract_tab_domain("file:///C:/temp/a.html"), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

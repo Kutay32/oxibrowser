@@ -422,3 +422,184 @@ fn benchmark_quick_panels() {
         frame.save_png(root.join("settings.png")).unwrap();
     }
 }
+
+fn summarize_ns(case: &str, n: usize, mut samples: Vec<u128>) {
+    samples.sort_unstable();
+    let p50 = samples[samples.len() / 2];
+    let p95_idx = ((samples.len() * 95).div_ceil(100)).saturating_sub(1).min(samples.len() - 1);
+    let p95 = samples[p95_idx];
+    let max = *samples.last().unwrap();
+    println!(
+        "summary,{case},{n},p50_ms={:.3},p95_ms={:.3},max_ms={:.3}",
+        p50 as f64 / 1_000_000.0,
+        p95 as f64 / 1_000_000.0,
+        max as f64 / 1_000_000.0
+    );
+}
+
+#[test]
+#[ignore = "local tab search and switch timing (50/100 tabs)"]
+fn benchmark_tab_search_and_switch() {
+    use crate::command_palette::{CommandAction, PaletteCache, MAX_TAB_SEARCH_ITEMS};
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = FixtureDir(
+        std::env::temp_dir().join(format!("oxi-p47-bench-{}-{nonce}", std::process::id())),
+    );
+    std::fs::create_dir(&dir.0).unwrap();
+    let palette = ThemePalette::light();
+
+    for n in [50usize, 100] {
+        let (mut browser, cache) = fixture(n, dir.0.join(n.to_string()).join("profile.json"));
+        let owner_id = browser.window_owner_id();
+        let mut pal = PaletteCache::new();
+        let target_idx = n * 3 / 4;
+        let target_id = browser.tabs[target_idx].id;
+        browser.tabs[target_idx].title = "İstanbul Mimari Örneği".to_string();
+        browser.tabs[target_idx].url = "https://mimari.example.org/rehber".to_string();
+        let sleeping: HashSet<u32> = browser
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (i % 4 == 0).then_some(t.id))
+            .collect();
+
+        // Warmup + measure searches (title, domain, group, empty @sekme MRU).
+        for (label, query) in [
+            ("tab_search_mru", "@sekme "),
+            ("tab_search_title", "@sekme istanbul"),
+            ("tab_search_domain", "@sekme mimari.example.org"),
+            ("tab_search_group", "@sekme group 1"),
+        ] {
+            for _ in 0..WARMUP {
+                black_box(pal.filter_for_browser_tabs_rich(
+                    query,
+                    &browser,
+                    Some(&sleeping),
+                    MAX_TAB_SEARCH_ITEMS,
+                ));
+            }
+            let mut times = Vec::with_capacity(SAMPLES);
+            for i in 0..SAMPLES {
+                let start = Instant::now();
+                let res = black_box(pal.filter_for_browser_tabs_rich(
+                    query,
+                    &browser,
+                    Some(&sleeping),
+                    MAX_TAB_SEARCH_ITEMS,
+                ));
+                let ns = start.elapsed().as_nanos();
+                times.push(ns);
+                println!("timing,{label},{n},{i},{ns}");
+                if label == "tab_search_title" || label == "tab_search_domain" {
+                    assert_eq!(res[0].action, CommandAction::SwitchTab(target_id));
+                } else {
+                    assert!(!res.is_empty());
+                }
+            }
+            summarize_ns(label, n, times);
+        }
+
+        // 100 rapid ready-tab switches (horizontal + vertical chrome frame render, NO WebView wake/load).
+        let ids: Vec<u32> = browser.tabs.iter().map(|t| t.id).collect();
+        let mut h_frame = Pixmap::new(WIDTH as u32, TAB_STRIP_HEIGHT as u32).unwrap();
+        let mut v_frame = Pixmap::new(VERTICAL_SIDEBAR_WIDTH as u32, HEIGHT as u32).unwrap();
+        let mut switch_times = Vec::with_capacity(100);
+        let mut first = 0usize;
+        let mut v_scroll = 0.0f32;
+        for step in 0..100usize {
+            let next_id = ids[(step * 7 + 3) % n];
+            let start = Instant::now();
+            let res = browser.switch_to_tab_id_for_window(owner_id, next_id);
+            assert!(res.found);
+            let active_idx = browser.active_tab;
+            let active_id = browser.active_tab_id();
+            let layout = horizontal_tab_layout(n, active_idx, WIDTH, first, true);
+            first = layout.first_index;
+            let chrome = ChromeSnapshot::from_browser_visible(&browser, &layout, None, true, 0.0);
+            let icons = favicon_hits(&cache, &chrome, &layout, None, 0.0);
+            draw_tab_strip(
+                &mut h_frame,
+                WIDTH,
+                &chrome,
+                &layout,
+                &icons,
+                &browser.tab_groups,
+                Some(active_idx),
+                None,
+                false,
+                None,
+                None,
+                0.0,
+                0.0,
+                1.0,
+                WIDTH,
+                &palette,
+            );
+            let list = sidebar_layout(&browser.tab_groups, &ids, active_id, v_scroll);
+            v_scroll = list.scroll;
+            let v_chrome = ChromeSnapshot::from_browser_visible(
+                &browser,
+                &layout,
+                Some(&list),
+                true,
+                VERTICAL_SIDEBAR_WIDTH,
+            );
+            let v_icons = favicon_hits(
+                &cache,
+                &v_chrome,
+                &layout,
+                Some(&list),
+                VERTICAL_SIDEBAR_WIDTH,
+            );
+            draw_vertical_sidebar(
+                &mut v_frame,
+                &v_chrome,
+                &v_icons,
+                &browser.tab_groups,
+                &list,
+                VERTICAL_SIDEBAR_WIDTH,
+                TOP,
+                HEIGHT,
+                Some(active_idx),
+                None,
+                None,
+                1.0,
+                &palette,
+            );
+            let ns = start.elapsed().as_nanos();
+            switch_times.push(ns);
+            println!("timing,ready_tab_switch_frame,{n},{step},{ns}");
+            assert_eq!(browser.active_tab_id(), Some(next_id));
+            assert_eq!(browser.url_bar_text, browser.current_url);
+            assert_eq!(browser.page_title, browser.tabs[active_idx].title);
+            if let Some(gid) = browser.tabs[active_idx].group_id {
+                assert!(!browser.tab_groups.group(gid).unwrap().collapsed);
+            }
+            assert!(layout.slots.iter().any(|s| s.index == active_idx));
+            assert!(list.rows.iter().any(|r| r.tab_id == Some(next_id)));
+        }
+        assert_ne!(pixel_checksum(&h_frame), 0);
+        assert_ne!(pixel_checksum(&v_frame), 0);
+        summarize_ns("ready_tab_switch_frame", n, switch_times);
+
+        // Separately report sleeping-tab state transition (WebView wake / page load excluded).
+        let sleep_id = *sleeping.iter().next().unwrap();
+        let mut wake_meta_times = Vec::with_capacity(SAMPLES);
+        for i in 0..SAMPLES {
+            let start = Instant::now();
+            let res = browser.switch_to_tab_id_for_window(owner_id, sleep_id);
+            let ns = start.elapsed().as_nanos();
+            assert!(res.found);
+            wake_meta_times.push(ns);
+            println!("timing,sleeping_tab_state_only,{n},{i},{ns}");
+            let _ = browser.switch_to_previous_active_tab();
+        }
+        summarize_ns("sleeping_tab_state_only", n, wake_meta_times);
+        println!(
+            "note,tab_switch_scope,{n},ready_tab_switch_frame measures CPU chrome frame render only; WebView wake and page load require live Windows WebView2"
+        );
+    }
+}
