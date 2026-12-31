@@ -2,6 +2,13 @@
 #download-state { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: white; color: #0f172a; }
 #download-search { min-width: 0; flex: 1 1 240px; }
 li[data-download] { overflow-wrap: anywhere; content-visibility: auto; contain-intrinsic-size: auto 130px; }
+.dl-progress { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+.dl-progress progress { width: 180px; max-width: 100%; height: 10px; }
+.dl-progress-text, .dl-reason { display: block; color: #475569; }
+.dl-cancel-btn { padding: 4px 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #991b1b; cursor: pointer; font: inherit; }
+.dl-cancel-btn:hover { background: #fef2f2; border-color: #ef4444; }
+.dl-cancel-btn:disabled { opacity: 0.6; cursor: default; }
+[hidden] { display: none !important; }
 </style>
 <script>
 (() => {
@@ -9,27 +16,154 @@ li[data-download] { overflow-wrap: anywhere; content-visibility: auto; contain-i
   const status = document.getElementById('download-state');
   const empty = document.getElementById('download-empty');
   const fold = s => s.toLowerCase().replace(/ı/g, 'i').normalize('NFD').replace(/\u0307/g, '');
+  const SAFE_ACTION_KEY = /^\d+-[0-9a-f]{16}$/;
   const rows = Array.from(document.querySelectorAll('li[data-download]'), row => ({
-    row, text: fold(row.textContent)
+    row,
+    key: row.dataset.key || '',
+    text: fold(row.textContent)
   }));
+  const byKey = new Map();
+  const byOp = new Map();
+  for (const entry of rows) {
+    const id = Number(entry.row.dataset.opId);
+    if (id > 0) byOp.set(id, entry);
+    if (entry.key) byKey.set(entry.key, entry);
+  }
+  let count = 0;
   function filter() {
     const query = fold(search.value.trim());
-    let count = 0;
+    count = 0;
     for (const {row, text} of rows) {
       row.hidden = (status.value && row.dataset.download !== status.value) || !text.includes(query);
       if (!row.hidden) count++;
     }
     empty.hidden = !rows.length || count > 0;
   }
+  function applyLiveUpdate(u) {
+    if (!u || typeof u.key !== 'string') return false;
+    if (!SAFE_ACTION_KEY.test(u.key)) return false;
+    const entry = byOp.get(u.op_id) || byKey.get(u.key);
+    if (!entry) return false;
+    const row = entry.row;
+    const changedKey = entry.key !== u.key;
+    if (changedKey) {
+      byKey.delete(entry.key);
+      entry.key = row.dataset.key = u.key;
+      byKey.set(u.key, entry);
+      const remove = row.querySelector('a[href^="about:delete-download-"]');
+      if (remove) remove.href = 'about:delete-download-' + u.key;
+    }
+    if (typeof u.state_filter === 'string') {
+      row.dataset.download = u.state_filter;
+    }
+    const badge = row.querySelector('.dl-badge');
+    if (badge && typeof u.badge_cls === 'string' && typeof u.badge_text === 'string') {
+      badge.className = 'dl-badge ' + u.badge_cls;
+      badge.textContent = u.badge_text;
+    }
+    const reason = row.querySelector('.dl-reason');
+    if (reason) {
+      if (u.reason_text) {
+        reason.textContent = 'Neden: ' + u.reason_text;
+        reason.hidden = false;
+      } else {
+        reason.textContent = '';
+        reason.hidden = true;
+      }
+    }
+    const progWrap = row.querySelector('.dl-progress');
+    if (progWrap) {
+      progWrap.hidden = !u.show_progress;
+      const bar = progWrap.querySelector('progress');
+      if (bar) {
+        if (typeof u.progress_pct === 'number' && Number.isFinite(u.progress_pct)) {
+          bar.max = 100;
+          bar.value = Math.max(0, Math.min(100, u.progress_pct));
+        } else {
+          bar.removeAttribute('value');
+        }
+      }
+      const txt = progWrap.querySelector('.dl-progress-text');
+      if (txt && typeof u.progress_text === 'string') {
+        txt.textContent = u.progress_text;
+      }
+    }
+    const cancelBtn = row.querySelector('.dl-cancel-btn');
+    if (cancelBtn) {
+      if (u.show_cancel && typeof u.op_id === 'number' && SAFE_ACTION_KEY.test(u.key)) {
+        cancelBtn.dataset.cancelOp = String(u.op_id);
+        cancelBtn.dataset.actionKey = u.key;
+        if (changedKey) {
+          cancelBtn.disabled = false;
+          cancelBtn.textContent = 'İptal et';
+        }
+        cancelBtn.hidden = false;
+      } else {
+        cancelBtn.hidden = true;
+        cancelBtn.disabled = true;
+      }
+    }
+    const actions = row.querySelector('.item-actions');
+    if (actions && u.can_show && SAFE_ACTION_KEY.test(u.key)) {
+      const targetHref = 'about:show-download-' + u.key;
+      if (!actions.querySelector('a[href="' + targetHref + '"]')) {
+        const link = document.createElement('a');
+        link.href = targetHref;
+        link.textContent = 'Klasörde göster';
+        actions.insertBefore(link, actions.firstChild);
+      }
+    }
+    if (changedKey) {
+      const wasVisible = !row.hidden;
+      entry.text = fold(row.textContent);
+      row.hidden = (status.value && row.dataset.download !== status.value)
+        || !entry.text.includes(fold(search.value.trim()));
+      count += Number(!row.hidden) - Number(wasVisible);
+      empty.hidden = !rows.length || count > 0;
+    }
+    return true;
+  }
+  filter();
   search.addEventListener('input', filter);
   status.addEventListener('change', filter);
-  window.addEventListener('oxi-downloads-changed', () => {
+  document.addEventListener('click', (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest('.dl-cancel-btn') : null;
+    if (!btn || btn.disabled || btn.hidden) return;
+    const opId = Number(btn.dataset.cancelOp);
+    const key = btn.dataset.actionKey || '';
+    if (!Number.isSafeInteger(opId) || opId <= 0 || !SAFE_ACTION_KEY.test(key)) return;
+    if (window.ipc && window.ipc.postMessage) {
+      btn.disabled = true;
+      btn.textContent = 'İptal ediliyor…';
+      window.ipc.postMessage(JSON.stringify({ kind: 'download-cancel', op_id: opId, text: key }));
+    }
+  });
+  window.addEventListener('oxi-downloads-live', (ev) => {
+    const updates = Array.isArray(ev.detail) ? ev.detail : [];
+    let missingRow = false;
+    for (const u of updates) {
+      if (!applyLiveUpdate(u)) missingRow = true;
+    }
+    if (missingRow) {
+      const update = document.getElementById('download-update');
+      if (update) update.hidden = false;
+    }
+  });
+  let pending = false;
+  function refreshList() {
+    if (!pending || document.hidden) return;
+    pending = false;
     const update = document.getElementById('download-update');
     if (search.value || status.value || document.activeElement !== document.body) {
       update.hidden = false;
     } else {
       update.querySelector('a').click();
     }
+  }
+  document.addEventListener('visibilitychange', refreshList);
+  window.addEventListener('oxi-downloads-changed', () => {
+    pending = true;
+    refreshList();
   });
 })();
 </script>

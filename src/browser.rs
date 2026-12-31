@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_ZOOM_PERCENT: u16 = 100;
 pub const MAX_CLOSED_TABS: usize = 25;
@@ -102,6 +102,242 @@ pub struct DownloadItem {
     pub state: DownloadState,
     pub started_at: u64,
     pub finished_at: Option<u64>,
+}
+
+/// WebView2 veya uygulama kaynaklı kesilme/başarısızlık nedenleri.
+/// `DownloadItem` dışında bellekte tutulur; profil şeması ve `action_key` değişmez.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadInterruptReason {
+    #[default]
+    None,
+    Interrupted,
+    UserCanceled,
+    UserPaused,
+    UserShutdown,
+    DownloadProcessCrashed,
+    FileFailed,
+    FileAccessDenied,
+    FileNoSpace,
+    FileNameTooLong,
+    FileTooLarge,
+    FileMalicious,
+    FileTransientError,
+    FileBlockedByPolicy,
+    FileSecurityCheckFailed,
+    FileTooShort,
+    FileHashMismatch,
+    NetworkFailed,
+    NetworkTimeout,
+    NetworkDisconnected,
+    NetworkServerDown,
+    NetworkInvalidRequest,
+    ServerFailed,
+    ServerNoRange,
+    ServerBadContent,
+    ServerUnauthorized,
+    ServerCertificateProblem,
+    ServerForbidden,
+    ServerUnexpectedResponse,
+    ServerContentLengthMismatch,
+    ServerCrossOriginRedirect,
+    Unknown(i32),
+}
+
+impl DownloadInterruptReason {
+    pub fn label_tr(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Interrupted => Some("Kesildi"),
+            Self::UserCanceled => Some("İptal edildi"),
+            Self::UserPaused => Some("Duraklatıldı"),
+            Self::UserShutdown => Some("Uygulama kapatıldığı için kesildi"),
+            Self::DownloadProcessCrashed => Some("İndirme işlemi çöktü"),
+            Self::FileFailed => Some("Dosya yazılamadı"),
+            Self::FileAccessDenied => Some("Dosya erişimi reddedildi"),
+            Self::FileNoSpace => Some("Diskte yeterli alan yok"),
+            Self::FileNameTooLong => Some("Dosya adı çok uzun"),
+            Self::FileTooLarge => Some("Dosya boyut sınırını aşıyor"),
+            Self::FileMalicious => Some("Zararlı dosya olarak engellendi"),
+            Self::FileTransientError => Some("Geçici dosya hatası"),
+            Self::FileBlockedByPolicy => Some("İlke nedeniyle engellendi"),
+            Self::FileSecurityCheckFailed => Some("Güvenlik denetimi başarısız"),
+            Self::FileTooShort => Some("Dosya eksik alındı"),
+            Self::FileHashMismatch => Some("Dosya doğrulaması eşleşmedi"),
+            Self::NetworkFailed => Some("Ağ hatası"),
+            Self::NetworkTimeout => Some("Bağlantı zaman aşımına uğradı"),
+            Self::NetworkDisconnected => Some("Ağ bağlantısı kesildi"),
+            Self::NetworkServerDown => Some("Sunucuya ulaşılamıyor"),
+            Self::NetworkInvalidRequest => Some("Geçersiz ağ isteği"),
+            Self::ServerFailed => Some("Sunucu hatası"),
+            Self::ServerNoRange => Some("Sunucu parça devamını desteklemiyor"),
+            Self::ServerBadContent => Some("Sunucu geçersiz içerik döndürdü"),
+            Self::ServerUnauthorized => Some("Yetkilendirme gerekiyor"),
+            Self::ServerCertificateProblem => Some("Sunucu sertifika hatası"),
+            Self::ServerForbidden => Some("Erişim yasaklandı (403)"),
+            Self::ServerUnexpectedResponse => Some("Beklenmeyen sunucu yanıtı"),
+            Self::ServerContentLengthMismatch => Some("Sunucu içerik boyutu uyuşmadı"),
+            Self::ServerCrossOriginRedirect => Some("Farklı kaynak yönlendirmesi engellendi"),
+            Self::Unknown(_) => Some("Bilinmeyen indirme hatası"),
+        }
+    }
+
+    pub fn badge_label_tr(self) -> &'static str {
+        match self {
+            Self::Interrupted => "Kesildi",
+            Self::UserCanceled => "İptal edildi",
+            _ => "Başarısız",
+        }
+    }
+}
+
+/// `DownloadItem` dışında bellekte tutulan canlı ilerleme ve iptal özeti.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadLiveSnapshot {
+    pub op_id: u64,
+    pub received_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: Option<u64>,
+    pub eta_secs: Option<u64>,
+    pub can_cancel: bool,
+    pub interrupt_reason: DownloadInterruptReason,
+}
+
+/// `about:downloads` sayfasını yeniden yüklemeden ve filtreyi kaybetmeden
+/// yalnızca değişen satırları güncellemek için kullanılan yük.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DownloadLiveDomUpdate {
+    pub key: String,
+    pub op_id: u64,
+    pub state_filter: &'static str,
+    pub badge_cls: &'static str,
+    pub badge_text: &'static str,
+    pub reason_text: Option<&'static str>,
+    pub progress_text: String,
+    pub progress_pct: Option<u32>,
+    pub show_progress: bool,
+    pub show_cancel: bool,
+    pub can_show: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadSpeedEstimator {
+    first_at: Instant,
+    last_at: Instant,
+    last_bytes: u64,
+    ema_bps: Option<f64>,
+    sample_count: u32,
+    stable_samples: u32,
+}
+
+impl DownloadSpeedEstimator {
+    pub fn new(now: Instant, initial_bytes: u64) -> Self {
+        Self {
+            first_at: now,
+            last_at: now,
+            last_bytes: initial_bytes,
+            ema_bps: None,
+            sample_count: 0,
+            stable_samples: 0,
+        }
+    }
+
+    /// `(speed_bps, is_stable)` döner. Hız yeterince kararlı değilse ETA gösterilmemelidir.
+    pub fn update(&mut self, received_bytes: u64, now: Instant) -> (Option<u64>, bool) {
+        if received_bytes < self.last_bytes {
+            *self = Self::new(now, received_bytes);
+            return (None, false);
+        }
+        let dt = now.saturating_duration_since(self.last_at).as_secs_f64();
+        if dt < 0.2 {
+            return (self.current_speed_bps(), self.is_stable(now));
+        }
+        if received_bytes == self.last_bytes {
+            if dt >= 4.0 {
+                self.ema_bps = None;
+                self.stable_samples = 0;
+                return (None, false);
+            }
+            return (self.current_speed_bps(), self.is_stable(now));
+        }
+        let inst_bps = (received_bytes - self.last_bytes) as f64 / dt;
+        if let Some(prev) = self.ema_bps {
+            let rel_delta = (inst_bps - prev).abs() / prev.max(1.0);
+            if rel_delta <= 0.6 {
+                self.stable_samples = self.stable_samples.saturating_add(1);
+            } else {
+                self.stable_samples = 0;
+            }
+            self.ema_bps = Some(prev * 0.65 + inst_bps * 0.35);
+        } else {
+            self.ema_bps = Some(inst_bps);
+        }
+        self.sample_count = self.sample_count.saturating_add(1);
+        self.last_at = now;
+        self.last_bytes = received_bytes;
+        (self.current_speed_bps(), self.is_stable(now))
+    }
+
+    fn current_speed_bps(&self) -> Option<u64> {
+        self.ema_bps
+            .filter(|&v| v.is_finite() && v >= 1.0)
+            .map(|v| v.round() as u64)
+    }
+
+    fn is_stable(&self, now: Instant) -> bool {
+        self.ema_bps.is_some_and(|v| v.is_finite() && v >= 1.0)
+            && self.sample_count >= 2
+            && self.stable_samples >= 1
+            && now.saturating_duration_since(self.first_at).as_secs_f64() >= 1.0
+    }
+}
+
+struct DownloadLiveEntry {
+    op_id: u64,
+    record_idx: Option<usize>,
+    url: String,
+    path: Option<PathBuf>,
+    started_at: u64,
+    received_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+    speed_bps: Option<u64>,
+    eta_secs: Option<u64>,
+    can_cancel: bool,
+    interrupt_reason: DownloadInterruptReason,
+    estimator: Option<DownloadSpeedEstimator>,
+}
+
+impl DownloadLiveEntry {
+    fn snapshot(&self) -> DownloadLiveSnapshot {
+        DownloadLiveSnapshot {
+            op_id: self.op_id,
+            received_bytes: self.received_bytes,
+            total_bytes: self.total_bytes,
+            speed_bps: self.speed_bps,
+            eta_secs: self.eta_secs,
+            can_cancel: self.can_cancel,
+            interrupt_reason: self.interrupt_reason,
+        }
+    }
+
+    fn matches_item(&self, item: &DownloadItem) -> bool {
+        self.url == item.url
+            && self.path == item.path
+            && self.started_at == item.started_at
+    }
+}
+
+struct DownloadRowDescriptor {
+    key: String,
+    op_id: u64,
+    state_filter: &'static str,
+    badge_cls: &'static str,
+    badge_text: &'static str,
+    reason_text: Option<&'static str>,
+    progress_text: String,
+    progress_pct: Option<u32>,
+    show_progress: bool,
+    show_cancel: bool,
+    can_show: bool,
 }
 
 impl DownloadItem {
@@ -1344,6 +1580,8 @@ pub struct Browser {
     pending_downloads: Vec<PendingDownload>,
     ambiguous_download_failures: Vec<AmbiguousDownloadFailure>,
     next_download_id: u64,
+    download_live_by_op: HashMap<u64, DownloadLiveEntry>,
+    download_live_by_idx: HashMap<usize, u64>,
     pub pending_internal_navs: Vec<(u32, String)>,
     pub last_find_query: String,
     pub find_bar_active: bool,
@@ -1381,11 +1619,34 @@ impl Browser {
     pub fn with_profile(mut profile: ProfileStore) -> Self {
         let interrupted_at = now_secs();
         let mut interrupted_downloads = false;
-        for item in &mut profile.data.downloads {
+        let mut next_download_id = 1_u64;
+        let mut download_live_by_op = HashMap::new();
+        let mut download_live_by_idx = HashMap::new();
+        for (idx, item) in profile.data.downloads.iter_mut().enumerate() {
             if item.state == DownloadState::InProgress {
                 item.state = DownloadState::Failed;
                 item.finished_at.get_or_insert(interrupted_at);
                 interrupted_downloads = true;
+                let op_id = next_download_id;
+                next_download_id = next_download_id.saturating_add(1);
+                download_live_by_op.insert(
+                    op_id,
+                    DownloadLiveEntry {
+                        op_id,
+                        record_idx: Some(idx),
+                        url: item.url.clone(),
+                        path: item.path.clone(),
+                        started_at: item.started_at,
+                        received_bytes: None,
+                        total_bytes: None,
+                        speed_bps: None,
+                        eta_secs: None,
+                        can_cancel: false,
+                        interrupt_reason: DownloadInterruptReason::Interrupted,
+                        estimator: None,
+                    },
+                );
+                download_live_by_idx.insert(idx, op_id);
             }
         }
         if interrupted_downloads {
@@ -1441,7 +1702,9 @@ impl Browser {
             pending_new_tabs: Vec::new(),
             pending_downloads: Vec::new(),
             ambiguous_download_failures: Vec::new(),
-            next_download_id: 1,
+            next_download_id,
+            download_live_by_op,
+            download_live_by_idx,
             pending_internal_navs: Vec::new(),
             sync_preview: None,
             last_find_query: String::new(),
@@ -3447,7 +3710,438 @@ impl Browser {
             self.status_message = "Gizli indirme başladı".to_string();
             return;
         }
-        self.record_normal_download_started(url, path);
+        let _ = self.record_normal_download_started(url, path);
+    }
+
+    /// Yerel WebView2 indirme köprüsü için oturuma özgü kimlik üretir, bekleyen kaydı
+    /// ve (gizli olmayan sekmelerde) canlı telemetri girdisini oluşturur.
+    pub fn record_native_download_started(
+        &mut self,
+        tab_id: u32,
+        url: String,
+        path: PathBuf,
+    ) -> Option<u64> {
+        let tab = self.tab(tab_id)?;
+        let incognito = tab.incognito;
+        let op_id = self.next_download_id;
+        self.next_download_id = self.next_download_id.saturating_add(1);
+        self.pending_downloads.push(PendingDownload {
+            id: op_id,
+            tab_id,
+            url: url.clone(),
+            path: path.clone(),
+            incognito,
+        });
+        if incognito {
+            self.status_message = "Gizli indirme başladı".to_string();
+            return Some(op_id);
+        }
+        let idx = self.record_normal_download_started(url.clone(), path.clone());
+        let started_at = self.profile.data.downloads[idx].started_at;
+        self.download_live_by_op.insert(
+            op_id,
+            DownloadLiveEntry {
+                op_id,
+                record_idx: Some(idx),
+                url,
+                path: Some(path),
+                started_at,
+                received_bytes: None,
+                total_bytes: None,
+                speed_bps: None,
+                eta_secs: None,
+                can_cancel: true,
+                interrupt_reason: DownloadInterruptReason::None,
+                estimator: Some(DownloadSpeedEstimator::new(Instant::now(), 0)),
+            },
+        );
+        self.download_live_by_idx.insert(idx, op_id);
+        Some(op_id)
+    }
+
+    /// Canlı ilerlemeyi yalnızca bellekte günceller (parça başına disk yazımı yapmaz).
+    /// Gizli veya listeden kaldırılmış kayıtlar için `false` döner.
+    pub fn update_native_download_progress(
+        &mut self,
+        op_id: u64,
+        received_bytes: u64,
+        total_bytes: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let Some(entry) = self.download_live_by_op.get_mut(&op_id) else {
+            return false;
+        };
+        let normalized_total = total_bytes.filter(|&t| t > 0);
+        let clamped_received = normalized_total
+            .map_or(received_bytes, |t| received_bytes.min(t));
+        let estimator = entry
+            .estimator
+            .get_or_insert_with(|| DownloadSpeedEstimator::new(now, clamped_received));
+        let (speed_bps, is_stable) = estimator.update(clamped_received, now);
+        let eta_secs = match (is_stable, speed_bps, normalized_total) {
+            (true, Some(bps), Some(total)) if bps > 0 && total > clamped_received => {
+                let remaining = total.saturating_sub(clamped_received);
+                Some((remaining as f64 / bps as f64).ceil() as u64)
+            }
+            _ => None,
+        };
+        let changed = entry.received_bytes != Some(clamped_received)
+            || entry.total_bytes != normalized_total
+            || entry.speed_bps != speed_bps
+            || entry.eta_secs != eta_secs;
+        entry.received_bytes = Some(clamped_received);
+        entry.total_bytes = normalized_total;
+        entry.speed_bps = speed_bps;
+        entry.eta_secs = eta_secs;
+        changed && entry.record_idx.is_some()
+    }
+
+    /// Yerel WebView2 indirme işlemini oturuma özgü `op_id` ile kesinleştirir.
+    /// Disk yazımı yalnızca normal sekme durum geçişinde bir kez yapılır.
+    pub fn record_native_download_finished(
+        &mut self,
+        op_id: u64,
+        path: Option<PathBuf>,
+        success: bool,
+        interrupt_reason: DownloadInterruptReason,
+        received_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+    ) -> bool {
+        let Some(pending_pos) = self.pending_downloads.iter().position(|d| d.id == op_id) else {
+            return false;
+        };
+        let download = self.pending_downloads.remove(pending_pos);
+        let _ = self.resolve_download_id_in_ambiguous(
+            download.tab_id,
+            &download.url,
+            download.incognito,
+            download.id,
+        );
+        if download.incognito {
+            self.status_message = if success {
+                "Gizli indirme tamamlandı".to_string()
+            } else {
+                "Gizli indirme başarısız".to_string()
+            };
+            return false;
+        }
+        let target_state = if success {
+            DownloadState::Completed
+        } else {
+            DownloadState::Failed
+        };
+        let effective_reason = if success {
+            DownloadInterruptReason::None
+        } else if interrupt_reason == DownloadInterruptReason::None {
+            DownloadInterruptReason::Unknown(-1)
+        } else {
+            interrupt_reason
+        };
+        let finished_at = now_secs();
+        let mut normal_changed = false;
+        let bound_idx = self
+            .download_live_by_op
+            .get(&op_id)
+            .and_then(|entry| entry.record_idx);
+        if let Some(idx) = bound_idx {
+            let matches_entry = self.download_live_by_op.get(&op_id).is_some_and(|entry| {
+                self.profile.data.downloads.get(idx).is_some_and(|item| {
+                    item.state == DownloadState::InProgress && entry.matches_item(item)
+                })
+            });
+            if matches_entry {
+                if let Some(item) = self.profile.data.downloads.get_mut(idx) {
+                    item.state = target_state;
+                    item.finished_at = Some(finished_at);
+                    normal_changed = true;
+                }
+            }
+        }
+        if success && normal_changed {
+            if let (Some(idx), Some(path)) = (bound_idx, path.filter(|p| p.is_absolute())) {
+                self.profile.data.downloads[idx].path = Some(path.clone());
+                if let Some(entry) = self.download_live_by_op.get_mut(&op_id) {
+                    entry.path = Some(path);
+                }
+            }
+        }
+        let mut drop_unbound = false;
+        if let Some(entry) = self.download_live_by_op.get_mut(&op_id) {
+            entry.can_cancel = false;
+            entry.interrupt_reason = effective_reason;
+            entry.speed_bps = None;
+            entry.eta_secs = None;
+            entry.estimator = None;
+            if let Some(total) = total_bytes.filter(|&t| t > 0) {
+                entry.total_bytes = Some(total);
+            }
+            if let Some(received) = received_bytes {
+                entry.received_bytes = Some(entry.total_bytes.map_or(received, |t| received.min(t)));
+            } else if success {
+                if let Some(total) = entry.total_bytes {
+                    entry.received_bytes = Some(total);
+                }
+            }
+            drop_unbound = entry.record_idx.is_none();
+        }
+        if drop_unbound {
+            self.download_live_by_op.remove(&op_id);
+        }
+        if !normal_changed {
+            return false;
+        }
+        self.status_message = match (success, effective_reason) {
+            (true, _) => "İndirme tamamlandı".to_string(),
+            (false, DownloadInterruptReason::UserCanceled) => "İndirme iptal edildi".to_string(),
+            (false, DownloadInterruptReason::Interrupted) => "İndirme kesildi".to_string(),
+            (false, reason) => match reason.label_tr() {
+                Some(label) => format!("İndirme başarısız: {label}"),
+                None => "İndirme başarısız".to_string(),
+            },
+        };
+        self.profile.save_background();
+        true
+    }
+
+    /// Sekme kapanışı, uyku veya tarayıcı işlemi kaybında yerel COM abonelikleri temizlenen
+    /// işlemleri `pending_downloads`'tan çıkarır ve normal kaydı verilen Türkçe nedenle sonlandırır.
+    pub fn detach_native_downloads(
+        &mut self,
+        op_ids: &[u64],
+        reason: DownloadInterruptReason,
+    ) -> Vec<u64> {
+        let mut updated_normal = Vec::new();
+        let finished_at = now_secs();
+        let mut any_saved = false;
+        for &op_id in op_ids {
+            let Some(pos) = self.pending_downloads.iter().position(|d| d.id == op_id) else {
+                continue;
+            };
+            let download = self.pending_downloads.remove(pos);
+            let _ = self.resolve_download_id_in_ambiguous(
+                download.tab_id,
+                &download.url,
+                download.incognito,
+                download.id,
+            );
+            if download.incognito {
+                continue;
+            }
+            let mut changed = false;
+            let mut drop_unbound = false;
+            if let Some(entry) = self.download_live_by_op.get_mut(&op_id) {
+                entry.can_cancel = false;
+                entry.speed_bps = None;
+                entry.eta_secs = None;
+                entry.estimator = None;
+                entry.interrupt_reason = reason;
+                if let Some(idx) = entry.record_idx {
+                    if let Some(item) = self.profile.data.downloads.get_mut(idx) {
+                        if item.state == DownloadState::InProgress && entry.matches_item(item) {
+                            item.state = DownloadState::Failed;
+                            item.finished_at = Some(finished_at);
+                            changed = true;
+                        }
+                    }
+                } else {
+                    drop_unbound = true;
+                }
+            }
+            if drop_unbound {
+                self.download_live_by_op.remove(&op_id);
+            }
+            if changed {
+                updated_normal.push(op_id);
+                any_saved = true;
+            }
+        }
+        if any_saved {
+            self.status_message = match reason {
+                DownloadInterruptReason::DownloadProcessCrashed => "İndirme işlemi çöktü".to_string(),
+                _ => "İndirme kesildi".to_string(),
+            };
+            self.profile.save_background();
+        }
+        updated_normal
+    }
+
+    pub fn mark_native_download_uncancelable(&mut self, op_id: u64) -> bool {
+        let Some(entry) = self.download_live_by_op.get_mut(&op_id) else {
+            return false;
+        };
+        if !entry.can_cancel {
+            return false;
+        }
+        entry.can_cancel = false;
+        true
+    }
+
+    pub fn live_download_snapshot_for_index(
+        &self,
+        idx: usize,
+        item: &DownloadItem,
+    ) -> Option<DownloadLiveSnapshot> {
+        if self.download_live_by_idx.is_empty() {
+            return None;
+        }
+        let &op_id = self.download_live_by_idx.get(&idx)?;
+        let entry = self.download_live_by_op.get(&op_id)?;
+        if entry.record_idx != Some(idx) || !entry.matches_item(item) {
+            return None;
+        }
+        Some(entry.snapshot())
+    }
+
+    /// İptal isteğini işlem kimliği, satır sürümü/parmak izi ve güncel durum üzerinden doğrular.
+    pub fn verify_cancel_download_request(
+        &self,
+        op_id: u64,
+        action_key: Option<&str>,
+        quick_identity: Option<(usize, &str, Option<&std::path::Path>, u64)>,
+    ) -> bool {
+        let Some(entry) = self.download_live_by_op.get(&op_id) else {
+            return false;
+        };
+        if !entry.can_cancel {
+            return false;
+        }
+        let Some(idx) = entry.record_idx else {
+            return false;
+        };
+        let Some(item) = self.profile.data.downloads.get(idx) else {
+            return false;
+        };
+        if item.state != DownloadState::InProgress || !entry.matches_item(item) {
+            return false;
+        }
+        if let Some(expected_key) = action_key {
+            if item.action_key(idx) != expected_key {
+                return false;
+            }
+        }
+        if let Some((source_idx, url, path, started_at)) = quick_identity {
+            if source_idx != idx
+                || item.url != url
+                || item.path.as_deref() != path
+                || item.started_at != started_at
+            {
+                return false;
+            }
+        }
+        self.pending_downloads.iter().any(|p| {
+            p.id == op_id
+                && !p.incognito
+                && p.url == item.url
+                && item.path.as_ref().is_some_and(|path| path == &p.path)
+        })
+    }
+
+    fn describe_download_row(
+        idx: usize,
+        item: &DownloadItem,
+        live: Option<DownloadLiveSnapshot>,
+    ) -> DownloadRowDescriptor {
+        let key = item.action_key(idx);
+        let state_filter = match item.state {
+            DownloadState::InProgress => "active",
+            DownloadState::Completed => "complete",
+            DownloadState::Failed => "failed",
+        };
+        let (badge_cls, badge_text) = match item.state {
+            DownloadState::InProgress => ("badge-warn", "İndiriliyor"),
+            DownloadState::Completed => ("badge-ok", "Tamamlandı"),
+            DownloadState::Failed => (
+                "badge-err",
+                live.map(|info| info.interrupt_reason.badge_label_tr())
+                    .unwrap_or("Başarısız"),
+            ),
+        };
+        let reason_text = match item.state {
+            DownloadState::Failed => live.and_then(|info| match info.interrupt_reason {
+                DownloadInterruptReason::None
+                | DownloadInterruptReason::Interrupted
+                | DownloadInterruptReason::UserCanceled => None,
+                other => other.label_tr(),
+            }),
+            _ => None,
+        };
+        let (progress_text, progress_pct, show_progress, show_cancel, op_id) = match item.state {
+            DownloadState::InProgress => {
+                let (prog, speed_bps, eta_secs, can_cancel, op_id) = match live {
+                    Some(info) => {
+                        let prog = match info.received_bytes {
+                            Some(received) => crate::quick_panels::DownloadProgress::Known {
+                                received,
+                                total: info.total_bytes,
+                            },
+                            None => crate::quick_panels::DownloadProgress::Indeterminate,
+                        };
+                        (prog, info.speed_bps, info.eta_secs, info.can_cancel, info.op_id)
+                    }
+                    None => (
+                        crate::quick_panels::DownloadProgress::Indeterminate,
+                        None,
+                        None,
+                        false,
+                        0,
+                    ),
+                };
+                let (label, frac) = crate::quick_panels::format_live_download_progress(
+                    prog, speed_bps, eta_secs,
+                );
+                let pct = frac.map(|f| (f * 100.0).round() as u32);
+                (label, pct, true, can_cancel, op_id)
+            }
+            _ => (String::new(), None, false, false, live.map_or(0, |l| l.op_id)),
+        };
+        let can_show = item.state == DownloadState::Completed && item.path.is_some();
+        DownloadRowDescriptor {
+            key,
+            op_id,
+            state_filter,
+            badge_cls,
+            badge_text,
+            reason_text,
+            progress_text,
+            progress_pct,
+            show_progress,
+            show_cancel,
+            can_show,
+        }
+    }
+
+    /// Yalnızca verilen oturum işlem kimliklerine ait `about:downloads` satır güncellemelerini üretir.
+    pub fn download_live_dom_updates(&self, op_ids: &[u64]) -> Vec<DownloadLiveDomUpdate> {
+        let mut updates = Vec::with_capacity(op_ids.len());
+        for &op_id in op_ids {
+            let Some(entry) = self.download_live_by_op.get(&op_id) else {
+                continue;
+            };
+            let Some(idx) = entry.record_idx else {
+                continue;
+            };
+            let Some(item) = self.profile.data.downloads.get(idx) else {
+                continue;
+            };
+            if !entry.matches_item(item) {
+                continue;
+            }
+            let desc = Self::describe_download_row(idx, item, Some(entry.snapshot()));
+            updates.push(DownloadLiveDomUpdate {
+                key: desc.key,
+                op_id: desc.op_id,
+                state_filter: desc.state_filter,
+                badge_cls: desc.badge_cls,
+                badge_text: desc.badge_text,
+                reason_text: desc.reason_text,
+                progress_text: desc.progress_text,
+                progress_pct: desc.progress_pct,
+                show_progress: desc.show_progress,
+                show_cancel: desc.show_cancel,
+                can_show: desc.can_show,
+            });
+        }
+        updates
     }
 
     pub fn record_download_started(&mut self, url: String, path: PathBuf) {
@@ -3456,13 +4150,14 @@ impl Browser {
         }
     }
 
-    fn record_normal_download_started(&mut self, url: String, path: PathBuf) {
+    fn record_normal_download_started(&mut self, url: String, path: PathBuf) -> usize {
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("dosya")
             .to_string();
         let risk = crate::site_security::assess_download_risk(&url, &file_name);
+        let idx = self.profile.data.downloads.len();
         self.profile.data.downloads.push(DownloadItem {
             url: url.clone(),
             path: Some(path),
@@ -3477,6 +4172,7 @@ impl Browser {
             _ => format!("İndirme uyarısı ({}) — {}: {}", risk.label_tr, file_name, risk.reason),
         };
         self.profile.save_background();
+        idx
     }
 
     fn mark_normal_download_state(
@@ -3738,6 +4434,8 @@ impl Browser {
         self.profile.data.downloads.clear();
         self.pending_downloads.clear();
         self.ambiguous_download_failures.clear();
+        self.download_live_by_op.clear();
+        self.download_live_by_idx.clear();
         self.clear_cookie_records();
         self.status_message = "Geçmiş, indirme ve cookie kayıtları temizlendi".to_string();
         let _ = self.profile.save();
@@ -3914,12 +4612,43 @@ impl Browser {
         removed
     }
 
+    pub fn tab_has_active_download(&self, tab_id: u32) -> bool {
+        self.pending_downloads.iter().any(|item| item.tab_id == tab_id)
+    }
+
     pub fn delete_download_at(&mut self, idx: usize) -> bool {
         if idx >= self.profile.data.downloads.len() {
             self.status_message = "Geçersiz indirme kaydı indeksi".to_string();
             return false;
         }
+        if self.download_live_by_idx.contains_key(&idx)
+            && self.profile.data.downloads[idx].state == DownloadState::InProgress
+        {
+            self.status_message = "Önce indirmeyi iptal edin".into();
+            return false;
+        }
         let removed = self.profile.data.downloads.remove(idx);
+        let mut next_live_by_idx = HashMap::with_capacity(self.download_live_by_idx.len());
+        let mut dropped_ops = Vec::new();
+        for (&old_idx, &op_id) in &self.download_live_by_idx {
+            if old_idx == idx {
+                if let Some(entry) = self.download_live_by_op.get_mut(&op_id) {
+                    entry.record_idx = None;
+                    entry.can_cancel = false;
+                    dropped_ops.push(op_id);
+                }
+            } else {
+                let new_idx = if old_idx > idx { old_idx - 1 } else { old_idx };
+                if let Some(entry) = self.download_live_by_op.get_mut(&op_id) {
+                    entry.record_idx = Some(new_idx);
+                }
+                next_live_by_idx.insert(new_idx, op_id);
+            }
+        }
+        self.download_live_by_idx = next_live_by_idx;
+        for op_id in dropped_ops {
+            self.download_live_by_op.remove(&op_id);
+        }
         if removed.state == DownloadState::InProgress {
             let mut removed_ids = Vec::new();
             self.pending_downloads.retain(|pending| {
@@ -3942,10 +4671,37 @@ impl Browser {
 
     pub fn clear_completed_downloads(&mut self) -> usize {
         let before = self.profile.data.downloads.len();
-        self.profile
-            .data
-            .downloads
-            .retain(|item| item.state != DownloadState::Completed);
+        let mut next_live_by_idx = HashMap::new();
+        let mut dropped_ops = Vec::new();
+        let mut old_idx = 0usize;
+        let mut new_idx = 0usize;
+        let live_by_idx = &self.download_live_by_idx;
+        let live_by_op = &mut self.download_live_by_op;
+        self.profile.data.downloads.retain(|item| {
+            let keep = item.state != DownloadState::Completed;
+            if let Some(&op_id) = live_by_idx.get(&old_idx) {
+                if keep {
+                    if let Some(entry) = live_by_op.get_mut(&op_id) {
+                        entry.record_idx = Some(new_idx);
+                    }
+                    next_live_by_idx.insert(new_idx, op_id);
+                } else if let Some(entry) = live_by_op.get_mut(&op_id) {
+                    entry.record_idx = None;
+                    if !entry.can_cancel {
+                        dropped_ops.push(op_id);
+                    }
+                }
+            }
+            old_idx += 1;
+            if keep {
+                new_idx += 1;
+            }
+            keep
+        });
+        self.download_live_by_idx = next_live_by_idx;
+        for op_id in dropped_ops {
+            self.download_live_by_op.remove(&op_id);
+        }
         let removed = before.saturating_sub(self.profile.data.downloads.len());
         self.status_message = format!("{removed} tamamlanan indirme kaydı temizlendi");
         let _ = self.profile.save();
@@ -6037,16 +6793,8 @@ document.addEventListener('click', function (e) {
     fn downloads_html(&self) -> String {
         let mut items = String::new();
         for (idx, item) in self.profile.data.downloads.iter().enumerate().rev() {
-            let filter = match item.state {
-                DownloadState::InProgress => "active",
-                DownloadState::Completed => "complete",
-                DownloadState::Failed => "failed",
-            };
-            let (badge_cls, state) = match item.state {
-                DownloadState::InProgress => ("badge-warn", "İndiriliyor"),
-                DownloadState::Completed => ("badge-ok", "Tamamlandı"),
-                DownloadState::Failed => ("badge-err", "Başarısız"),
-            };
+            let live = self.live_download_snapshot_for_index(idx, item);
+            let desc = Self::describe_download_row(idx, item, live);
             let (file_name, folder) = download_display_parts(item);
             let risk = crate::site_security::assess_download_risk(&item.url, &file_name);
             let risk_badge = format!(
@@ -6062,23 +6810,48 @@ document.addEventListener('click', function (e) {
             } else {
                 String::new()
             };
-            let key = item.action_key(idx);
-            let show_link = if item.state == DownloadState::Completed && item.path.is_some() {
-                format!(r#"<a href="about:show-download-{key}">Klasörde göster</a>"#)
+            let key_escaped = Self::escape_html(&desc.key);
+            let show_link = if desc.can_show {
+                format!(r#"<a href="about:show-download-{key_escaped}">Klasörde göster</a>"#)
             } else {
                 String::new()
             };
+            let cancel_btn = if desc.show_cancel {
+                format!(
+                    r#"<button type="button" class="dl-cancel-btn" data-cancel-op="{}" data-action-key="{key_escaped}">İptal et</button>"#,
+                    desc.op_id
+                )
+            } else {
+                String::new()
+            };
+            let reason_html = match desc.reason_text {
+                Some(reason) => format!(
+                    r#"<small class="dl-reason">Neden: {}</small>"#,
+                    Self::escape_html(reason)
+                ),
+                None => r#"<small class="dl-reason" hidden></small>"#.to_string(),
+            };
+            let progress_html = {
+                let hidden_attr = if desc.show_progress { "" } else { " hidden" };
+                let bar_html = match desc.progress_pct {
+                    Some(pct) => format!(r#"<progress max="100" value="{pct}"></progress>"#),
+                    None => "<progress></progress>".to_string(),
+                };
+                format!(
+                    r#"<div class="dl-progress"{hidden_attr}>{bar_html}<small class="dl-progress-text">{}</small></div>"#,
+                    Self::escape_html(&desc.progress_text)
+                )
+            };
             items.push_str(&format!(
-                r#"<li data-download="{filter}"><strong>{file_name} <span class="{badge_cls}">{state}</span> {risk_badge}</strong><small>Klasör: {folder}</small>{risk_note}<small><a href="{url}">{url}</a></small><div class="item-actions">{show_link}<a href="about:delete-download-{idx}">Kayıttan kaldır</a></div></li>"#,
+                r#"<li data-download="{filter}" data-key="{key_escaped}" data-op-id="{op_id}"><strong>{file_name} <span class="dl-badge {badge_cls}">{state}</span> {risk_badge}</strong><small>Klasör: {folder}</small>{reason_html}{progress_html}{risk_note}<small><a href="{url}">{url}</a></small><div class="item-actions">{show_link}{cancel_btn}<a href="about:delete-download-{key_escaped}">Kayıttan kaldır</a></div></li>"#,
+                filter = desc.state_filter,
+                op_id = desc.op_id,
                 file_name = Self::escape_html(&file_name),
-                badge_cls = badge_cls,
-                state = state,
+                badge_cls = desc.badge_cls,
+                state = desc.badge_text,
                 risk_badge = risk_badge,
                 folder = Self::escape_html(&folder),
-                risk_note = risk_note,
                 url = Self::escape_html(&item.url),
-                show_link = show_link,
-                idx = key
             ));
         }
         if items.is_empty() {
@@ -8556,6 +9329,172 @@ mod tests {
         let disk = std::fs::read_to_string(&guard.path).unwrap();
         assert!(disk.contains("\"Failed\""));
         assert!(!disk.contains("\"InProgress\""));
+        let html = restarted.downloads_html();
+        assert!(html.contains("Kesildi"));
+    }
+
+    #[test]
+    fn phase49_native_live_progress_stability_duplicate_urls_and_incognito() {
+        let guard = TempProfileGuard::new("phase49_native_live");
+        let mut browser = guard.browser();
+        let normal_tab = browser.new_tab("https://dl.example/page");
+        let incog_tab = browser.new_incognito_tab("https://private.example/page");
+        let shared_url = "https://cdn.example/archive.bin";
+        let path_a = browser.available_download_path(guard.dir.join("archive.bin"));
+        let op_a = browser
+            .record_native_download_started(normal_tab, shared_url.to_string(), path_a.clone())
+            .unwrap();
+        let path_b = browser.available_download_path(guard.dir.join("archive.bin"));
+        assert_ne!(path_a, path_b);
+        let op_b = browser
+            .record_native_download_started(normal_tab, shared_url.to_string(), path_b.clone())
+            .unwrap();
+        assert_ne!(op_a, op_b);
+
+        let incog_path = guard.dir.join("secret-archive.bin");
+        let op_incog = browser
+            .record_native_download_started(incog_tab, shared_url.to_string(), incog_path.clone())
+            .unwrap();
+        assert_eq!(browser.profile.data.downloads.len(), 2);
+        assert!(!browser.update_native_download_progress(
+            op_incog,
+            512,
+            Some(1024),
+            Instant::now()
+        ));
+        assert!(!browser.verify_cancel_download_request(op_incog, None, None));
+
+        // action_key remains unchanged across live byte/speed/ETA updates.
+        browser.profile.flush().unwrap();
+        let initial_disk = std::fs::read_to_string(&guard.path).unwrap();
+        assert!(browser.tab_has_active_download(normal_tab));
+        assert!(!browser.delete_download_at(0));
+        assert!(browser.downloads_html().contains(&format!(r#"data-op-id="{op_a}""#)));
+        let key_a_before = browser.profile.data.downloads[0].action_key(0);
+        let key_b_before = browser.profile.data.downloads[1].action_key(1);
+        let t0 = Instant::now();
+        // Use the same clock origin regardless of profile flush latency.
+        browser.download_live_by_op.get_mut(&op_a).unwrap().estimator =
+            Some(DownloadSpeedEstimator::new(t0, 1024 * 1024));
+        let total_a = 10 * 1024 * 1024_u64;
+        assert!(browser.update_native_download_progress(op_a, 1024 * 1024, Some(total_a), t0));
+        // Unstable initial sample: speed may appear after >=200ms, ETA waits for stability.
+        assert!(browser.update_native_download_progress(
+            op_a,
+            2 * 1024 * 1024,
+            Some(total_a),
+            t0 + std::time::Duration::from_millis(500)
+        ));
+        let early_snap = browser
+            .live_download_snapshot_for_index(0, &browser.profile.data.downloads[0])
+            .unwrap();
+        assert_eq!(early_snap.received_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(early_snap.total_bytes, Some(total_a));
+        assert!(early_snap.speed_bps.is_some());
+        assert!(early_snap.eta_secs.is_none());
+
+        assert!(browser.update_native_download_progress(
+            op_a,
+            3 * 1024 * 1024,
+            Some(total_a),
+            t0 + std::time::Duration::from_millis(1200)
+        ));
+        let stable_snap = browser
+            .live_download_snapshot_for_index(0, &browser.profile.data.downloads[0])
+            .unwrap();
+        assert!(stable_snap.speed_bps.is_some());
+        assert!(stable_snap.eta_secs.is_some());
+        assert_eq!(browser.profile.data.downloads[0].action_key(0), key_a_before);
+        assert_eq!(browser.profile.data.downloads[1].action_key(1), key_b_before);
+
+        // No per-chunk disk writes during progress updates.
+        assert_eq!(std::fs::read_to_string(&guard.path).unwrap(), initial_disk);
+
+        // Unknown total size on op_b never invents a percentage or ETA.
+        assert!(browser.update_native_download_progress(
+            op_b,
+            4096,
+            None,
+            t0 + std::time::Duration::from_millis(500)
+        ));
+        let b_updates = browser.download_live_dom_updates(&[op_b]);
+        assert_eq!(b_updates.len(), 1);
+        assert_eq!(b_updates[0].progress_pct, None);
+        assert!(b_updates[0].show_cancel);
+
+        // Cancel verification distinguishes simultaneous same-URL rows and rejects stale keys.
+        assert!(browser.verify_cancel_download_request(op_a, Some(&key_a_before), None));
+        assert!(!browser.verify_cancel_download_request(op_a, Some(&key_b_before), None));
+        assert!(!browser.verify_cancel_download_request(op_b, Some(&key_a_before), None));
+
+        // Canceling op_a leaves op_b in progress.
+        assert!(browser.record_native_download_finished(
+            op_a,
+            None,
+            false,
+            DownloadInterruptReason::UserCanceled,
+            Some(3 * 1024 * 1024),
+            Some(total_a),
+        ));
+        assert_eq!(browser.profile.data.downloads[0].state, DownloadState::Failed);
+        assert_eq!(browser.profile.data.downloads[1].state, DownloadState::InProgress);
+        assert!(!browser.verify_cancel_download_request(op_a, Some(&key_a_before), None));
+        let a_updates = browser.download_live_dom_updates(&[op_a]);
+        assert_ne!(a_updates[0].key, key_a_before);
+        assert_eq!(a_updates[0].op_id, op_a);
+        assert_eq!(a_updates[0].badge_text, "İptal edildi");
+        assert!(!a_updates[0].show_cancel);
+
+        // Deleting row 0 shifts row 1 -> index 0 while preserving op_b live state and cancelability.
+        assert!(browser.delete_download_at(0));
+        let shifted_key_b = browser.profile.data.downloads[0].action_key(0);
+        assert!(!browser.verify_cancel_download_request(op_b, Some(&key_b_before), None));
+        assert!(browser.verify_cancel_download_request(op_b, Some(&shifted_key_b), None));
+
+        // Network disconnect reports Turkish reason.
+        assert!(browser.record_native_download_finished(
+            op_b,
+            None,
+            false,
+            DownloadInterruptReason::NetworkDisconnected,
+            Some(4096),
+            None,
+        ));
+        let html = browser.downloads_html();
+        assert!(html.contains("Ağ bağlantısı kesildi"));
+        assert!(!html.contains("class=\"dl-cancel-btn\""));
+
+        assert!(!browser.tab_has_active_download(normal_tab));
+        let final_path = guard.dir.join("renamed.bin");
+        let op = browser.record_native_download_started(normal_tab, shared_url.into(), path_a.clone()).unwrap();
+        assert!(browser.record_native_download_finished(op, Some(final_path.clone()), true,
+            DownloadInterruptReason::None, None, None));
+        assert_eq!(browser.profile.data.downloads.last().unwrap().path.as_ref(), Some(&final_path));
+        assert!(browser.download_live_dom_updates(&[op])[0].can_show);
+        assert!(browser.delete_download_at(1));
+
+        // Incognito completion never leaks to profile or HTML.
+        assert!(!browser.record_native_download_finished(
+            op_incog,
+            Some(incog_path),
+            true,
+            DownloadInterruptReason::None,
+            Some(1024),
+            Some(1024),
+        ));
+        assert_eq!(browser.profile.data.downloads.len(), 1);
+        assert!(!browser.downloads_html().contains("secret-archive"));
+
+        // Detaching on tab close/crash marks active download interrupted and uncancelable.
+        let path_c = guard.dir.join("detached.bin");
+        let op_c = browser
+            .record_native_download_started(normal_tab, "https://cdn.example/c.bin".into(), path_c)
+            .unwrap();
+        let detached = browser.detach_native_downloads(&[op_c], DownloadInterruptReason::Interrupted);
+        assert_eq!(detached, vec![op_c]);
+        assert_eq!(browser.profile.data.downloads[1].state, DownloadState::Failed);
+        assert!(!browser.verify_cancel_download_request(op_c, None, None));
+        assert!(browser.downloads_html().contains("Kesildi"));
     }
 
     #[test]

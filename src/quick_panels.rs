@@ -4,16 +4,20 @@
 //! Bu modül pencere yönetiminden (`winit`/`softbuffer`) bağımsızdır; tüm mantık
 //! ve çizim birim testleriyle doğrudan doğrulanabilir.
 
-use crate::browser::{DownloadItem, DownloadState};
+use crate::browser::{DownloadInterruptReason, DownloadItem, DownloadLiveSnapshot, DownloadState};
 use crate::icons::draw_icon;
 use crate::media_controls::MEDIA_PANEL_WIDTH;
 use crate::navbar::{NavControl, NavRect, QuickAction};
 use crate::render::{draw_ui_text, fill_rounded_rect, fit_text_exact, stroke_rounded_rect};
 use crate::theme::{contrast_text_on, ThemeMode, ThemePalette};
 use crate::types::{Color, TextAlign};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
+
+/// Canlı indirme arayüz yenileme üst sınırı (en çok 4 Hz).
+pub const LIVE_DOWNLOAD_UI_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 pub const DOWNLOADS_PANEL_WIDTH: f32 = 368.0;
 pub const SETTINGS_PANEL_WIDTH: f32 = 336.0;
@@ -115,6 +119,86 @@ impl DownloadIdentity {
     }
 }
 
+/// Canlı indirme ilerleme bildirimlerini en çok 4 Hz sıklıkla birleştirir;
+/// bitiş/iptal gibi son durumları beklemeden hemen iletir.
+#[derive(Debug, Default)]
+pub struct DownloadUiThrottle {
+    dirty_ops: HashSet<u64>,
+    last_emit: Option<Instant>,
+    pending: bool,
+    has_immediate: bool,
+    structural_dirty: bool,
+}
+
+impl DownloadUiThrottle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parça ilerlemesini kaydeder. Hemen olay gönderilmesi gerekiyorsa `true` döner.
+    pub fn record_progress(&mut self, op_id: u64, now: Instant) -> bool {
+        self.dirty_ops.insert(op_id);
+        let ready_now = self
+            .last_emit
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= LIVE_DOWNLOAD_UI_MIN_INTERVAL);
+        if ready_now {
+            self.has_immediate = true;
+            self.pending = false;
+            self.last_emit = Some(now);
+            true
+        } else {
+            self.pending = true;
+            false
+        }
+    }
+
+    /// Bitiş, iptal veya hata gibi son durumu gecikmesiz işaretle.
+    pub fn record_immediate(&mut self, op_id: u64, now: Instant) {
+        self.dirty_ops.insert(op_id);
+        self.has_immediate = true;
+        self.pending = false;
+        self.last_emit = Some(now);
+    }
+
+    /// Yeni kayıt eklendiğini/silindiğini işaretler (liste yapısı değişimi).
+    pub fn record_structural(&mut self, now: Instant) {
+        self.structural_dirty = true;
+        self.has_immediate = true;
+        self.pending = false;
+        self.last_emit = Some(now);
+    }
+
+    /// Bir sonraki birleştirilmiş çizim için beklenecek süre (boşta `None`).
+    pub fn next_wait(&self, now: Instant) -> Option<Duration> {
+        if self.has_immediate {
+            return Some(Duration::ZERO);
+        }
+        if !self.pending {
+            return None;
+        }
+        let target = self.last_emit? + LIVE_DOWNLOAD_UI_MIN_INTERVAL;
+        Some(target.saturating_duration_since(now))
+    }
+
+    /// Zamanı gelmiş veya anlık işaretlenmiş değişiklikleri tüketir.
+    pub fn take_ready(&mut self, now: Instant) -> Option<(Vec<u64>, bool)> {
+        let elapsed_ok = self.pending
+            && self
+                .last_emit
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= LIVE_DOWNLOAD_UI_MIN_INTERVAL);
+        if !self.has_immediate && !elapsed_ok {
+            return None;
+        }
+        self.has_immediate = false;
+        self.pending = false;
+        self.last_emit = Some(now);
+        let structural = std::mem::take(&mut self.structural_dirty);
+        let mut ops: Vec<u64> = self.dirty_ops.drain().collect();
+        ops.sort_unstable();
+        Some((ops, structural))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickDownloadRow {
     pub source_idx: usize,
@@ -124,6 +208,10 @@ pub struct QuickDownloadRow {
     pub status_label: String,
     pub file_exists: bool,
     pub progress: Option<DownloadProgress>,
+    pub live_speed_bps: Option<u64>,
+    pub live_eta_secs: Option<u64>,
+    pub can_cancel: bool,
+    pub cancel_op_id: Option<u64>,
     pub can_reveal: bool,
     pub can_remove: bool,
     pub is_duplicate_name: bool,
@@ -153,6 +241,11 @@ pub struct QuickSettingsSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickPanelAction {
     Close,
+    CancelDownload {
+        op_id: u64,
+        source_idx: usize,
+        identity: DownloadIdentity,
+    },
     RevealDownload {
         source_idx: usize,
         identity: DownloadIdentity,
@@ -178,6 +271,7 @@ pub enum QuickPanelAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuickPanelTarget {
     Close,
+    DownloadCancel(usize),
     DownloadReveal(usize),
     DownloadRemove(usize),
     ClearCompleted,
@@ -284,6 +378,79 @@ fn format_unit_tr(value: f64, unit: &str) -> String {
     }
 }
 
+/// Türkçe kısa kalan süre biçimlendirmesi.
+pub fn format_eta_tr(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} sn kaldı")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins} dk kaldı")
+        } else {
+            format!("{mins} dk {rem} sn kaldı")
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours} sa kaldı")
+        } else {
+            format!("{hours} sa {mins} dk kaldı")
+        }
+    }
+}
+
+/// Canlı indirme ilerleme metni ve opsiyonel `0.0..=1.0` oranı üretir.
+/// Hız yalnızca biliniyorsa, tahmini kalan süre ise toplam boyut ve kararlı hız varsa eklenir.
+pub fn format_live_download_progress(
+    progress: DownloadProgress,
+    speed_bps: Option<u64>,
+    eta_secs: Option<u64>,
+) -> (String, Option<f32>) {
+    match progress {
+        DownloadProgress::Indeterminate => ("İndiriliyor · ilerleme bilinmiyor".to_string(), None),
+        DownloadProgress::Known {
+            received,
+            total: Some(total),
+        } if total > 0 => {
+            let clamped = received.min(total);
+            let frac = (clamped as f64 / total as f64).clamp(0.0, 1.0) as f32;
+            let pct = (frac * 100.0).round() as u32;
+            let mut label = if clamped >= total {
+                format!("%{pct} · {}", format_bytes(total))
+            } else {
+                format!("%{pct} · {} / {}", format_bytes(clamped), format_bytes(total))
+            };
+            if let Some(bps) = speed_bps.filter(|&v| v > 0) {
+                label.push_str(" · ");
+                label.push_str(&format_bytes(bps));
+                label.push_str("/sn");
+                if clamped < total {
+                    if let Some(eta) = eta_secs {
+                        label.push_str(" · ");
+                        label.push_str(&format_eta_tr(eta));
+                    }
+                }
+            }
+            (label, Some(frac))
+        }
+        DownloadProgress::Known { received, .. } => {
+            let mut label = if speed_bps.is_some_and(|v| v > 0) {
+                format!("{} alındı", format_bytes(received))
+            } else {
+                format!("İndiriliyor · {} alındı", format_bytes(received))
+            };
+            if let Some(bps) = speed_bps.filter(|&v| v > 0) {
+                label.push_str(" · ");
+                label.push_str(&format_bytes(bps));
+                label.push_str("/sn");
+            }
+            (label, None)
+        }
+    }
+}
+
 /// İndirme ilerleme metni ve opsiyonel `0.0..=1.0` oranı üretir.
 /// Toplam boyut bilinmiyorsa oran `None` döner (belirsiz ilerleme çubuğu).
 pub fn format_download_progress(progress: DownloadProgress) -> (String, Option<f32>) {
@@ -383,9 +550,8 @@ pub fn compact_path_display(path: &str, max_chars: usize) -> String {
 /// Etkin tüm indirmeler (en yeni üstte) + en son `QUICK_DOWNLOADS_RECENT_LIMIT` (5)
 /// tamamlanan/başarısız kayıttan hızlı panel anlık görüntüsü oluşturur.
 ///
-/// `DownloadItem` şu anda bayt ilerlemesi ve hata nedeni alanlarını taşımadığı için
-/// etkin kayıtlarda belirsiz ilerleme, başarısız kayıtlarda ise genel ve dürüst açıklama
-/// gösterilir. Gerçek iptal/yeniden deneme API'si bulunmadığından sahte eylem sunulmaz.
+/// Canlı indirme telemetrisi bulunmadığında etkin kayıtlarda belirsiz ilerleme gösterilir
+/// ve desteklenmeyen iptal eylemi gizlenir.
 pub fn build_quick_downloads_snapshot<F>(
     downloads: &[DownloadItem],
     incognito: bool,
@@ -393,6 +559,28 @@ pub fn build_quick_downloads_snapshot<F>(
     file_exists: F,
 ) -> QuickDownloadsSnapshot
 where
+    F: Fn(&Path) -> bool,
+{
+    build_quick_downloads_snapshot_with_live(
+        downloads,
+        |_, _| None,
+        incognito,
+        notice,
+        file_exists,
+    )
+}
+
+/// `DownloadItem` dışında bellekte tutulan canlı ilerleme ve iptal yeteneğini de
+/// dahil ederek hızlı indirme paneli anlık görüntüsü oluşturur.
+pub fn build_quick_downloads_snapshot_with_live<L, F>(
+    downloads: &[DownloadItem],
+    live_for_index: L,
+    incognito: bool,
+    notice: Option<String>,
+    file_exists: F,
+) -> QuickDownloadsSnapshot
+where
+    L: Fn(usize, &DownloadItem) -> Option<DownloadLiveSnapshot>,
     F: Fn(&Path) -> bool,
 {
     let mut active_indices = Vec::new();
@@ -441,13 +629,43 @@ where
         let source_hint = extract_source_hint(item);
         let parent_hint = parent_folder_label(item.path.as_deref());
 
-        let (exists, status_label, progress, can_reveal, can_remove) = match item.state {
+        let live = live_for_index(source_idx, item);
+
+        let (
+            exists,
+            status_label,
+            progress,
+            live_speed_bps,
+            live_eta_secs,
+            can_cancel,
+            cancel_op_id,
+            can_reveal,
+            can_remove,
+        ) = match item.state {
             DownloadState::InProgress => {
-                let (label, _) = format_download_progress(DownloadProgress::Indeterminate);
+                let (prog, speed_bps, eta_secs, cancelable, op_id) = match live {
+                    Some(info) => {
+                        let prog = match info.received_bytes {
+                            Some(received) => DownloadProgress::Known {
+                                received,
+                                total: info.total_bytes,
+                            },
+                            None => DownloadProgress::Indeterminate,
+                        };
+                        let op_id = info.can_cancel.then_some(info.op_id);
+                        (prog, info.speed_bps, info.eta_secs, info.can_cancel, op_id)
+                    }
+                    None => (DownloadProgress::Indeterminate, None, None, false, None),
+                };
+                let (label, _) = format_live_download_progress(prog, speed_bps, eta_secs);
                 (
                     false,
                     label,
-                    Some(DownloadProgress::Indeterminate),
+                    Some(prog),
+                    speed_bps,
+                    eta_secs,
+                    cancelable,
+                    op_id,
                     false,
                     false,
                 )
@@ -457,27 +675,49 @@ where
                     false,
                     "Dosya yolu kayıtlı değil".to_string(),
                     None,
+                    None,
+                    None,
+                    false,
+                    None,
                     false,
                     true,
                 ),
-                Some(path) if file_exists(path) => {
-                    (true, "Tamamlandı".to_string(), None, true, true)
-                }
+                Some(path) if file_exists(path) => (
+                    true,
+                    "Tamamlandı".to_string(),
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    true,
+                    true,
+                ),
                 Some(_) => (
                     false,
                     "Dosya diskte bulunamadı".to_string(),
+                    None,
+                    None,
+                    None,
+                    false,
                     None,
                     false,
                     true,
                 ),
             },
-            DownloadState::Failed => (
-                false,
-                "Başarısız · tamamlanamadı".to_string(),
-                None,
-                false,
-                true,
-            ),
+            DownloadState::Failed => {
+                let label = match live.and_then(|info| {
+                    info.interrupt_reason
+                        .label_tr()
+                        .map(|reason| (info.interrupt_reason, reason))
+                }) {
+                    Some((DownloadInterruptReason::Interrupted, _)) => "Kesildi".to_string(),
+                    Some((DownloadInterruptReason::UserCanceled, _)) => "İptal edildi".to_string(),
+                    Some((_, reason)) => format!("Başarısız · {reason}"),
+                    None => "Başarısız · tamamlanamadı".to_string(),
+                };
+                (false, label, None, None, None, false, None, false, true)
+            }
         };
 
         let subtitle = if is_duplicate_name {
@@ -507,6 +747,10 @@ where
             status_label,
             file_exists: exists,
             progress,
+            live_speed_bps,
+            live_eta_secs,
+            can_cancel,
+            cancel_op_id,
             can_reveal,
             can_remove,
             is_duplicate_name,
@@ -650,6 +894,16 @@ pub fn downloads_layout(snapshot: &QuickDownloadsSnapshot, scroll_offset: f32) -
         let row_rect = NavRect::new(PANEL_PAD_X, ry, inner_w, DOWNLOAD_ROW_HEIGHT);
         rows.push((pos, row_rect));
 
+        if row.can_cancel {
+            focus_targets.push(QuickPanelTarget::DownloadCancel(pos));
+            let cancel_rect = NavRect::new(row_rect.right() - 8.0 - 54.0, row_rect.y + 7.0, 54.0, 22.0);
+            if let Some(clipped) = clip_rect_to_viewport(cancel_rect, viewport) {
+                items.push(LayoutItem {
+                    target: QuickPanelTarget::DownloadCancel(pos),
+                    rect: clipped,
+                });
+            }
+        }
         if row.can_reveal {
             focus_targets.push(QuickPanelTarget::DownloadReveal(pos));
             let reveal_w = 104.0;
@@ -667,7 +921,7 @@ pub fn downloads_layout(snapshot: &QuickDownloadsSnapshot, scroll_offset: f32) -
                 });
             }
         }
-        if row.can_remove {
+        if row.can_remove && !row.can_cancel {
             focus_targets.push(QuickPanelTarget::DownloadRemove(pos));
             let rm_rect = NavRect::new(row_rect.right() - 8.0 - 24.0, row_rect.y + 7.0, 24.0, 24.0);
             if let Some(clipped) = clip_rect_to_viewport(rm_rect, viewport) {
@@ -730,7 +984,9 @@ pub fn ensure_target_visible(
     target: QuickPanelTarget,
 ) -> f32 {
     let row_pos = match target {
-        QuickPanelTarget::DownloadReveal(i) | QuickPanelTarget::DownloadRemove(i) => i,
+        QuickPanelTarget::DownloadCancel(i)
+        | QuickPanelTarget::DownloadReveal(i)
+        | QuickPanelTarget::DownloadRemove(i) => i,
         _ => return current_scroll,
     };
     let base = downloads_layout(snapshot, current_scroll);
@@ -868,6 +1124,18 @@ pub fn resolve_target_action(
 ) -> Option<QuickPanelAction> {
     match target {
         QuickPanelTarget::Close => Some(QuickPanelAction::Close),
+        QuickPanelTarget::DownloadCancel(pos) => {
+            let row = downloads.rows.get(pos)?;
+            if !row.can_cancel {
+                return None;
+            }
+            let op_id = row.cancel_op_id?;
+            Some(QuickPanelAction::CancelDownload {
+                op_id,
+                source_idx: row.source_idx,
+                identity: row.identity.clone(),
+            })
+        }
         QuickPanelTarget::DownloadReveal(pos) => {
             let row = downloads.rows.get(pos)?;
             row.can_reveal.then(|| QuickPanelAction::RevealDownload {
@@ -909,6 +1177,9 @@ pub fn initial_focus_target(
     match kind {
         QuickPanelKind::Downloads => {
             for (pos, row) in downloads.rows.iter().enumerate() {
+                if row.can_cancel {
+                    return Some(QuickPanelTarget::DownloadCancel(pos));
+                }
                 if row.can_reveal {
                     return Some(QuickPanelTarget::DownloadReveal(pos));
                 }
@@ -1144,10 +1415,13 @@ fn draw_download_row(
     s: f32,
     palette: &ThemePalette,
 ) {
+    let cancel_target = QuickPanelTarget::DownloadCancel(pos);
     let reveal_target = QuickPanelTarget::DownloadReveal(pos);
     let remove_target = QuickPanelTarget::DownloadRemove(pos);
-    let row_active = hovered == Some(reveal_target)
+    let row_active = hovered == Some(cancel_target)
+        || hovered == Some(reveal_target)
         || hovered == Some(remove_target)
+        || focused == Some(cancel_target)
         || focused == Some(reveal_target)
         || focused == Some(remove_target);
 
@@ -1206,7 +1480,13 @@ fn draw_download_row(
     );
 
     let text_x = rect.x + 40.0;
-    let right_reserve = if row.can_remove { 36.0 } else { 10.0 };
+    let right_reserve = if row.can_cancel {
+        66.0
+    } else if row.can_remove {
+        36.0
+    } else {
+        10.0
+    };
     let name_w = (rect.right() - right_reserve - text_x).max(20.0);
     let fitted_name = fit_text_exact(&row.display_name, 12.0 * s, name_w * s);
     draw_ui_text(
@@ -1232,8 +1512,20 @@ fn draw_download_row(
         TextAlign::Left,
     );
 
-    // Listeden kaldır düğmesi (yalnızca tamamlanan/başarısız kayıtlarda; diskteki dosyayı silmez).
-    if row.can_remove {
+    // Gerçek iptal düğmesi (yalnızca yerel işlem desteklendiğinde gösterilir).
+    if row.can_cancel {
+        let cancel_rect = NavRect::new(rect.right() - 8.0 - 54.0, rect.y + 7.0, 54.0, 22.0);
+        draw_pill_button(
+            pixmap,
+            cancel_rect,
+            "İptal",
+            false,
+            hovered == Some(cancel_target),
+            focused == Some(cancel_target),
+            s,
+            palette,
+        );
+    } else if row.can_remove {
         let rm_rect = NavRect::new(rect.right() - 8.0 - 24.0, rect.y + 7.0, 24.0, 24.0);
         let rm_hov = hovered == Some(remove_target);
         let rm_foc = focused == Some(remove_target);
@@ -1276,7 +1568,8 @@ fn draw_download_row(
 
     // Alt durum satırı ve ilerleme çubuğu / "Klasörde göster"
     if let Some(progress) = row.progress {
-        let (label, fraction) = format_download_progress(progress);
+        let (label, fraction) =
+            format_live_download_progress(progress, row.live_speed_bps, row.live_eta_secs);
         let label_w = (rect.w - 48.0).max(40.0);
         let fitted_status = fit_text_exact(&label, 10.0 * s, label_w * s);
         draw_ui_text(
@@ -2255,6 +2548,159 @@ mod tests {
         let id_a = DownloadIdentity::from_item(&a);
         assert!(id_a.matches(&a));
         assert!(!id_a.matches(&b));
+    }
+
+    #[test]
+    fn phase49_live_progress_cancel_and_reasons_behave_truthfully() {
+        let items = vec![
+            mk_item(
+                "https://cdn.example/live.iso",
+                Some("/dl/live.iso"),
+                DownloadState::InProgress,
+                10,
+            ),
+            mk_item(
+                "https://cdn.example/fallback.iso",
+                Some("/dl/fallback.iso"),
+                DownloadState::InProgress,
+                11,
+            ),
+            mk_item(
+                "https://cdn.example/interrupted.iso",
+                Some("/dl/interrupted.iso"),
+                DownloadState::Failed,
+                12,
+            ),
+            mk_item(
+                "https://cdn.example/canceled.iso",
+                Some("/dl/canceled.iso"),
+                DownloadState::Failed,
+                13,
+            ),
+            mk_item(
+                "https://cdn.example/offline.iso",
+                Some("/dl/offline.iso"),
+                DownloadState::Failed,
+                14,
+            ),
+        ];
+
+        let snap = build_quick_downloads_snapshot_with_live(
+            &items,
+            |idx, _| match idx {
+                0 => Some(DownloadLiveSnapshot {
+                    op_id: 42,
+                    received_bytes: Some(25 * 1024 * 1024),
+                    total_bytes: Some(50 * 1024 * 1024),
+                    speed_bps: Some(2 * 1024 * 1024),
+                    eta_secs: Some(13),
+                    can_cancel: true,
+                    interrupt_reason: DownloadInterruptReason::None,
+                }),
+                2 => Some(DownloadLiveSnapshot {
+                    op_id: 43,
+                    received_bytes: None,
+                    total_bytes: None,
+                    speed_bps: None,
+                    eta_secs: None,
+                    can_cancel: false,
+                    interrupt_reason: DownloadInterruptReason::Interrupted,
+                }),
+                3 => Some(DownloadLiveSnapshot {
+                    op_id: 44,
+                    received_bytes: None,
+                    total_bytes: None,
+                    speed_bps: None,
+                    eta_secs: None,
+                    can_cancel: false,
+                    interrupt_reason: DownloadInterruptReason::UserCanceled,
+                }),
+                4 => Some(DownloadLiveSnapshot {
+                    op_id: 45,
+                    received_bytes: None,
+                    total_bytes: None,
+                    speed_bps: None,
+                    eta_secs: None,
+                    can_cancel: false,
+                    interrupt_reason: DownloadInterruptReason::NetworkDisconnected,
+                }),
+                _ => None,
+            },
+            false,
+            None,
+            |_| false,
+        );
+
+        // Active items sorted newest first: idx 1 (fallback), then idx 0 (live).
+        let fallback_row = &snap.rows[0];
+        assert!(!fallback_row.can_cancel);
+        assert_eq!(fallback_row.cancel_op_id, None);
+        assert_eq!(fallback_row.progress, Some(DownloadProgress::Indeterminate));
+
+        let live_row = &snap.rows[1];
+        assert!(live_row.can_cancel);
+        assert_eq!(live_row.cancel_op_id, Some(42));
+        assert!(live_row.status_label.contains("%50"));
+        assert!(live_row.status_label.contains("25,0 MB / 50,0 MB"));
+        assert!(live_row.status_label.contains("2,0 MB/sn"));
+        assert!(live_row.status_label.contains("13 sn kaldı"));
+
+        assert_eq!(snap.rows[2].status_label, "Başarısız · Ağ bağlantısı kesildi");
+        assert_eq!(snap.rows[3].status_label, "İptal edildi");
+        assert_eq!(snap.rows[4].status_label, "Kesildi");
+
+        // Layout has no overlapping targets and cancel resolves exact op_id + identity.
+        let layout = downloads_layout(&snap, 0.0);
+        for i in 0..layout.items.len() {
+            for j in (i + 1)..layout.items.len() {
+                assert!(!layout.items[i].rect.overlaps(layout.items[j].rect));
+            }
+        }
+        assert!(layout.can_focus(QuickPanelTarget::DownloadCancel(1)));
+        assert!(!layout.can_focus(QuickPanelTarget::DownloadCancel(0)));
+        assert_eq!(
+            resolve_target_action(QuickPanelTarget::DownloadCancel(1), &snap),
+            Some(QuickPanelAction::CancelDownload {
+                op_id: 42,
+                source_idx: 0,
+                identity: live_row.identity.clone(),
+            })
+        );
+        assert_eq!(
+            resolve_target_action(QuickPanelTarget::DownloadCancel(0), &snap),
+            None
+        );
+        assert_eq!(format_eta_tr(125), "2 dk 5 sn kaldı");
+        assert_eq!(format_eta_tr(3660), "1 sa 1 dk kaldı");
+    }
+
+    #[test]
+    fn phase49_download_ui_throttle_limits_to_4hz_and_flushes_terminal_immediately() {
+        let mut throttle = DownloadUiThrottle::new();
+        let t0 = Instant::now();
+        assert_eq!(throttle.next_wait(t0), None);
+        assert!(throttle.record_progress(1, t0));
+        assert_eq!(throttle.next_wait(t0), Some(Duration::ZERO));
+        let (ops, structural) = throttle.take_ready(t0).unwrap();
+        assert_eq!(ops, vec![1]);
+        assert!(!structural);
+        assert_eq!(throttle.next_wait(t0), None);
+
+        // Burst within 250ms coalesces instead of spamming events.
+        assert!(!throttle.record_progress(1, t0 + Duration::from_millis(50)));
+        assert!(!throttle.record_progress(2, t0 + Duration::from_millis(120)));
+        assert!(throttle.take_ready(t0 + Duration::from_millis(200)).is_none());
+        let wait = throttle.next_wait(t0 + Duration::from_millis(200)).unwrap();
+        assert!(wait <= Duration::from_millis(50));
+
+        let (ops, _) = throttle.take_ready(t0 + Duration::from_millis(250)).unwrap();
+        assert_eq!(ops, vec![1, 2]);
+        assert_eq!(throttle.next_wait(t0 + Duration::from_millis(250)), None);
+
+        // Terminal update flushes immediately bypassing the 250ms gate.
+        throttle.record_immediate(2, t0 + Duration::from_millis(270));
+        let (ops, _) = throttle.take_ready(t0 + Duration::from_millis(270)).unwrap();
+        assert_eq!(ops, vec![2]);
     }
 
     #[test]

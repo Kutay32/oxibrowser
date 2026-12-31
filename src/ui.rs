@@ -3,7 +3,9 @@
 #[path = "ui_bench.rs"]
 mod ui_bench;
 
-use crate::browser::{Browser, CookieItem, NavigationTarget, DEFAULT_ZOOM_PERCENT};
+use crate::browser::{
+    Browser, CookieItem, DownloadInterruptReason, NavigationTarget, DEFAULT_ZOOM_PERCENT,
+};
 use crate::chrome_menu::{
     self, MenuAction, MenuPopupState, BOOKMARKS_BAR_HEIGHT, POPUP_MENU_HEIGHT, POPUP_MENU_WIDTH,
 };
@@ -26,8 +28,8 @@ use crate::media_controls::{
 use crate::navbar::{self, NavControl, QuickAction, ToolbarBtnState, ToolbarLayout, ToolbarPins};
 use crate::omnibox::{self, OmniboxSuggestion};
 use crate::quick_panels::{
-    self, QuickDownloadsSnapshot, QuickPanelAction, QuickPanelKind, QuickPanelTarget,
-    QuickSettingsSnapshot,
+    self, DownloadUiThrottle, QuickDownloadsSnapshot, QuickPanelAction, QuickPanelKind,
+    QuickPanelTarget, QuickSettingsSnapshot,
 };
 use crate::render::{fill_rounded_rect, fill_rounded_rect_top, fit_text_exact, stroke_rounded_rect};
 use crate::shield::NavigationDecision;
@@ -285,12 +287,33 @@ enum AppEvent {
     InstanceMailbox,
     FaviconReady,
     DownloadsChanged,
+    DownloadsLiveUpdated,
     WebViewBrowserProcessExited {
         tab_id: u32,
         instance_id: u64,
         env_generation: u64,
         browser_process_id: Option<u32>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadBridgeMode {
+    NativeWebView2,
+    WryFallback,
+}
+
+fn select_download_bridge_mode(is_windows: bool, native_available: Option<bool>) -> DownloadBridgeMode {
+    if is_windows && native_available != Some(false) {
+        DownloadBridgeMode::NativeWebView2
+    } else {
+        DownloadBridgeMode::WryFallback
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingDownloadCancel {
+    op_id: u64,
+    action_key: String,
 }
 
 const WEBVIEW_RECOVERY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
@@ -346,12 +369,19 @@ struct WebViewMeta {
     incognito: bool,
     #[cfg(windows)]
     process_failed_token: Option<i64>,
+    #[cfg(windows)]
+    download_starting_token: Option<i64>,
 }
 
 impl WebViewMeta {
     #[cfg(windows)]
     fn take_process_failed_token(&mut self) -> Option<i64> {
         self.process_failed_token.take()
+    }
+
+    #[cfg(windows)]
+    fn take_download_starting_token(&mut self) -> Option<i64> {
+        self.download_starting_token.take()
     }
 }
 
@@ -891,6 +921,12 @@ impl BrowserUI {
             quick_panel_settings: QuickSettingsSnapshot::default(),
             quick_panel_media: MediaPanelSnapshot::default(),
             quick_panel_download_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            download_ui_throttle: std::rc::Rc::new(std::cell::RefCell::new(DownloadUiThrottle::new())),
+            pending_download_cancels: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(windows)]
+            native_downloads_available: None,
+            #[cfg(windows)]
+            native_downloads: std::rc::Rc::new(std::cell::RefCell::new(NativeDownloadRegistry::new())),
             omnibox_suggestions: Vec::new(),
             omnibox_cache: omnibox::OmniboxCache::new(),
             omnibox_selected: None,
@@ -1090,6 +1126,13 @@ struct BrowserApp {
     quick_panel_settings: QuickSettingsSnapshot,
     quick_panel_media: MediaPanelSnapshot,
     quick_panel_download_dirty: Arc<std::sync::atomic::AtomicBool>,
+    // Strictly UI-thread-local (!Send + !Sync): COM objects must never cross threads.
+    download_ui_throttle: std::rc::Rc<std::cell::RefCell<DownloadUiThrottle>>,
+    pending_download_cancels: Arc<Mutex<Vec<PendingDownloadCancel>>>,
+    #[cfg(windows)]
+    native_downloads_available: Option<bool>,
+    #[cfg(windows)]
+    native_downloads: std::rc::Rc<std::cell::RefCell<NativeDownloadRegistry>>,
     omnibox_suggestions: Vec<OmniboxSuggestion>,
     omnibox_cache: omnibox::OmniboxCache,
     omnibox_selected: Option<usize>,
@@ -1373,6 +1416,7 @@ struct BrowserIpcMessage {
     action: Option<String>,
     payload: Option<serde_json::Value>,
     text: Option<String>,
+    op_id: Option<u64>,
     active: Option<usize>,
     total: Option<usize>,
     blocked_requests: Option<u64>,
@@ -1512,7 +1556,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 // about_to_wait drains queued results under the shutting_down guard.
                 return;
             }
-            AppEvent::DownloadsChanged => {
+            AppEvent::DownloadsChanged | AppEvent::DownloadsLiveUpdated => {
                 return;
             }
             AppEvent::WebViewBrowserProcessExited {
@@ -3238,16 +3282,18 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
             self.request_redraw();
             // Let the page preserve a focused input or active filter. Never inject
             // records into a WebView which may have navigated since the event.
-            let downloads_tab = self.lock_browser().active_tab()
+            let downloads_tabs: Vec<_> = self.lock_browser().tabs.iter()
                 .filter(|t| navbar::internal_page_matches(&t.url, "about:downloads"))
-                .map(|t| t.id);
-            if let Some(view) = downloads_tab.and_then(|id| self.webviews.get(&id)) {
+                .map(|t| t.id).collect();
+            for view in downloads_tabs.iter().filter_map(|id| self.webviews.get(id)) {
                 let _ = view.evaluate_script("window.dispatchEvent(new Event('oxi-downloads-changed'))");
             }
             if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Downloads) {
                 self.refresh_quick_panel_snapshot(QuickPanelKind::Downloads, None);
             }
         }
+        self.drain_pending_download_cancels();
+        self.drain_downloads_live_updates();
         if self.quick_panel_needs_open {
             self.quick_panel_needs_open = false;
             self.open_quick_panel_popup(event_loop);
@@ -3372,6 +3418,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             && !tab.pinned
                             && !tab.loading
                             && !tab.audible
+                            && !browser.tab_has_active_download(tab.id)
                             && !self.media_registry.is_tab_protected(tab.id)
                             && !self.split_view.contains(tab.id)
                             && self.webviews.contains_key(&tab.id)
@@ -3466,6 +3513,11 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         } else {
             self.webview_recovery.next_wait(now)
         };
+        let download_live_wait = if self.shutting_down {
+            None
+        } else {
+            self.download_ui_throttle.borrow().next_wait(now)
+        };
         match crate::hw_accel::next_wait_deadline(
             now,
             &[
@@ -3475,6 +3527,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 sleep_wait,
                 scheduled_loading_wait,
                 recovery_wait,
+                download_live_wait,
             ],
         ) {
             Some(deadline) => {
@@ -4288,6 +4341,550 @@ fn query_webview_native_playing_audio(webview: &WebView) -> Option<bool> {
     Some(playing.as_bool())
 }
 
+#[cfg(windows)]
+fn simplify_windows_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if let Some(raw) = path.to_str() {
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            let bytes = stripped.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return std::borrow::Cow::Owned(PathBuf::from(stripped));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
+fn map_webview2_interrupt_reason(
+    reason: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+) -> DownloadInterruptReason {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE => DownloadInterruptReason::None,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED => DownloadInterruptReason::FileFailed,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED => {
+            DownloadInterruptReason::FileAccessDenied
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE => DownloadInterruptReason::FileNoSpace,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG => {
+            DownloadInterruptReason::FileNameTooLong
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE => {
+            DownloadInterruptReason::FileTooLarge
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS => {
+            DownloadInterruptReason::FileMalicious
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR => {
+            DownloadInterruptReason::FileTransientError
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY => {
+            DownloadInterruptReason::FileBlockedByPolicy
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED => {
+            DownloadInterruptReason::FileSecurityCheckFailed
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_SHORT => {
+            DownloadInterruptReason::FileTooShort
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH => {
+            DownloadInterruptReason::FileHashMismatch
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED => {
+            DownloadInterruptReason::NetworkFailed
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT => {
+            DownloadInterruptReason::NetworkTimeout
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED => {
+            DownloadInterruptReason::NetworkDisconnected
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN => {
+            DownloadInterruptReason::NetworkServerDown
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST => {
+            DownloadInterruptReason::NetworkInvalidRequest
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED => DownloadInterruptReason::ServerFailed,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE => {
+            DownloadInterruptReason::ServerNoRange
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT => {
+            DownloadInterruptReason::ServerBadContent
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED => {
+            DownloadInterruptReason::ServerUnauthorized
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM => {
+            DownloadInterruptReason::ServerCertificateProblem
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN => {
+            DownloadInterruptReason::ServerForbidden
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNEXPECTED_RESPONSE => {
+            DownloadInterruptReason::ServerUnexpectedResponse
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH => {
+            DownloadInterruptReason::ServerContentLengthMismatch
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CROSS_ORIGIN_REDIRECT => {
+            DownloadInterruptReason::ServerCrossOriginRedirect
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED => {
+            DownloadInterruptReason::UserCanceled
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN => {
+            DownloadInterruptReason::UserShutdown
+        }
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED => DownloadInterruptReason::UserPaused,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED => {
+            DownloadInterruptReason::DownloadProcessCrashed
+        }
+        other => DownloadInterruptReason::Unknown(other.0),
+    }
+}
+
+/// UI iş parçacığına bağlı yerel WebView2 indirme nesnesi kaydı.
+/// `Rc<RefCell<_>>` ile tutulur; COM nesneleri iş parçacıkları arasında taşınamaz.
+#[cfg(windows)]
+struct NativeDownloadEntry {
+    uri: String,
+    target: PathBuf,
+    saw_bytes: bool,
+    op_id: u64,
+    tab_id: u32,
+    instance_id: u64,
+    env_generation: u64,
+    incognito: bool,
+    op: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+    bytes_token: Option<i64>,
+    state_token: Option<i64>,
+    cancel_requested: bool,
+}
+
+#[cfg(windows)]
+impl NativeDownloadEntry {
+    // The registry no longer owns this operation. Cancel may re-enter StateChanged.
+    fn cancel_and_detach(self) {
+        unsafe { let _ = self.op.Cancel(); }
+        self.detach_and_drop();
+    }
+
+    fn detach_and_drop(self) {
+        unsafe {
+            if let Some(tok) = self.bytes_token {
+                let _ = self.op.remove_BytesReceivedChanged(tok);
+            }
+            if let Some(tok) = self.state_token {
+                let _ = self.op.remove_StateChanged(tok);
+            }
+        }
+        drop(self.op);
+    }
+}
+
+#[cfg(windows)]
+struct NativeDownloadRegistry {
+    ops: HashMap<u64, NativeDownloadEntry>,
+}
+
+#[cfg(windows)]
+impl NativeDownloadRegistry {
+    fn new() -> Self {
+        Self {
+            ops: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, entry: NativeDownloadEntry) {
+        self.ops.insert(entry.op_id, entry);
+    }
+
+    fn contains(&self, op_id: u64) -> bool {
+        self.ops.contains_key(&op_id)
+    }
+
+    fn take(&mut self, op_id: u64) -> Option<NativeDownloadEntry> {
+        self.ops.remove(&op_id)
+    }
+
+    fn take_for_view(
+        &mut self,
+        tab_id: u32,
+        instance_id: u64,
+        env_generation: u64,
+    ) -> Vec<NativeDownloadEntry> {
+        let matching: Vec<u64> = self
+            .ops
+            .iter()
+            .filter(|(_, e)| {
+                e.tab_id == tab_id
+                    && e.instance_id == instance_id
+                    && e.env_generation == env_generation
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        matching
+            .into_iter()
+            .filter_map(|id| self.ops.remove(&id))
+            .collect()
+    }
+
+    fn take_all(&mut self) -> Vec<NativeDownloadEntry> {
+        self.ops.drain().map(|(_, entry)| entry).collect()
+    }
+}
+
+#[cfg(windows)]
+fn remove_native_download_starting_handler(webview: &WebView, token: i64) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_4;
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+
+    if let Ok(webview4) = webview.webview().cast::<ICoreWebView2_4>() {
+        unsafe {
+            let _ = webview4.remove_DownloadStarting(token);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_download_byte_counts(
+    op: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation,
+) -> (u64, Option<u64>) {
+    let mut raw_received = 0_i64;
+    let received = if unsafe { op.BytesReceived(&mut raw_received) }.is_ok() {
+        raw_received.max(0) as u64
+    } else {
+        0
+    };
+    let mut raw_total = -1_i64;
+    let total = if unsafe { op.TotalBytesToReceive(&mut raw_total) }.is_ok() && raw_total > 0 {
+        Some(raw_total as u64)
+    } else {
+        None
+    };
+    (received, total)
+}
+
+#[cfg(windows)]
+fn cancel_native_download_op(
+    registry: &std::rc::Rc<std::cell::RefCell<NativeDownloadRegistry>>,
+    op_id: u64,
+) -> Result<bool, ()> {
+    // Never hold a RefCell borrow across a COM call (StateChanged may fire re-entrantly).
+    let op = {
+        let mut reg = registry.borrow_mut();
+        let Some(entry) = reg.ops.get_mut(&op_id) else {
+            return Err(());
+        };
+        if entry.incognito {
+            return Err(());
+        }
+        if entry.cancel_requested {
+            return Ok(false);
+        }
+        entry.cancel_requested = true;
+        entry.op.clone()
+    };
+    match unsafe { op.Cancel() } {
+        Ok(()) => Ok(true),
+        Err(_) => {
+            if let Some(entry) = registry.borrow_mut().ops.get_mut(&op_id) {
+                entry.cancel_requested = false;
+            }
+            Err(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn install_native_download_handler(
+    webview: &WebView,
+    tab_id: u32,
+    instance_id: u64,
+    env_generation: u64,
+    incognito: bool,
+    browser_arc: Arc<Mutex<Browser>>,
+    registry: std::rc::Rc<std::cell::RefCell<NativeDownloadRegistry>>,
+    throttle: std::rc::Rc<std::cell::RefCell<DownloadUiThrottle>>,
+    dl_dirty: Arc<std::sync::atomic::AtomicBool>,
+    dl_proxy: winit::event_loop::EventLoopProxy<AppEvent>,
+) -> Result<i64, String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_4, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_STATE,
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+    };
+    use webview2_com::{
+        BytesReceivedChangedEventHandler, DownloadStartingEventHandler, StateChangedEventHandler,
+    };
+    use windows::core::{Interface, HSTRING, PWSTR};
+    use wry::WebViewExtWindows;
+
+    let webview4 = webview
+        .webview()
+        .cast::<ICoreWebView2_4>()
+        .map_err(|e| format!("ICoreWebView2_4 alınamadı: {e}"))?;
+
+    let starting_handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let op = unsafe { args.DownloadOperation() }?;
+        let uri = {
+            let mut raw = PWSTR::null();
+            unsafe { op.Uri(&mut raw) }?;
+            webview2_com::take_pwstr(raw)
+        };
+        if let Some(ext_id) = crate::extensions::extract_cws_extension_id_from_download_url(&uri) {
+            // Only the store listing and the internal installer may initiate installs.
+            // A redirected download from an unrelated site is not user consent.
+            log::debug!("WebView CRX indirmesi durduruldu: {ext_id}");
+            unsafe {
+                let _ = args.SetCancel(true);
+            }
+            return Ok(());
+        }
+        let suggested = {
+            let mut raw = PWSTR::null();
+            if unsafe { args.ResultFilePath(&mut raw) }.is_ok() {
+                PathBuf::from(webview2_com::take_pwstr(raw))
+            } else {
+                PathBuf::new()
+            }
+        };
+        // WebView2 can replace the COM wrapper during a transport retry without
+        // completing the old wrapper. Never merge by URL or filename alone.
+        // Only stop a unique same-view restart after a verified counter reset.
+        let candidates: Vec<_> = registry.borrow().ops.values()
+            .filter(|e| e.tab_id == tab_id && e.instance_id == instance_id
+                && e.env_generation == env_generation && e.uri == uri
+                && e.saw_bytes && !e.cancel_requested)
+            .map(|e| (e.op_id, e.op.clone(), e.target.clone())).collect();
+        let (_, total) = read_download_byte_counts(&op);
+        let mut resets = candidates.into_iter().filter(|(_, old, target)| {
+            let mut bytes = -1;
+            unsafe { old.BytesReceived(&mut bytes) }.is_ok() && bytes == 0
+                && read_download_byte_counts(old).1 == total
+                && matches!(target.try_exists(), Ok(false))
+        });
+        if let (Some((id, _, _)), None) = (resets.next(), resets.next()) {
+            // The original HTTP method is unknown. Do not accept a replacement
+            // download or leave the superseded operation in progress.
+            let old = registry.borrow_mut().take(id);
+            if let Some(entry) = old {
+                entry.detach_and_drop();
+                let canceled = unsafe { args.SetCancel(true) };
+                let changed = browser_arc.lock().ok().is_some_and(|mut browser| {
+                    browser.record_native_download_finished(
+                        id, None, false, DownloadInterruptReason::Interrupted, None, total,
+                    )
+                });
+                if changed {
+                    throttle.borrow_mut().record_immediate(id, Instant::now());
+                    let _ = dl_proxy.send_event(AppEvent::DownloadsLiveUpdated);
+                }
+                return canceled;
+            }
+        }
+        let started = {
+            let Ok(mut browser) = browser_arc.lock() else {
+                unsafe {
+                    let _ = args.SetCancel(true);
+                }
+                return Ok(());
+            };
+            let downloads_dir = browser.effective_download_dir();
+            let target = browser.available_download_path(download_target_for_url(
+                &uri,
+                &suggested,
+                &downloads_dir,
+            ));
+            browser
+                .record_native_download_started(tab_id, uri.clone(), target.clone())
+                .map(|op_id| (op_id, target))
+        };
+        let Some((op_id, target)) = started else {
+            unsafe {
+                let _ = args.SetCancel(true);
+            }
+            return Ok(());
+        };
+
+        let mut bytes_token_raw = 0_i64;
+        let bytes_token = {
+            let reg_b = registry.clone();
+            let browser_b = browser_arc.clone();
+            let throttle_b = throttle.clone();
+            let proxy_b = dl_proxy.clone();
+            let bytes_handler =
+                BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
+                    let Some(op_ref) = sender else {
+                        return Ok(());
+                    };
+                    if !reg_b.borrow().contains(op_id) {
+                        return Ok(());
+                    }
+                    let (received, total) = read_download_byte_counts(&op_ref);
+                    if received > 0 {
+                        if let Some(entry) = reg_b.borrow_mut().ops.get_mut(&op_id) {
+                            entry.saw_bytes = true;
+                        }
+                    }
+                    if incognito {
+                        return Ok(());
+                    }
+                    let now = Instant::now();
+                    let changed = browser_b
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut b| {
+                            b.update_native_download_progress(op_id, received, total, now)
+                        });
+                    if changed && throttle_b.borrow_mut().record_progress(op_id, now) {
+                        let _ = proxy_b.send_event(AppEvent::DownloadsLiveUpdated);
+                    }
+                    Ok(())
+                }));
+            unsafe { op.add_BytesReceivedChanged(&bytes_handler, &mut bytes_token_raw) }
+                .ok()
+                .map(|()| bytes_token_raw)
+        };
+
+        let reg_s = registry.clone();
+        let browser_s = browser_arc.clone();
+        let throttle_s = throttle.clone();
+        let proxy_s = dl_proxy.clone();
+        let state_handler = StateChangedEventHandler::create(Box::new(move |sender, _| {
+            let Some(op_ref) = sender else {
+                return Ok(());
+            };
+            let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+            if unsafe { op_ref.State(&mut state) }.is_err() {
+                return Ok(());
+            }
+            if state != COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                && state != COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+            {
+                return Ok(());
+            }
+            let success = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+            let interrupt_reason = if success {
+                DownloadInterruptReason::None
+            } else {
+                let mut raw_reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                if unsafe { op_ref.InterruptReason(&mut raw_reason) }.is_ok() {
+                    map_webview2_interrupt_reason(raw_reason)
+                } else {
+                    DownloadInterruptReason::Unknown(-1)
+                }
+            };
+            let result_path = if success {
+                let mut raw = PWSTR::null();
+                if unsafe { op_ref.ResultFilePath(&mut raw) }.is_ok() {
+                    Some(simplify_windows_path(Path::new(&webview2_com::take_pwstr(raw))).into_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (received, total) = read_download_byte_counts(&op_ref);
+            let entry = reg_s.borrow_mut().take(op_id);
+            if let Some(entry) = entry {
+                entry.detach_and_drop();
+            } else {
+                return Ok(());
+            }
+            let normal_changed = browser_s.lock().ok().is_some_and(|mut b| {
+                b.record_native_download_finished(
+                    op_id,
+                    result_path,
+                    success,
+                    interrupt_reason,
+                    Some(received),
+                    total,
+                )
+            });
+            if normal_changed && !incognito {
+                throttle_s.borrow_mut().record_immediate(op_id, Instant::now());
+                let _ = proxy_s.send_event(AppEvent::DownloadsLiveUpdated);
+            }
+            Ok(())
+        }));
+        let mut state_token_raw = 0_i64;
+        if unsafe { op.add_StateChanged(&state_handler, &mut state_token_raw) }.is_err() {
+            if let Some(tok) = bytes_token {
+                unsafe {
+                    let _ = op.remove_BytesReceivedChanged(tok);
+                }
+            }
+            if let Ok(mut b) = browser_arc.lock() {
+                let _ = b.detach_native_downloads(&[op_id], DownloadInterruptReason::Interrupted);
+            }
+            unsafe {
+                let _ = args.SetCancel(true);
+            }
+            return Ok(());
+        }
+
+        registry.borrow_mut().insert(NativeDownloadEntry {
+            uri,
+            target: target.clone(),
+            saw_bytes: false,
+            op_id,
+            tab_id,
+            instance_id,
+            env_generation,
+            incognito,
+            op: op.clone(),
+            bytes_token,
+            state_token: Some(state_token_raw),
+            cancel_requested: false,
+        });
+
+        let simplified = simplify_windows_path(&target);
+        let h_path = HSTRING::from(simplified.as_ref());
+        if unsafe { args.SetResultFilePath(&h_path) }.is_err()
+            || unsafe { args.SetHandled(true) }.is_err()
+        {
+            if let Some(entry) = registry.borrow_mut().take(op_id) {
+                entry.detach_and_drop();
+            }
+            if let Ok(mut b) = browser_arc.lock() {
+                let _ = b.detach_native_downloads(&[op_id], DownloadInterruptReason::Interrupted);
+            }
+            unsafe {
+                let _ = args.SetCancel(true);
+            }
+            return Ok(());
+        }
+
+        if !incognito {
+            let (received, total) = read_download_byte_counts(&op);
+            if received > 0 || total.is_some() {
+                let now = Instant::now();
+                if let Ok(mut b) = browser_arc.lock() {
+                    let _ = b.update_native_download_progress(op_id, received, total, now);
+                }
+            }
+            throttle.borrow_mut().record_structural(Instant::now());
+            dl_dirty.store(true, std::sync::atomic::Ordering::Release);
+            let _ = dl_proxy.send_event(AppEvent::DownloadsChanged);
+        }
+        Ok(())
+    }));
+
+    let mut token = 0_i64;
+    unsafe { webview4.add_DownloadStarting(&starting_handler, &mut token) }
+        .map_err(|e| format!("add_DownloadStarting başarısız: {e}"))?;
+    Ok(token)
+}
+
 #[cfg(test)]
 mod webview_sync_tests {
     use super::*;
@@ -4600,16 +5197,22 @@ impl BrowserApp {
                 }
             }
             for (&tab_id, view) in &self.webviews {
-                if let Some(token) = self
-                    .webview_meta
-                    .get_mut(&tab_id)
-                    .and_then(WebViewMeta::take_process_failed_token)
-                {
-                    let _ = remove_process_failed_handler(view, token);
+                if let Some(meta) = self.webview_meta.get_mut(&tab_id) {
+                    if let Some(token) = meta.take_process_failed_token() {
+                        let _ = remove_process_failed_handler(view, token);
+                    }
+                    if let Some(token) = meta.take_download_starting_token() {
+                        remove_native_download_starting_handler(view, token);
+                    }
                 }
             }
             for meta in self.webview_meta.values_mut() {
                 let _ = meta.take_process_failed_token();
+                let _ = meta.take_download_starting_token();
+            }
+            let active_ops = self.native_downloads.borrow_mut().take_all();
+            for entry in active_ops {
+                entry.cancel_and_detach();
             }
         }
         if let Some(tracker) = self.startup_page_ready_tracker.take() {
@@ -4620,6 +5223,15 @@ impl BrowserApp {
     }
 
     fn remove_and_unregister_webview(&mut self, tab_id: u32) -> Option<WebView> {
+        self.remove_and_unregister_webview_with_reason(tab_id, DownloadInterruptReason::Interrupted)
+    }
+
+    fn remove_and_unregister_webview_with_reason(
+        &mut self,
+        tab_id: u32,
+        #[cfg_attr(not(windows), allow(unused_variables))]
+        download_reason: DownloadInterruptReason,
+    ) -> Option<WebView> {
         let webview = self.webviews.remove(&tab_id);
         let mut meta = self.webview_meta.remove(&tab_id);
         #[cfg(windows)]
@@ -4652,9 +5264,48 @@ impl BrowserApp {
             }
         }
         #[cfg(windows)]
-        if let (Some(ref view), Some(ref mut meta)) = (&webview, &mut meta) {
-            if let Some(token) = meta.take_process_failed_token() {
-                let _ = remove_process_failed_handler(view, token);
+        if let Some(ref mut meta_ref) = meta {
+            if let Some(ref view) = webview {
+                if let Some(token) = meta_ref.take_process_failed_token() {
+                    let _ = remove_process_failed_handler(view, token);
+                }
+                if let Some(token) = meta_ref.take_download_starting_token() {
+                    remove_native_download_starting_handler(view, token);
+                }
+            }
+            let detached = self.native_downloads.borrow_mut().take_for_view(
+                tab_id,
+                meta_ref.instance_id,
+                meta_ref.env_generation,
+            );
+            if !detached.is_empty() {
+                let mut normal_op_ids = Vec::new();
+                let mut all_op_ids = Vec::with_capacity(detached.len());
+                for entry in detached {
+                    all_op_ids.push(entry.op_id);
+                    if !entry.incognito {
+                        normal_op_ids.push(entry.op_id);
+                    }
+                    entry.cancel_and_detach();
+                }
+                let updated_ops = self
+                    .lock_browser()
+                    .detach_native_downloads(&all_op_ids, download_reason);
+                if !updated_ops.is_empty() && !self.shutting_down {
+                    let now = Instant::now();
+                    let mut throttle = self.download_ui_throttle.borrow_mut();
+                    let mut notify = false;
+                    for op_id in updated_ops {
+                        if normal_op_ids.contains(&op_id) {
+                            throttle.record_immediate(op_id, now);
+                            notify = true;
+                        }
+                    }
+                    drop(throttle);
+                    if notify {
+                        let _ = self.a11y_proxy.send_event(AppEvent::DownloadsLiveUpdated);
+                    }
+                }
             }
         }
         #[cfg(not(windows))]
@@ -4665,6 +5316,9 @@ impl BrowserApp {
     fn begin_shutdown(&mut self) {
         self.shutting_down = true;
         self.webview_recovery.begin_shutdown();
+        if let Ok(mut q) = self.pending_download_cancels.lock() {
+            q.clear();
+        }
         self.unregister_all_process_failed_handlers();
     }
 
@@ -6815,8 +7469,9 @@ impl BrowserApp {
                 let snap = {
                     let browser = self.lock_browser();
                     let incognito = browser.active_tab().is_some_and(|t| t.incognito);
-                    quick_panels::build_quick_downloads_snapshot(
+                    quick_panels::build_quick_downloads_snapshot_with_live(
                         &browser.profile.data.downloads,
+                        |idx, item| browser.live_download_snapshot_for_index(idx, item),
                         incognito,
                         notice,
                         |path| crate::win_focus::validate_existing_file_path(path).is_some(),
@@ -7406,6 +8061,13 @@ impl BrowserApp {
             QuickPanelAction::Close => {
                 self.close_quick_panel_and_restore_focus();
             }
+            QuickPanelAction::CancelDownload {
+                op_id,
+                source_idx,
+                identity,
+            } => {
+                self.handle_cancel_download(Some(op_id), None, Some((source_idx, identity)));
+            }
             QuickPanelAction::RevealDownload {
                 source_idx,
                 identity,
@@ -7455,7 +8117,7 @@ impl BrowserApp {
                     valid && browser.delete_download_at(source_idx)
                 };
                 if removed {
-                    self.refresh_active_internal_page("about:downloads");
+                    self.quick_panel_download_dirty.store(true, std::sync::atomic::Ordering::Release);
                     self.refresh_quick_panel_snapshot(
                         QuickPanelKind::Downloads,
                         Some("Kayıt listeden kaldırıldı (dosya diskte korundu)".to_string()),
@@ -7471,7 +8133,7 @@ impl BrowserApp {
             QuickPanelAction::ClearCompletedDownloads => {
                 let removed = self.lock_browser().clear_completed_downloads();
                 if removed > 0 {
-                    self.refresh_active_internal_page("about:downloads");
+                    self.quick_panel_download_dirty.store(true, std::sync::atomic::Ordering::Release);
                 }
                 self.refresh_quick_panel_snapshot(
                     QuickPanelKind::Downloads,
@@ -8682,6 +9344,12 @@ impl BrowserApp {
                                     if let Some(token) = meta.take_process_failed_token() {
                                         let _ = remove_process_failed_handler(&created.webview, token);
                                     }
+                                    if let Some(token) = meta.take_download_starting_token() {
+                                        remove_native_download_starting_handler(
+                                            &created.webview,
+                                            token,
+                                        );
+                                    }
                                 }
                                 if let Some(ref tracker) = created.startup_load_tracker {
                                     abort_startup_view_tracking(
@@ -9012,6 +9680,9 @@ impl BrowserApp {
             let mut incognito_ids: HashSet<u32> = HashSet::new();
             let mut audible_ids: Vec<u32> = Vec::new();
             for tab in browser.tabs.iter().filter(|tab| self.webviews.contains_key(&tab.id)) {
+                if browser.tab_has_active_download(tab.id) {
+                    continue;
+                }
                 meta.push((tab.id, tab.pinned, tab.loading));
                 if tab.incognito {
                     incognito_ids.insert(tab.id);
@@ -9143,7 +9814,10 @@ impl BrowserApp {
         }
         let affected_set: HashSet<u32> = affected.iter().copied().collect();
         for id in &affected {
-            if let Some(webview) = self.remove_and_unregister_webview(*id) {
+            if let Some(webview) = self.remove_and_unregister_webview_with_reason(
+                *id,
+                DownloadInterruptReason::DownloadProcessCrashed,
+            ) {
                 drop(webview);
             }
         }
@@ -9302,6 +9976,7 @@ impl BrowserApp {
         let find_results_for_ipc = self.pending_find_results.clone();
         let start_searches_for_ipc = self.pending_start_searches.clone();
         let pick_dl_for_ipc = self.pending_pick_download_dir.clone();
+        let download_cancels_for_ipc = self.pending_download_cancels.clone();
         let html_fullscreen_for_ipc = self.pending_html_fullscreen.clone();
         let favicon_reqs_for_ipc = self.pending_favicon_requests.clone();
         let media_audio_for_ipc = self.pending_media_audio.clone();
@@ -9459,6 +10134,28 @@ impl BrowserApp {
                         if authorized {
                             if let Ok(mut flag) = pick_dl_for_ipc.lock() {
                                 *flag = true;
+                            }
+                        }
+                    }
+                    "download-cancel" => {
+                        let authorized = browser_for_ipc
+                            .lock()
+                            .ok()
+                            .map(|b| {
+                                let tab_url = b.tab(tab_id).map(|t| t.url.as_str());
+                                is_authorized_downloads_ipc(&source_url, tab_url)
+                            })
+                            .unwrap_or(false);
+                        if authorized {
+                            if let (Some(op_id), Some(action_key)) = (message.op_id, message.text) {
+                                if op_id > 0 && is_valid_download_action_key(&action_key) {
+                                    if let Ok(mut queue) = download_cancels_for_ipc.lock() {
+                                        if queue.len() >= 32 {
+                                            queue.remove(0);
+                                        }
+                                        queue.push(PendingDownloadCancel { op_id, action_key });
+                                    }
+                                }
                             }
                         }
                     }
@@ -9741,49 +10438,66 @@ impl BrowserApp {
                     browser.queue_new_tab_from(tab_id, url);
                 }
                 NewWindowResponse::Deny
-            })
-            .with_download_started_handler(move |url, path| {
-                if let Some(ext_id) =
-                    crate::extensions::extract_cws_extension_id_from_download_url(&url)
-                {
-                    // Only the store listing and the internal installer may initiate installs.
-                    // A redirected download from an unrelated site is not user consent.
-                    log::debug!("WebView CRX indirmesi durduruldu: {ext_id}");
-                    return false;
-                }
-                let downloads_dir = browser_for_download_started
-                    .lock()
-                    .map(|b| b.effective_download_dir())
-                    .unwrap_or_else(|_| {
-                        dirs::download_dir()
-                            .or_else(dirs::home_dir)
-                            .unwrap_or_else(|| PathBuf::from("."))
-                    });
-                if let Ok(mut browser) = browser_for_download_started.lock() {
-                    let target = browser.available_download_path(download_target_for_url(&url, path, &downloads_dir));
-                    *path = target.clone();
-                    browser.record_download_started_for_tab(tab_id, url, target);
-                } else {
-                    return false;
-                }
-                if !incognito {
-                    dl_dirty_started.store(true, std::sync::atomic::Ordering::Release);
-                    let _ = dl_proxy_started.send_event(AppEvent::DownloadsChanged);
-                }
-                true
-            })
-            .with_download_completed_handler(move |url, path, success| {
-                if crate::extensions::extract_cws_extension_id_from_download_url(&url).is_some() {
-                    return;
-                }
-                if let Ok(mut browser) = browser_for_download_finished.lock() {
-                    browser.record_download_finished_for_tab(tab_id, url, path, success);
-                }
-                if !incognito {
-                    dl_dirty_finished.store(true, std::sync::atomic::Ordering::Release);
-                    let _ = dl_proxy_finished.send_event(AppEvent::DownloadsChanged);
-                }
             });
+
+        #[cfg(windows)]
+        let bridge_mode = select_download_bridge_mode(true, self.native_downloads_available);
+        #[cfg(not(windows))]
+        let bridge_mode = select_download_bridge_mode(false, None);
+
+        // Single-owner guarantee: on Windows when using the native WebView2 bridge, do NOT
+        // attach wry's download handlers to the same WebView (wry 0.55 listens to
+        // DownloadStarting if either callback is set).
+        if bridge_mode == DownloadBridgeMode::WryFallback {
+            builder = builder
+                .with_download_started_handler(move |url, path| {
+                    if let Some(ext_id) =
+                        crate::extensions::extract_cws_extension_id_from_download_url(&url)
+                    {
+                        // Only the store listing and the internal installer may initiate installs.
+                        // A redirected download from an unrelated site is not user consent.
+                        log::debug!("WebView CRX indirmesi durduruldu: {ext_id}");
+                        return false;
+                    }
+                    let downloads_dir = browser_for_download_started
+                        .lock()
+                        .map(|b| b.effective_download_dir())
+                        .unwrap_or_else(|_| {
+                            dirs::download_dir()
+                                .or_else(dirs::home_dir)
+                                .unwrap_or_else(|| PathBuf::from("."))
+                        });
+                    if let Ok(mut browser) = browser_for_download_started.lock() {
+                        let target = browser.available_download_path(download_target_for_url(
+                            &url,
+                            path,
+                            &downloads_dir,
+                        ));
+                        *path = target.clone();
+                        browser.record_download_started_for_tab(tab_id, url, target);
+                    } else {
+                        return false;
+                    }
+                    if !incognito {
+                        dl_dirty_started.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = dl_proxy_started.send_event(AppEvent::DownloadsChanged);
+                    }
+                    true
+                })
+                .with_download_completed_handler(move |url, path, success| {
+                    if crate::extensions::extract_cws_extension_id_from_download_url(&url).is_some()
+                    {
+                        return;
+                    }
+                    if let Ok(mut browser) = browser_for_download_finished.lock() {
+                        browser.record_download_finished_for_tab(tab_id, url, path, success);
+                    }
+                    if !incognito {
+                        dl_dirty_finished.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = dl_proxy_finished.send_event(AppEvent::DownloadsChanged);
+                    }
+                });
+        }
 
         builder = match target {
             NavigationTarget::Url(url) => builder.with_url(url),
@@ -9824,6 +10538,45 @@ impl BrowserApp {
             return Err("Uygulama kapanıyor.".to_string());
         }
         #[cfg(windows)]
+        let download_starting_token = if bridge_mode == DownloadBridgeMode::NativeWebView2 {
+            match install_native_download_handler(
+                &view,
+                tab_id,
+                instance_id,
+                env_generation,
+                incognito,
+                self.ui.clone(),
+                self.native_downloads.clone(),
+                self.download_ui_throttle.clone(),
+                self.quick_panel_download_dirty.clone(),
+                self.a11y_proxy.clone(),
+            ) {
+                Ok(token) => {
+                    self.native_downloads_available = Some(true);
+                    Some(token)
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Yerel WebView2 indirme köprüsü kurulamadı; eski Wry akışına dönülüyor: {err}"
+                    );
+                    self.native_downloads_available = Some(false);
+                    drop(view);
+                    if let Some(ref tracker) = startup_load_tracker {
+                        abort_startup_view_tracking(
+                            tracker,
+                            &self.ui,
+                            tab_id,
+                            instance_id,
+                            env_generation,
+                        );
+                    }
+                    return self.create_webview_for_tab(window, tab_id);
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(windows)]
         let startup_nav_tokens = if let Some(ref tracker) = startup_load_tracker {
             let tokens = install_startup_navigation_handlers(
                 &view,
@@ -9854,6 +10607,9 @@ impl BrowserApp {
         if let Err(err) =
             crate::site_security::install_permission_handler(&view, Arc::downgrade(&self.ui), incognito)
         {
+            if let Some(tok) = download_starting_token {
+                remove_native_download_starting_handler(&view, tok);
+            }
             if let Some(tokens) = startup_nav_tokens {
                 remove_startup_navigation_handlers(&view, tokens);
             }
@@ -9882,6 +10638,9 @@ impl BrowserApp {
         }
         #[cfg(windows)]
         if self.shutting_down {
+            if let Some(tok) = download_starting_token {
+                remove_native_download_starting_handler(&view, tok);
+            }
             if let Some(tokens) = startup_nav_tokens {
                 remove_startup_navigation_handlers(&view, tokens);
             }
@@ -9922,6 +10681,8 @@ impl BrowserApp {
                 incognito,
                 #[cfg(windows)]
                 process_failed_token,
+                #[cfg(windows)]
+                download_starting_token,
             },
             created_elapsed_ms,
             startup_load_tracker,
@@ -10880,6 +11641,17 @@ impl BrowserApp {
     }
 
     fn clear_webview_data(&mut self) {
+        #[cfg(windows)]
+        {
+            let ops = self.native_downloads.borrow_mut().take_all();
+            for entry in ops {
+                entry.cancel_and_detach();
+            }
+        }
+        if let Ok(mut queue) = self.pending_download_cancels.lock() {
+            queue.clear();
+        }
+        self.quick_panel_download_dirty.store(true, std::sync::atomic::Ordering::Release);
         for webview in self.webviews.values() {
             let _ = webview.clear_all_browsing_data();
         }
@@ -11484,6 +12256,151 @@ impl BrowserApp {
             self.reconcile_palette_after_tab_change();
             self.refresh_autofill_banner_force();
             self.request_redraw();
+        }
+    }
+
+    fn drain_pending_download_cancels(&mut self) {
+        let requests: Vec<PendingDownloadCancel> = match self.pending_download_cancels.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for req in requests {
+            self.handle_cancel_download(Some(req.op_id), Some(&req.action_key), None);
+        }
+    }
+
+    fn handle_cancel_download(
+        &mut self,
+        op_id: Option<u64>,
+        action_key: Option<&str>,
+        quick_identity: Option<(usize, quick_panels::DownloadIdentity)>,
+    ) {
+        let Some(op_id) = op_id else {
+            return;
+        };
+        let valid = {
+            let browser = self.lock_browser();
+            let id_tuple = quick_identity.as_ref().map(|(idx, id)| {
+                (*idx, id.url.as_str(), id.path.as_deref(), id.started_at)
+            });
+            browser.verify_cancel_download_request(op_id, action_key, id_tuple)
+        };
+        if !valid {
+            self.download_ui_throttle
+                .borrow_mut()
+                .record_immediate(op_id, Instant::now());
+            if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Downloads) {
+                self.refresh_quick_panel_snapshot(
+                    QuickPanelKind::Downloads,
+                    Some("Liste güncellendi, lütfen tekrar deneyin".to_string()),
+                );
+            }
+            return;
+        }
+        #[cfg(windows)]
+        {
+            match cancel_native_download_op(&self.native_downloads, op_id) {
+                Ok(true) => {
+                    // WebView2 emits StateChanged(INTERRUPTED, USER_CANCELED) to finalize cleanly.
+                }
+                Ok(false) => {}
+                Err(()) => {
+                    let changed = self
+                        .lock_browser()
+                        .mark_native_download_uncancelable(op_id);
+                    if changed {
+                        self.download_ui_throttle
+                            .borrow_mut()
+                            .record_immediate(op_id, Instant::now());
+                    }
+                    if self.quick_panel_open
+                        && self.quick_panel_kind == Some(QuickPanelKind::Downloads)
+                    {
+                        self.refresh_quick_panel_snapshot(
+                            QuickPanelKind::Downloads,
+                            Some("Bu indirme artık iptal edilemiyor".to_string()),
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self
+                .lock_browser()
+                .mark_native_download_uncancelable(op_id);
+            self.download_ui_throttle
+                .borrow_mut()
+                .record_immediate(op_id, Instant::now());
+            if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Downloads) {
+                self.refresh_quick_panel_snapshot(
+                    QuickPanelKind::Downloads,
+                    Some("Bu platformda canlı iptal desteklenmiyor".to_string()),
+                );
+            }
+        }
+    }
+
+    fn drain_downloads_live_updates(&mut self) {
+        let now = Instant::now();
+        let Some((op_ids, _structural)) = self.download_ui_throttle.borrow_mut().take_ready(now)
+        else {
+            return;
+        };
+        if op_ids.is_empty() {
+            return;
+        }
+        let (updates, downloads_tabs, badge_changed) = {
+            let browser = self.lock_browser();
+            let updates = browser.download_live_dom_updates(&op_ids);
+            let badge_changed = updates.iter().any(|u| u.state_filter != "active");
+            let ids: Vec<_> = browser.tabs.iter()
+                .filter(|t| (badge_changed || self.split_view.contains(t.id) || Some(t.id) == browser.active_tab_id())
+                    && navbar::internal_page_matches(&t.url, "about:downloads"))
+                .map(|t| t.id).collect();
+            (updates, ids, badge_changed)
+        };
+        if updates.is_empty() {
+            return;
+        }
+        if badge_changed {
+            self.request_redraw();
+        }
+        for view in downloads_tabs.iter().filter_map(|id| self.webviews.get(id)) {
+            if let Some(payload) = serialize_json_for_script(&updates) {
+                let script = format!(
+                    "window.dispatchEvent(new CustomEvent('oxi-downloads-live', {{ detail: {payload} }}))"
+                );
+                let _ = view.evaluate_script(&script);
+            }
+        }
+        if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Downloads) {
+            if badge_changed {
+                let notice = self.quick_panel_downloads.notice.take();
+                self.refresh_quick_panel_snapshot(QuickPanelKind::Downloads, notice);
+            } else {
+                // Progress never needs to revalidate completed paths on disk.
+                let browser = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+                for row in &mut self.quick_panel_downloads.rows {
+                    let Some(id) = row.cancel_op_id else { continue };
+                    if !op_ids.contains(&id) { continue; }
+                    let Some(item) = browser.profile.data.downloads.get(row.source_idx) else { continue };
+                    let Some(live) = browser.live_download_snapshot_for_index(row.source_idx, item) else { continue };
+                    if live.op_id != id { continue; }
+                    row.live_speed_bps = live.speed_bps;
+                    row.live_eta_secs = live.eta_secs;
+                    row.can_cancel = live.can_cancel;
+                    if let Some(received) = live.received_bytes {
+                        row.progress = Some(quick_panels::DownloadProgress::Known {
+                            received, total: live.total_bytes,
+                        });
+                    }
+                }
+                drop(browser);
+                if let Some(window) = &self.quick_panel_window {
+                    window.request_redraw();
+                }
+            }
         }
     }
 
@@ -13143,6 +14060,40 @@ pub fn is_authorized_settings_ipc(source_url: &str, tab_url: Option<&str>) -> bo
     tab_url == Some("about:settings")
         && is_internal_ipc_source(trimmed)
         && !trimmed.starts_with("file://")
+}
+
+/// İndirilenler (`about:downloads`) iptal IPC mesajı için katı yetki doğrulaması.
+pub fn is_authorized_downloads_ipc(source_url: &str, tab_url: Option<&str>) -> bool {
+    let trimmed = source_url.trim();
+    tab_url.is_some_and(|url| navbar::internal_page_matches(url, "about:downloads"))
+        && is_internal_ipc_source(trimmed)
+        && !trimmed.starts_with("file://")
+}
+
+fn is_valid_download_action_key(key: &str) -> bool {
+    let Some((idx_part, hash_part)) = key.split_once('-') else {
+        return false;
+    };
+    !idx_part.is_empty()
+        && idx_part.bytes().all(|b| b.is_ascii_digit())
+        && hash_part.len() == 16
+        && hash_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn serialize_json_for_script<T: serde::Serialize>(value: &T) -> Option<String> {
+    let raw = serde_json::to_string(value).ok()?;
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
 }
 
 /// Uzantılar (`about:extensions`) kurulum IPC mesajı için katı yetki doğrulaması.
@@ -17084,6 +18035,61 @@ mod tests {
             Some("about:blank"),
             "about:clear-history-all"
         ));
+        assert!(is_authorized_internal_nav_ipc(
+            "about:blank",
+            Some("about:downloads"),
+            "about:delete-download-0-0123456789abcdef"
+        ));
+        assert!(is_authorized_downloads_ipc("about:blank", Some("about:downloads")));
+        assert!(is_authorized_downloads_ipc("", Some("about:downloads")));
+        assert!(is_authorized_downloads_ipc("data:text/html,ok", Some("about:downloads")));
+        assert!(!is_authorized_downloads_ipc("file:///C:/evil.html", Some("about:downloads")));
+        assert!(!is_authorized_downloads_ipc("https://evil.example/", Some("about:downloads")));
+        assert!(!is_authorized_downloads_ipc("about:blank", Some("about:settings")));
+        assert!(!is_authorized_downloads_ipc("about:blank", Some("https://evil.example/")));
+        assert!(!is_authorized_downloads_ipc("about:blank", None));
+        assert!(is_valid_download_action_key("0-0123456789abcdef"));
+        assert!(is_valid_download_action_key("123-fedcba9876543210"));
+        assert!(!is_valid_download_action_key("0-0123456789ABCDEF"));
+        assert!(!is_valid_download_action_key("0-short"));
+        assert!(!is_valid_download_action_key("-0123456789abcdef"));
+        assert!(!is_valid_download_action_key("0-0123456789abcdef;alert(1)"));
+        assert_eq!(select_download_bridge_mode(true, None), DownloadBridgeMode::NativeWebView2);
+        assert_eq!(select_download_bridge_mode(true, Some(true)), DownloadBridgeMode::NativeWebView2);
+        assert_eq!(select_download_bridge_mode(true, Some(false)), DownloadBridgeMode::WryFallback);
+        assert_eq!(select_download_bridge_mode(false, Some(true)), DownloadBridgeMode::WryFallback);
+        let escaped_json = serialize_json_for_script(&"</script>\u{2028}\u{2029}").unwrap();
+        assert!(!escaped_json.contains('<'));
+        assert!(!escaped_json.contains('\u{2028}'));
+        assert!(!escaped_json.contains('\u{2029}'));
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                simplify_windows_path(Path::new(r"\\?\C:\Downloads\file.bin")).as_ref(),
+                Path::new(r"C:\Downloads\file.bin")
+            );
+            assert_eq!(
+                simplify_windows_path(Path::new(r"C:\Downloads\file.bin")).as_ref(),
+                Path::new(r"C:\Downloads\file.bin")
+            );
+            use webview2_com::Microsoft::Web::WebView2::Win32::*;
+            assert_eq!(
+                map_webview2_interrupt_reason(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED),
+                DownloadInterruptReason::UserCanceled
+            );
+            assert_eq!(
+                map_webview2_interrupt_reason(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED),
+                DownloadInterruptReason::NetworkDisconnected
+            );
+            assert_eq!(
+                map_webview2_interrupt_reason(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE),
+                DownloadInterruptReason::FileNoSpace
+            );
+            assert_eq!(
+                map_webview2_interrupt_reason(COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED),
+                DownloadInterruptReason::DownloadProcessCrashed
+            );
+        }
     }
 
     #[test]
@@ -18809,6 +19815,8 @@ mod tests {
                 browser_process_id: Some(4200),
                 incognito: false,
                 #[cfg(windows)]
+                download_starting_token: None,
+                #[cfg(windows)]
                 process_failed_token: Some(101),
             },
         );
@@ -18819,6 +19827,8 @@ mod tests {
                 env_generation: 2,
                 browser_process_id: Some(4200),
                 incognito: true,
+                #[cfg(windows)]
+                download_starting_token: None,
                 #[cfg(windows)]
                 process_failed_token: Some(102),
             },
@@ -18831,6 +19841,8 @@ mod tests {
                 browser_process_id: None,
                 incognito: false,
                 #[cfg(windows)]
+                download_starting_token: None,
+                #[cfg(windows)]
                 process_failed_token: Some(103),
             },
         );
@@ -18841,6 +19853,8 @@ mod tests {
                 env_generation: 2,
                 browser_process_id: Some(9900),
                 incognito: false,
+                #[cfg(windows)]
+                download_starting_token: None,
                 #[cfg(windows)]
                 process_failed_token: Some(104),
             },
@@ -18853,6 +19867,8 @@ mod tests {
                 browser_process_id: None,
                 incognito: false,
                 #[cfg(windows)]
+                download_starting_token: None,
+                #[cfg(windows)]
                 process_failed_token: Some(105),
             },
         );
@@ -18863,6 +19879,8 @@ mod tests {
                 env_generation: 3,
                 browser_process_id: Some(4200),
                 incognito: false,
+                #[cfg(windows)]
+                download_starting_token: None,
                 #[cfg(windows)]
                 process_failed_token: Some(106),
             },
@@ -19058,6 +20076,8 @@ mod tests {
             env_generation,
             browser_process_id,
             incognito,
+            #[cfg(windows)]
+            download_starting_token: None,
             #[cfg(windows)]
             process_failed_token: token,
         }

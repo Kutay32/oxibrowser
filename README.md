@@ -165,6 +165,8 @@ cargo run -- https://example.com
 - `F10` menüyü açar. Ok tuşlarıyla seçip Enter ile çalıştırın. Esc menü düğmesine döner.
 - Windows'ta `about:permissions` ile kamera, mikrofon, bildirim ve konumu siteye göre ayarlayabilirsiniz. Gizli tercihler son gizli sekmeyle kapanır.
 
+- Windows WebView2 üzerinde indirme paneli ve **Ctrl+J** alınan veri miktarını, hızı ve toplam boyut biliniyorsa yüzdeyi gösterir. Hız kararlı hale gelince kalan süre görünür. **İptal et** yalnızca seçilen aktarımı durdurur. Kaynak sekmeyi kapatmak da indirmeyi keser. Yerel destek yoksa ilerleme belirsiz gösterilir ve iptal düğmesi gizlenir.
+
 ## Platform desteği ve sınırlamalar
 
 | Özellik | Windows | macOS | Linux | iOS |
