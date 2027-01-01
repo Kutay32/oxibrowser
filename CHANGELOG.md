@@ -2,7 +2,14 @@
 
 Bu projedeki tüm önemli değişiklikler bu dosyada belgelenir. Biçim [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) yaklaşımını ve [Semantic Versioning](https://semver.org/lang/tr/) sürümleme düzenini izler.
 
-## [Yayımlanmadı] - Faz 12–14
+## [0.3.0] - 2027-01-01
+
+- `Ctrl+Shift+M` medya paneli oynatma ve duraklatmaya ek olarak zaman çizelgesi, ±10 sn ileri/geri sarma, oynatma hızı, ses ayarı ve desteklenen videolarda PiP kontrolü sunuyor.
+- Araç çubuğu, ana menü, komut paleti, medya ve indirmeler panelleri klavyeyle gezilebiliyor ve ekran okuyuculara AccessKit üzerinden denetim adları, rolleri ve durumlarını iletiyor.
+- `about:bookmarks` sayfası arama, tek seviyeli klasör düzenleme, geri alma ve HTML yer imi içe/dışa aktarma önizlemesi sağlıyor.
+- Windows WebView2 üzerinde indirmeler paneli ve `Ctrl+J` canlı ilerleme, aktarım hızı, kalan süre ve seçili aktarımı iptal etme desteği veriyor.
+
+### Profil, gizlilik ve platform değişiklikleri
 
 - **Profil ve gizlilik.** Alt pencereler ve indirmeler kaynak sekmenin gizlilik durumunu koruyor. Kayıt hatasında kapanış duruyor ve yeniden deneme sunuluyor. Parola kasası okunamayan girişleri sayıyor.
 - **Yedekleme.** Yerel JSON yedeği önizlenebiliyor. İçe aktarma sırasında açık sekmeler korunuyor, normal sekmeler ve gruplar eklenebiliyor. Parolalar yedeğe dahil edilmiyor.

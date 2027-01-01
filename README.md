@@ -7,7 +7,7 @@
 **Rust shell ve native WebView motoru ile geliştirilmiş; güvenlik odaklı, hafif ve modern web tarayıcısı.**
 
 [![CI](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-0.2.0-teal)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.3.0-teal)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/Edition-2021-informational)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -20,7 +20,7 @@
 
 ---
 
-OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünürlüklü (HiDPI) özel tarayıcı kabuğunu, platformun kendi WebView motoru (**WebView2 / WKWebView / WebKitGTK**) ile birleştiren açık kaynaklı bir masaüstü tarayıcısıdır. Güvenlik, düşük bellek kullanımı ve temiz kod mimarisi temel alınarak Faz 1 → Faz 8 boyunca aşamalı olarak geliştirilmiştir (`v0.2.0`).
+OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünürlüklü (HiDPI) özel tarayıcı kabuğunu, platformun kendi WebView motoru (**WebView2 / WKWebView / WebKitGTK**) ile birleştiren açık kaynaklı bir masaüstü tarayıcısıdır. Güncel sürüm `v0.3.0`.
 
 ---
 
@@ -282,7 +282,7 @@ GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerin
 ```text
 .github/workflows/ci.yml    # Windows / macOS / Linux CI ve lisans/hijyen kapısı
 LICENSE                     # MIT lisansı
-CHANGELOG.md                # Sürüm değişiklik günlüğü (v0.1.0 → v0.2.0)
+CHANGELOG.md                # Sürüm değişiklik günlüğü (v0.1.0 → v0.3.0)
 THIRD_PARTY_NOTICES.md      # Üçüncü parti bağımlılık lisans dökümü
 assets/                     # AppIcon.ico/.icns/.iconset, plist ve entitlements
 scripts/                    # macOS bundle, iOS build ve ikon üretim betikleri
