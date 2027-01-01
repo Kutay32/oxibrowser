@@ -9,7 +9,7 @@
 //! `AddBrowserExtension` API'sine uygun unpacked klasör olarak hazırlar.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +25,9 @@ pub const MAX_UNPACKED_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub const CWS_DIR_PREFIX: &str = "cws-";
 pub const CWS_META_FILE: &str = "cws-meta.json";
 const MAX_LOCALES_FILE_BYTES: u64 = 512 * 1024;
+const MAX_EXT_NAME_CHARS: usize = 120;
+const MAX_MSG_LOOKUPS: usize = 32;
+const MAX_MSG_KEY_LEN: usize = 128;
 const MAX_CWS_META_BYTES: u64 = 64 * 1024;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -278,70 +281,223 @@ pub fn strip_crx_header_to_zip(bytes: &[u8]) -> Result<&[u8], String> {
     Ok(payload)
 }
 
-fn read_locale_message(dir: &Path, locale: &str, key: &str) -> Option<String> {
-    if locale.is_empty()
-        || locale.contains(['/', '\\', '\0'])
-        || locale == "."
-        || locale == ".."
+fn is_safe_locale_name(locale: &str) -> bool {
+    !locale.is_empty()
+        && locale.len() <= 32
+        && locale != "."
+        && locale != ".."
+        && locale
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn push_unique_locale(candidates: &mut Vec<String>, locale: &str) {
+    if is_safe_locale_name(locale)
+        && !candidates
+            .iter()
+            .any(|c| if cfg!(windows) { c.eq_ignore_ascii_case(locale) } else { c == locale })
     {
-        return None;
+        candidates.push(locale.to_string());
     }
-    let path = dir.join("_locales").join(locale).join("messages.json");
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_LOCALES_FILE_BYTES {
-        return None;
-    }
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let obj = json.as_object()?;
-    for (k, v) in obj {
-        if k.eq_ignore_ascii_case(key) {
-            let msg = v.get("message").and_then(|m| m.as_str())?.trim();
-            if !msg.is_empty() {
-                return Some(msg.chars().take(120).collect());
+}
+
+fn build_locale_candidates(manifest: &serde_json::Value) -> Vec<String> {
+    let mut candidates = Vec::new();
+    push_unique_locale(&mut candidates, "tr");
+    push_unique_locale(&mut candidates, "tr_TR");
+    push_unique_locale(&mut candidates, "tr-TR");
+    if let Some(def) = manifest.get("default_locale").and_then(|v| v.as_str()) {
+        let d = def.trim();
+        if is_safe_locale_name(d) {
+            push_unique_locale(&mut candidates, d);
+            push_unique_locale(&mut candidates, &d.replace('-', "_"));
+            push_unique_locale(&mut candidates, &d.replace('_', "-"));
+            if let Some(parent) = d.split(['_', '-']).next() {
+                push_unique_locale(&mut candidates, parent);
             }
         }
     }
-    None
+    push_unique_locale(&mut candidates, "en");
+    push_unique_locale(&mut candidates, "en_US");
+    push_unique_locale(&mut candidates, "en-US");
+    candidates
+}
+
+fn collect_needed_msg_keys(raw: &str, needed: &mut HashSet<String>) {
+    let mut rest = raw;
+    let mut count = 0usize;
+    while count < MAX_MSG_LOOKUPS {
+        let Some(pos) = rest.find("__MSG_") else {
+            break;
+        };
+        rest = &rest[pos + "__MSG_".len()..];
+        let Some(end) = rest.find("__") else {
+            break;
+        };
+        let key = &rest[..end];
+        if !is_valid_msg_key(key) {
+            break;
+        }
+        needed.insert(key.to_ascii_lowercase());
+        count += 1;
+        rest = &rest[end + 2..];
+    }
+}
+
+fn load_needed_locale_messages(
+    dir: &Path,
+    locale: &str,
+    unresolved: &mut HashSet<String>,
+    resolved: &mut HashMap<String, String>,
+) {
+    if unresolved.is_empty() || !is_safe_locale_name(locale) {
+        return;
+    }
+    let rel = format!("_locales/{locale}/messages.json");
+    let Some(path) = safe_join_extension_file(dir, &rel, MAX_LOCALES_FILE_BYTES) else {
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    let Some(obj) = json.as_object() else {
+        return;
+    };
+    for (k, v) in obj {
+        if unresolved.is_empty() {
+            break;
+        }
+        let key_lc = k.to_ascii_lowercase();
+        if !unresolved.contains(&key_lc) {
+            continue;
+        }
+        let Some(msg) = v.get("message").and_then(|m| m.as_str()) else {
+            continue;
+        };
+        if !msg.trim().is_empty() {
+            resolved.insert(
+                key_lc.clone(),
+                msg.chars().take(MAX_EXT_NAME_CHARS).collect(),
+            );
+            unresolved.remove(&key_lc);
+        }
+    }
+}
+
+fn is_valid_msg_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_MSG_KEY_LEN
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'@' | b'.'))
+}
+
+fn push_bounded(out: &mut String, out_chars: &mut usize, text: &str, max_chars: usize) {
+    if *out_chars >= max_chars {
+        return;
+    }
+    let remaining = max_chars - *out_chars;
+    for ch in text.chars().take(remaining) {
+        out.push(ch);
+        *out_chars += 1;
+    }
+}
+
+fn resolve_localized_string(raw: &str, messages: &HashMap<String, String>) -> Option<String> {
+    if !raw.contains("__MSG_") {
+        return Some(raw.chars().take(MAX_EXT_NAME_CHARS).collect());
+    }
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    let mut lookups = 0usize;
+    let mut resolved_any = false;
+    let mut rest = raw;
+
+    while !rest.is_empty() && out_chars < MAX_EXT_NAME_CHARS {
+        let Some(pos) = rest.find("__MSG_") else {
+            push_bounded(&mut out, &mut out_chars, rest, MAX_EXT_NAME_CHARS);
+            break;
+        };
+        push_bounded(&mut out, &mut out_chars, &rest[..pos], MAX_EXT_NAME_CHARS);
+        rest = &rest[pos + "__MSG_".len()..];
+        if out_chars >= MAX_EXT_NAME_CHARS {
+            break;
+        }
+        if lookups >= MAX_MSG_LOOKUPS {
+            return None;
+        }
+        let Some(end) = rest.find("__") else {
+            return None;
+        };
+        let key = &rest[..end];
+        if !is_valid_msg_key(key) {
+            return None;
+        }
+        lookups += 1;
+        let msg = messages.get(&key.to_ascii_lowercase())?;
+        resolved_any = true;
+        push_bounded(&mut out, &mut out_chars, msg, MAX_EXT_NAME_CHARS);
+        rest = &rest[end + 2..];
+    }
+
+    if !resolved_any {
+        return None;
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(MAX_EXT_NAME_CHARS).collect())
 }
 
 fn resolve_manifest_name(dir: &Path, manifest: &serde_json::Value, fallback_name: &str) -> String {
-    let raw_name = manifest
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    if raw_name.is_empty() {
-        return fallback_name.to_string();
+    let fields: Vec<&str> = ["name", "short_name"]
+        .into_iter()
+        .filter_map(|field| {
+            manifest
+                .get(field)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+
+    let mut needed = HashSet::new();
+    for raw in &fields {
+        if raw.contains("__MSG_") {
+            collect_needed_msg_keys(raw, &mut needed);
+        }
     }
 
-    if let Some(key) = raw_name
-        .strip_prefix("__MSG_")
-        .and_then(|s| s.strip_suffix("__"))
-    {
-        let mut candidates = vec!["tr".to_string()];
-        if let Some(def) = manifest.get("default_locale").and_then(|v| v.as_str()) {
-            let d = def.trim();
-            if !d.is_empty() && d != "tr" {
-                candidates.push(d.to_string());
+    let mut resolved = HashMap::new();
+    if !needed.is_empty() {
+        let mut unresolved = needed;
+        for locale in build_locale_candidates(manifest) {
+            if unresolved.is_empty() {
+                break;
             }
+            load_needed_locale_messages(dir, &locale, &mut unresolved, &mut resolved);
         }
-        if !candidates.iter().any(|c| c == "en") {
-            candidates.push("en".to_string());
-        }
-        for locale in candidates {
-            if let Some(msg) = read_locale_message(dir, &locale, key) {
-                return msg;
-            }
-        }
-        return fallback_name.to_string();
     }
 
-    raw_name.chars().take(120).collect()
+    for raw in fields {
+        if let Some(name) = resolve_localized_string(raw, &resolved) {
+            return name;
+        }
+    }
+    fallback_name.to_string()
 }
 
 fn read_extension_manifest(dir: &Path, fallback_name: &str) -> Result<(String, String), String> {
     let manifest_path = dir.join("manifest.json");
+    let meta = std::fs::symlink_metadata(&manifest_path)
+        .map_err(|e| format!("manifest.json okunamadı: {e}"))?;
+    if !meta.is_file() || meta.len() > MAX_EXT_MANIFEST_BYTES {
+        return Err(format!(
+            "manifest.json okunamadı: dosya boyutu üst sınırı ({MAX_EXT_MANIFEST_BYTES} bayt) aştı"
+        ));
+    }
     let raw = std::fs::read_to_string(&manifest_path)
         .map_err(|e| format!("manifest.json okunamadı: {e}"))?;
     let json: serde_json::Value =
@@ -780,42 +936,70 @@ fn manifest_json(ext_dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-pub fn extension_side_panel(dir: &Path) -> Option<String> {
-    let json = manifest_json(dir)?;
-    let page = json.pointer("/side_panel/default_path")?.as_str()?;
-    let page = page.strip_prefix('/').unwrap_or(page);
-    let file = page.split(['?', '#']).next()?;
-    if file.contains(['%', '\\']) {
+fn normalize_extension_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return None;
     }
-    safe_join_extension_file(dir, file, MAX_UNPACKED_TOTAL_BYTES)?;
-    Some(page.to_owned())
+    let mut rel = trimmed;
+    if let Some(stripped) = rel.strip_prefix('/') {
+        rel = stripped;
+    }
+    while let Some(stripped) = rel.strip_prefix("./") {
+        rel = stripped;
+    }
+    if rel.is_empty() || rel.starts_with('/') {
+        return None;
+    }
+    Some(rel.to_string())
+}
+
+pub fn extension_side_panel(dir: &Path) -> Option<String> {
+    let json = manifest_json(dir)?;
+    validated_manifest_page(dir, json.pointer("/side_panel/default_path"))
+}
+
+fn primary_action(json: &serde_json::Value) -> Option<&serde_json::Value> {
+    json.get("action")
+        .or_else(|| json.get("browser_action"))
+        .or_else(|| json.get("page_action"))
+}
+
+fn validated_manifest_page(dir: &Path, value: Option<&serde_json::Value>) -> Option<String> {
+    let page = normalize_extension_rel_path(value?.as_str()?)?;
+    // safe_join_extension_file validates the path only. Query strings and
+    // fragments may contain colons, e.g. "?q=tr:TR".
+    let file = page.split(['?', '#']).next()?;
+    if !file.is_empty()
+        && !file.contains(['%', '\\'])
+        && safe_join_extension_file(dir, file, MAX_UNPACKED_TOTAL_BYTES).is_some()
+    {
+        Some(page)
+    } else {
+        None
+    }
 }
 
 pub fn extension_page(dir: &Path, options_only: bool) -> Option<String> {
     let json = manifest_json(dir)?;
-    for key in [
-        "/action/default_popup",
-        "/browser_action/default_popup",
-        "/side_panel/default_path",
-        "/options_ui/page",
-        "/options_page",
-    ] {
-        if options_only
-            && matches!(
-                key,
-                "/action/default_popup" | "/browser_action/default_popup" | "/side_panel/default_path"
-            )
-        {
-            continue;
+    if !options_only {
+        if let Some(page) = validated_manifest_page(
+            dir,
+            primary_action(&json).and_then(|a| a.get("default_popup")),
+        ) {
+            return Some(page);
         }
-        let Some(page) = json.pointer(key).and_then(|v| v.as_str()) else { continue };
-        let page = page.strip_prefix('/').unwrap_or(page);
-        let file = page.split(['?', '#']).next()?;
-        if !file.contains(['%', '\\'])
-            && safe_join_extension_file(dir, file, MAX_UNPACKED_TOTAL_BYTES).is_some()
-        {
-            return Some(page.to_owned());
+        if let Some(page) = validated_manifest_page(dir, json.pointer("/side_panel/default_path")) {
+            return Some(page);
+        }
+    }
+    for key in ["/options_ui/page", "/options_page"] {
+        if let Some(page) = validated_manifest_page(dir, json.pointer(key)) {
+            return Some(page);
         }
     }
     None
@@ -838,13 +1022,13 @@ pub fn extension_search_engine(dir: &Path) -> Option<(&'static str, &'static str
 pub fn resolve_extension_icon_path(ext_dir: &Path) -> Option<PathBuf> {
     let json = manifest_json(ext_dir)?;
     let candidates = [
-        json.get("action").and_then(|a| a.get("default_icon")),
-        json.get("browser_action")
-            .and_then(|a| a.get("default_icon")),
+        primary_action(&json).and_then(|a| a.get("default_icon")),
         json.get("icons"),
     ];
     for candidate in candidates.into_iter().flatten() {
-        if let Some(rel) = pick_icon_rel_path(candidate) {
+        if let Some(rel) =
+            pick_icon_rel_path(candidate).and_then(|r| normalize_extension_rel_path(&r))
+        {
             if let Some(path) = safe_join_extension_file(ext_dir, &rel, MAX_EXT_ICON_BYTES) {
                 return Some(path);
             }
@@ -1306,6 +1490,317 @@ mod tests {
         let json_err =
             read_extension_manifest(&g.0, "demo").expect_err("bozuk JSON hata vermeli");
         assert!(json_err.starts_with("manifest.json JSON hatası:"));
+
+        let oversized = vec![b' '; MAX_EXT_MANIFEST_BYTES as usize + 1];
+        std::fs::write(g.0.join("manifest.json"), oversized).unwrap();
+        let size_err =
+            read_extension_manifest(&g.0, "demo").expect_err("büyük manifest hata vermeli");
+        assert!(size_err.starts_with("manifest.json okunamadı:"));
+    }
+
+    #[test]
+    fn localized_name_preserves_join_whitespace_and_cross_locale_fallback() {
+        let g = TempDirGuard::new("loc-ws-cross");
+        std::fs::create_dir_all(g.0.join("_locales/tr")).unwrap();
+        std::fs::create_dir_all(g.0.join("_locales/en")).unwrap();
+        std::fs::write(
+            g.0.join("_locales/tr/messages.json"),
+            r#"{"left":{"message":"  Oxi "}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            g.0.join("_locales/en/messages.json"),
+            r#"{"right":{"message":"Tool  "}}"#,
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "__MSG_left____MSG_right__",
+            "default_locale": "en"
+        });
+        assert_eq!(resolve_manifest_name(&g.0, &manifest, "fb"), "Oxi Tool");
+    }
+
+    #[test]
+    fn normalizes_extension_root_and_dot_slash_paths_safely() {
+        let g = TempDirGuard::new("rel-norm");
+        std::fs::write(g.0.join("popup.html"), "ok").unwrap();
+        let mut pm = tiny_skia::Pixmap::new(16, 16).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(10, 20, 30, 255));
+        std::fs::write(g.0.join("icon.png"), pm.encode_png().unwrap()).unwrap();
+
+        std::fs::write(
+            g.0.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Rel","version":"1.0",
+                "action":{"default_popup":" ./popup.html?q=tr:TR#section ","default_icon":"/icon.png"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extension_page(&g.0, false).as_deref(),
+            Some("popup.html?q=tr:TR#section")
+        );
+        assert!(resolve_extension_icon_path(&g.0).unwrap().ends_with("icon.png"));
+
+        for bad in ["//evil.example/icon.png", "/../icon.png", "sub\\icon.png", "https://evil.example/icon.png"] {
+            std::fs::write(
+                g.0.join("manifest.json"),
+                serde_json::json!({
+                    "manifest_version": 3,
+                    "name": "BadRel",
+                    "version": "1.0",
+                    "action": {"default_popup": bad, "default_icon": bad}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(extension_page(&g.0, false), None, "popup should reject {bad}");
+            assert_eq!(resolve_extension_icon_path(&g.0), None, "icon should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn localized_name_supports_mixed_text_case_insensitive_keys_and_bom() {
+        let g = TempDirGuard::new("loc-mixed-bom");
+        let tr_dir = g.0.join("_locales").join("tr");
+        std::fs::create_dir_all(&tr_dir).unwrap();
+        let mut bom_json = Vec::from(b"\xef\xbb\xbf".as_slice());
+        bom_json.extend_from_slice(
+            r#"{"appname":{"message":"Ses"},"TAGLINE":{"message":"Yönetici"}}"#.as_bytes(),
+        );
+        std::fs::write(tr_dir.join("messages.json"), bom_json).unwrap();
+
+        let manifest = serde_json::json!({
+            "name": "Oxi __MSG_AppName__ — __MSG_tagline__",
+            "default_locale": "en"
+        });
+        assert_eq!(
+            resolve_manifest_name(&g.0, &manifest, "fallback"),
+            "Oxi Ses — Yönetici"
+        );
+    }
+
+    #[test]
+    fn localized_name_respects_locale_fallback_order_and_short_name() {
+        let g = TempDirGuard::new("loc-fallback");
+        let write_locale = |loc: &str, body: &str| {
+            let d = g.0.join("_locales").join(loc);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("messages.json"), body).unwrap();
+        };
+
+        // en_US fallback when only en_US exists
+        write_locale("en_US", r#"{"app_name":{"message":"From en_US"}}"#);
+        let m_en = serde_json::json!({"name": "__MSG_app_name__", "default_locale": "de"});
+        assert_eq!(resolve_manifest_name(&g.0, &m_en, "fb"), "From en_US");
+
+        // en wins over en_US
+        write_locale("en", r#"{"app_name":{"message":"From en"}}"#);
+        assert_eq!(resolve_manifest_name(&g.0, &m_en, "fb"), "From en");
+
+        // default_locale parent language wins over en (fr_CA -> fr)
+        write_locale("fr", r#"{"app_name":{"message":"From fr parent"}}"#);
+        let m_fr = serde_json::json!({"name": "__MSG_app_name__", "default_locale": "fr_CA"});
+        assert_eq!(resolve_manifest_name(&g.0, &m_fr, "fb"), "From fr parent");
+
+        // default_locale hyphen/underscore normalization (de-DE -> de_DE)
+        write_locale("de_DE", r#"{"app_name":{"message":"From de_DE"}}"#);
+        let m_de = serde_json::json!({"name": "__MSG_app_name__", "default_locale": "de-DE"});
+        assert_eq!(resolve_manifest_name(&g.0, &m_de, "fb"), "From de_DE");
+
+        // tr_TR wins over default_locale
+        write_locale("tr_TR", r#"{"app_name":{"message":"From tr_TR"}}"#);
+        assert_eq!(resolve_manifest_name(&g.0, &m_de, "fb"), "From tr_TR");
+
+        // tr wins over tr_TR
+        write_locale("tr", r#"{"app_name":{"message":"From tr"}}"#);
+        assert_eq!(resolve_manifest_name(&g.0, &m_de, "fb"), "From tr");
+
+        // short_name fallback when name key cannot resolve (localized short_name)
+        write_locale("tr", r#"{"short_key":{"message":"Kısa Ad"}}"#);
+        let m_short = serde_json::json!({
+            "name": "__MSG_missing_name__",
+            "short_name": "__MSG_short_key__",
+            "default_locale": "en"
+        });
+        assert_eq!(resolve_manifest_name(&g.0, &m_short, "fb"), "Kısa Ad");
+
+        // plain short_name fallback
+        let m_short_plain = serde_json::json!({
+            "name": "Ön __MSG_missing_name__",
+            "short_name": "Plain Short"
+        });
+        assert_eq!(resolve_manifest_name(&g.0, &m_short_plain, "fb"), "Plain Short");
+
+        // partially resolved name falls back to short_name instead of leaking raw token
+        let m_partial = serde_json::json!({
+            "name": "__MSG_app_name__ __MSG_missing_name__",
+            "short_name": "Clean Short"
+        });
+        assert_eq!(resolve_manifest_name(&g.0, &m_partial, "fb"), "Clean Short");
+
+        // fallback_name when neither name nor short_name resolves
+        let m_none = serde_json::json!({
+            "name": "__MSG_nope__",
+            "short_name": "__MSG_still_nope__"
+        });
+        assert_eq!(resolve_manifest_name(&g.0, &m_none, "fb"), "fb");
+    }
+
+    #[test]
+    fn localized_name_preserves_plain_bounds_unicode_and_blocks_recursion_and_traversal() {
+        let g = TempDirGuard::new("loc-safety");
+        let tr_dir = g.0.join("_locales").join("tr");
+        std::fs::create_dir_all(&tr_dir).unwrap();
+        std::fs::write(
+            tr_dir.join("messages.json"),
+            r#"{"a":{"message":"__MSG_b__"},"b":{"message":"Expanded"},"wide":{"message":"ğşİöüçĞŞıÖÜÇ"}}"#,
+        )
+        .unwrap();
+
+        // Plain name preserved verbatim (trimmed, bounded to 120 chars)
+        let plain = serde_json::json!({"name": "Plain Tool"});
+        assert_eq!(resolve_manifest_name(&g.0, &plain, "fb"), "Plain Tool");
+
+        // Unicode 120-char bound
+        let long_unicode: String = std::iter::repeat('ğ').take(150).collect();
+        let m_long = serde_json::json!({"name": long_unicode});
+        let got_long = resolve_manifest_name(&g.0, &m_long, "fb");
+        assert_eq!(got_long.chars().count(), 120);
+
+        // No recursive expansion
+        let m_rec = serde_json::json!({"name": "__MSG_a__"});
+        assert_eq!(resolve_manifest_name(&g.0, &m_rec, "fb"), "__MSG_b__");
+
+        // Unbounded amplification prevented
+        let repeated = "__MSG_wide__".repeat(500);
+        let m_amp = serde_json::json!({"name": repeated});
+        let got_amp = resolve_manifest_name(&g.0, &m_amp, "fb");
+        assert_eq!(got_amp.chars().count(), 120);
+
+        // Path traversal in default_locale rejected safely
+        let evil_parent = g.0.join("evil");
+        std::fs::create_dir_all(&evil_parent).unwrap();
+        std::fs::write(
+            evil_parent.join("messages.json"),
+            r#"{"secret":{"message":"PWNED"}}"#,
+        )
+        .unwrap();
+        let m_trav = serde_json::json!({
+            "name": "__MSG_secret__",
+            "default_locale": "../../evil"
+        });
+        assert_eq!(resolve_manifest_name(&g.0, &m_trav, "fb"), "fb");
+    }
+
+    #[test]
+    fn page_action_popup_and_icon_follow_migration_order_and_preserve_guards() {
+        let g = TempDirGuard::new("page-action");
+        for f in ["act.html", "ba.html", "pa.html", "sp.html", "opt.html"] {
+            std::fs::write(g.0.join(f), "ok").unwrap();
+        }
+        let mut pm = tiny_skia::Pixmap::new(16, 16).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(0, 128, 255, 255));
+        let png = pm.encode_png().unwrap();
+        for f in ["act.png", "ba.png", "pa.png", "root.png"] {
+            std::fs::write(g.0.join(f), &png).unwrap();
+        }
+
+        // page_action used when action and browser_action absent; wins over side_panel
+        std::fs::write(
+            g.0.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"PA","version":"1.0",
+                "page_action":{"default_popup":"pa.html","default_icon":{"32":"pa.png"}},
+                "side_panel":{"default_path":"sp.html"},
+                "options_page":"opt.html",
+                "icons":{"32":"root.png"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extension_page(&g.0, false).as_deref(), Some("pa.html"));
+        assert_eq!(extension_page(&g.0, true).as_deref(), Some("opt.html"));
+        assert_eq!(extension_side_panel(&g.0).as_deref(), Some("sp.html"));
+        assert!(resolve_extension_icon_path(&g.0).unwrap().ends_with("pa.png"));
+
+        // browser_action wins over page_action
+        std::fs::write(
+            g.0.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"PA","version":"1.0",
+                "browser_action":{"default_popup":"ba.html","default_icon":"ba.png"},
+                "page_action":{"default_popup":"pa.html","default_icon":"pa.png"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extension_page(&g.0, false).as_deref(), Some("ba.html"));
+        assert!(resolve_extension_icon_path(&g.0).unwrap().ends_with("ba.png"));
+
+        // action wins over browser_action and page_action
+        std::fs::write(
+            g.0.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"PA","version":"1.0",
+                "action":{"default_popup":"act.html","default_icon":"act.png"},
+                "browser_action":{"default_popup":"ba.html","default_icon":"ba.png"},
+                "page_action":{"default_popup":"pa.html","default_icon":"pa.png"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extension_page(&g.0, false).as_deref(), Some("act.html"));
+        assert!(resolve_extension_icon_path(&g.0).unwrap().ends_with("act.png"));
+
+        // Higher-priority action with only title must NOT fall through to page_action
+        let mv2_manifest = serde_json::json!({
+            "manifest_version": 2,
+            "name": "TitleOnlyAction",
+            "version": "1.0",
+            "action": {"default_title": "Only Title"},
+            "page_action": {"default_popup": "pa.html", "default_icon": "pa.png"},
+            "options_page": "opt.html",
+            "icons": {"32": "root.png"}
+        });
+        std::fs::write(g.0.join("manifest.json"), mv2_manifest.to_string()).unwrap();
+        assert_eq!(extension_page(&g.0, false).as_deref(), Some("opt.html"));
+        assert!(resolve_extension_icon_path(&g.0).unwrap().ends_with("root.png"));
+
+        // Same result after MV2 compiler transform
+        let compiled_dir = g.0.join("compiled");
+        std::fs::create_dir_all(&compiled_dir).unwrap();
+        for f in ["opt.html", "root.png", "pa.html", "pa.png"] {
+            std::fs::copy(g.0.join(f), compiled_dir.join(f)).unwrap();
+        }
+        let (compiled_json, _, _, _) =
+            crate::extension_compat::transform_manifest_for_webview2(&mv2_manifest, None).unwrap();
+        std::fs::write(compiled_dir.join("manifest.json"), compiled_json.to_string()).unwrap();
+        assert_eq!(extension_page(&compiled_dir, false).as_deref(), Some("opt.html"));
+        assert!(resolve_extension_icon_path(&compiled_dir).unwrap().ends_with("root.png"));
+
+        // Higher-priority empty browser_action must NOT fall through to page_action
+        std::fs::write(
+            g.0.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"EmptyBA","version":"1.0",
+                "browser_action":{},
+                "page_action":{"default_popup":"pa.html","default_icon":"pa.png"},
+                "options_page":"opt.html",
+                "icons":{"32":"root.png"}}"#,
+        )
+        .unwrap();
+        assert_eq!(extension_page(&g.0, false).as_deref(), Some("opt.html"));
+        assert!(resolve_extension_icon_path(&g.0).unwrap().ends_with("root.png"));
+
+        // URL/path restrictions preserved for page_action
+        for bad in [
+            "../pa.html",
+            "https://example.org/pa.html",
+            "pa%2ehtml",
+            "sub\\pa.html",
+        ] {
+            std::fs::write(
+                g.0.join("manifest.json"),
+                serde_json::json!({
+                    "manifest_version": 2,
+                    "name": "BadPA",
+                    "version": "1.0",
+                    "page_action": {"default_popup": bad}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(extension_page(&g.0, false), None, "should reject {bad}");
+        }
     }
 
     #[test]

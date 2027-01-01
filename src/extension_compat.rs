@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-pub const COMPAT_COMPILER_VERSION: u32 = 1;
+pub const COMPAT_COMPILER_VERSION: u32 = 2;
 pub const COMPAT_STAMP_FILE: &str = "oxi-compat.json";
 pub const COMPAT_SHIM_FILE: &str = "_oxi_compat.js";
 pub const COMPAT_MV2_SW_FILE: &str = "_oxi_mv2_sw.js";
@@ -373,17 +373,13 @@ pub fn transform_manifest_for_webview2(
         root.insert("manifest_version".to_string(), serde_json::json!(3));
         patches.push("mv2_to_mv3".to_string());
 
+        let browser_action = root.remove("browser_action");
+        let page_action = root.remove("page_action");
         if !root.contains_key("action") {
-            if let Some(ba) = root
-                .remove("browser_action")
-                .or_else(|| root.remove("page_action"))
-            {
+            if let Some(ba) = browser_action.or(page_action) {
                 root.insert("action".to_string(), ba);
                 patches.push("mv2_action_migrated".to_string());
             }
-        } else {
-            root.remove("browser_action");
-            root.remove("page_action");
         }
 
         if let Some(perms_val) = root.get_mut("permissions") {
@@ -593,8 +589,11 @@ pub fn scan_js_shim_needs(
     compiled_manifest: &serde_json::Value,
     migrated_from_mv2: bool,
 ) -> (bool, bool) {
-    let mut needs_popup = migrated_from_mv2;
-    let mut needs_sw = migrated_from_mv2;
+    if migrated_from_mv2 {
+        return (true, true);
+    }
+    let mut needs_popup = false;
+    let mut needs_sw = false;
 
     let sw_rel = compiled_manifest
         .pointer("/background/service_worker")
@@ -1238,6 +1237,32 @@ mod tests {
         assert_eq!(bad_tier, CompatTier::Incompatible);
         assert!(bad_blockers.len() >= 3);
         assert!(transform_manifest_for_webview2(&bad_mv2, None).is_err());
+
+        // Competing MV2 actions: browser_action wins and leftover page_action is stripped
+        let competing_mv2 = serde_json::json!({
+            "manifest_version": 2,
+            "name": "Competing Actions",
+            "version": "1.0.0",
+            "browser_action": { "default_title": "Primary" },
+            "page_action": { "default_popup": "old.html", "default_icon": "old.png" }
+        });
+        let (comp_out, _, _, _) = transform_manifest_for_webview2(&competing_mv2, None).unwrap();
+        assert_eq!(comp_out["action"]["default_title"], "Primary");
+        assert!(comp_out.get("browser_action").is_none());
+        assert!(comp_out.get("page_action").is_none());
+
+        // Higher-priority action with only title strips competing page_action
+        let action_wins = serde_json::json!({
+            "manifest_version": 2,
+            "name": "Action Wins",
+            "version": "1.0.0",
+            "action": { "default_title": "Title Only" },
+            "page_action": { "default_popup": "old.html", "default_icon": "old.png" }
+        });
+        let (aw_out, _, _, _) = transform_manifest_for_webview2(&action_wins, None).unwrap();
+        assert_eq!(aw_out["action"]["default_title"], "Title Only");
+        assert!(aw_out["action"].get("default_popup").is_none());
+        assert!(aw_out.get("page_action").is_none());
     }
     #[test]
     fn html_and_sw_injectors_are_idempotent_and_respect_module_type() {
