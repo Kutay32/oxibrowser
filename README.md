@@ -7,7 +7,7 @@
 **Rust shell ve native WebView motoru ile geliştirilmiş; güvenlik odaklı, hafif ve modern web tarayıcısı.**
 
 [![CI](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-0.3.2-teal)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.4.0-teal)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/Edition-2021-informational)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -20,7 +20,7 @@
 
 ---
 
-OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünürlüklü (HiDPI) özel tarayıcı kabuğunu, platformun kendi WebView motoru (**WebView2 / WKWebView / WebKitGTK**) ile birleştiren açık kaynaklı bir masaüstü tarayıcısıdır. Güncel sürüm `v0.3.2`.
+OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünürlüklü (HiDPI) özel tarayıcı kabuğunu, platformun kendi WebView motoru (**WebView2 / WKWebView / WebKitGTK**) ile birleştiren açık kaynaklı bir masaüstü tarayıcısıdır. Güncel sürüm `v0.4.0`.
 
 ---
 
@@ -158,6 +158,7 @@ cargo run -- https://example.com
 ## Faz 12–14 kullanım notları
 
 - `about:sync` üzerinden yerel yedeği önizleyip yalnızca yer imleri ve geçmişi ya da sekmeleri de içe aktarabilirsiniz. Parolalar yedeklenmez.
+- `Ctrl+K` ile “Yer imleri”, “Uzantılar” veya “Performans” arayın. Palete `Ctrl+V` ile metin yapıştırabilir, `Ctrl+Backspace` ile son sözcüğü silebilirsiniz. Sorgu en fazla 256 Unicode karakteri kabul eder. `Page Up` ve `Page Down` sonuçlarda sekizer satır ilerler.
 - `Ctrl+K` paletinde “Aktif sekmeyi grupla” ile başlayın. `grup ad Araştırma`, `grup ekle Araştırma`, `grup renk mor` ve `grup çıkar` komutları etkin sekmeyi veya grubunu düzenler.
 - `Ctrl+Shift+K` veya araç çubuğundaki sekme arama düğmesiyle açık sekmeleri başlığa, alan adına ya da grup adına göre bulun. Oklarla seçip `Enter` ile geçin. `Esc` seçimi iptal eder. Seçtiğiniz sekme daraltılmış bir gruptaysa grup açılır.
 - Önceki etkin sekmeye dönmek için `Ctrl+Shift+K` ardından `Enter` kullanın. Aynı eylemi `Ctrl+K` paletinde “önceki etkin” yazarak da bulabilirsiniz.
@@ -282,7 +283,7 @@ GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerin
 ```text
 .github/workflows/ci.yml    # Windows / macOS / Linux CI ve lisans/hijyen kapısı
 LICENSE                     # MIT lisansı
-CHANGELOG.md                # Sürüm değişiklik günlüğü (v0.1.0 → v0.3.2)
+CHANGELOG.md                # Sürüm değişiklik günlüğü (v0.1.0 → v0.4.0)
 THIRD_PARTY_NOTICES.md      # Üçüncü parti bağımlılık lisans dökümü
 assets/                     # AppIcon.ico/.icns/.iconset, plist ve entitlements
 scripts/                    # macOS bundle, iOS build ve ikon üretim betikleri

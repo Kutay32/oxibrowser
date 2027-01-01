@@ -2,6 +2,8 @@
 //!
 //! `theme` modülüne bağımlı değildir; renkler `is_dark` bayrağına göre doğrudan üretilir.
 
+pub(crate) mod query;
+
 use std::borrow::Cow;
 use std::collections::hash_map::{DefaultHasher, Entry, RandomState};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +45,9 @@ pub enum CommandAction {
     OpenHistory,
     OpenDownloads,
     OpenVault,
+    OpenBookmarks,
+    OpenExtensions,
+    OpenPerformance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +257,9 @@ enum QuickActionKind {
     OpenHistory,
     OpenDownloads,
     OpenVault,
+    OpenBookmarks,
+    OpenExtensions,
+    OpenPerformance,
 }
 
 impl QuickActionKind {
@@ -273,6 +281,9 @@ impl QuickActionKind {
             QuickActionKind::OpenHistory => CommandAction::OpenHistory,
             QuickActionKind::OpenDownloads => CommandAction::OpenDownloads,
             QuickActionKind::OpenVault => CommandAction::OpenVault,
+            QuickActionKind::OpenBookmarks => CommandAction::OpenBookmarks,
+            QuickActionKind::OpenExtensions => CommandAction::OpenExtensions,
+            QuickActionKind::OpenPerformance => CommandAction::OpenPerformance,
         }
     }
 }
@@ -462,6 +473,36 @@ const QUICK_ACTIONS: &[QuickActionDef] = &[
         badge: "Güvenlik",
         kind: QuickActionKind::OpenVault,
         score: 72,
+    },
+    QuickActionDef {
+        title: "Yer imleri",
+        title_lower: "yer imleri",
+        subtitle: "Klasörleri ve kayıtlı sayfaları yönet",
+        subtitle_lower: "klasörleri ve kayıtlı sayfaları yönet",
+        shortcut: "Ctrl+B",
+        badge: "Sayfa",
+        kind: QuickActionKind::OpenBookmarks,
+        score: 70,
+    },
+    QuickActionDef {
+        title: "Uzantılar",
+        title_lower: "uzantılar",
+        subtitle: "Tarayıcı eklentilerini yönet",
+        subtitle_lower: "tarayıcı eklentilerini yönet",
+        shortcut: "Ctrl+Shift+E",
+        badge: "Sayfa",
+        kind: QuickActionKind::OpenExtensions,
+        score: 69,
+    },
+    QuickActionDef {
+        title: "Performans",
+        title_lower: "performans",
+        subtitle: "Bellek tasarrufu ve donanım hızlandırma",
+        subtitle_lower: "bellek tasarrufu ve donanım hızlandırma",
+        shortcut: "",
+        badge: "Sayfa",
+        kind: QuickActionKind::OpenPerformance,
+        score: 68,
     },
 ];
 
@@ -2232,7 +2273,7 @@ pub fn draw_command_palette_with_scroll(
         text_primary
     };
     let input_max_w = (PALETTE_WIDTH - 36.0) * s - counter_w;
-    let fitted_input = fit_text_exact(input_text, input_font, input_max_w);
+    let fitted_input = query::visible(input_text, input_font, input_max_w);
     draw_ui_text(
         pixmap,
         &fitted_input,
@@ -2531,6 +2572,19 @@ mod tests {
         assert_eq!(all.len(), PALETTE_MAX_ITEMS);
         assert_eq!(all[0].action, CommandAction::NewTab);
         assert_eq!(all[1].action, CommandAction::IncognitoTab);
+    }
+
+    #[test]
+    fn internal_page_commands_are_searchable_but_excluded_from_tab_mode() {
+        for (query, action) in [
+            ("YER İMLERİ", CommandAction::OpenBookmarks),
+            ("uzantılar", CommandAction::OpenExtensions),
+            ("performans", CommandAction::OpenPerformance),
+        ] {
+            let matches = filter_commands(query, &[], &[], &[], 8);
+            assert_eq!(matches[0].action, action);
+            assert!(filter_commands(&format!("@sekme {query}"), &[], &[], &[], 8).is_empty());
+        }
     }
 
     #[test]
