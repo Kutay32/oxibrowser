@@ -8158,19 +8158,19 @@ document.addEventListener('click', function (e) {
         };
         let label = match report.tier {
             crate::extension_compat::CompatTier::Native => "Tam uyumlu",
-            crate::extension_compat::CompatTier::Adapted => "Otomatik uyarlandÄ±",
-            crate::extension_compat::CompatTier::Partial => "KÄ±smi uyumlu",
+            crate::extension_compat::CompatTier::Adapted => "Otomatik uyarlandı",
+            crate::extension_compat::CompatTier::Partial => "Kısmi uyumlu",
             crate::extension_compat::CompatTier::Incompatible => "Uyumsuz",
         };
         let patches = if report.applied_patches.is_empty() {
             String::new()
         } else {
-            format!(" Â· Yamalar: {}", report.applied_patches.join(", "))
+            format!(" · Yamalar: {}", report.applied_patches.join(", "))
         };
         let warnings = if report.warnings.is_empty() {
             String::new()
         } else {
-            format!(" Â· Not: {}", report.warnings.join(" "))
+            format!(" · Not: {}", report.warnings.join(" "))
         };
         format!(
             r#"<small>WebView2 Uyumluluk: {label}{patches}{warnings}</small>"#,
@@ -9198,10 +9198,18 @@ mod tests {
             serde_json::to_vec(&report).unwrap()).unwrap();
         let html = browser.extensions_html();
         for page in [&html, &browser.extension_details_html(id)] {
+            assert!(page.contains("Kısmi uyumlu · Yamalar:"));
+            assert!(page.contains(" · Not: "));
             assert!(page.contains("&lt;tag&gt;"));
             assert!(!page.contains("<tag>"));
         }
-        assert!(html.contains("Uyumlu") || html.contains("KÄ±smi uyumlu"));
+        report.tier = crate::extension_compat::CompatTier::Adapted;
+        std::fs::write(
+            active_dir.join(crate::extension_compat::COMPAT_STAMP_FILE),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        assert!(browser.extension_details_html(id).contains("Otomatik uyarlandı"));
         assert!(html.contains("strip_update_url"));
         assert!(html.contains("sidePanel"));
     }
