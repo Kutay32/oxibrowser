@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-pub const COMPAT_COMPILER_VERSION: u32 = 1;
+pub const COMPAT_COMPILER_VERSION: u32 = 2;
 pub const COMPAT_STAMP_FILE: &str = "oxi-compat.json";
-pub const COMPAT_SHIM_FILE: &str = "_oxi_compat.js";
-pub const COMPAT_MV2_SW_FILE: &str = "_oxi_mv2_sw.js";
+pub const COMPAT_SHIM_FILE: &str = "oxibrowser-compat.js";
+pub const COMPAT_MV2_SW_FILE: &str = "oxibrowser-mv2-sw.js";
 
 const MAX_CRX_HEADER_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
@@ -373,17 +373,13 @@ pub fn transform_manifest_for_webview2(
         root.insert("manifest_version".to_string(), serde_json::json!(3));
         patches.push("mv2_to_mv3".to_string());
 
+        let browser_action = root.remove("browser_action");
+        let page_action = root.remove("page_action");
         if !root.contains_key("action") {
-            if let Some(ba) = root
-                .remove("browser_action")
-                .or_else(|| root.remove("page_action"))
-            {
+            if let Some(ba) = browser_action.or(page_action) {
                 root.insert("action".to_string(), ba);
                 patches.push("mv2_action_migrated".to_string());
             }
-        } else {
-            root.remove("browser_action");
-            root.remove("page_action");
         }
 
         if let Some(perms_val) = root.get_mut("permissions") {
@@ -505,7 +501,7 @@ fn bytes_contain_any_needle(haystack: &[u8]) -> bool {
     false
 }
 
-/// Uzantı HTML sayfasına aynı kaynaklı (`script-src 'self'` uyumlu) `/_oxi_compat.js` betiğini
+/// Uzantı HTML sayfasına aynı kaynaklı (`script-src 'self'` uyumlu) `/oxibrowser-compat.js` betiğini
 /// idempotent biçimde ekler.
 pub fn inject_script_into_html(html: &str) -> String {
     if html.contains(COMPAT_SHIM_FILE) {
@@ -593,8 +589,11 @@ pub fn scan_js_shim_needs(
     compiled_manifest: &serde_json::Value,
     migrated_from_mv2: bool,
 ) -> (bool, bool) {
-    let mut needs_popup = migrated_from_mv2;
-    let mut needs_sw = migrated_from_mv2;
+    if migrated_from_mv2 {
+        return (true, true);
+    }
+    let mut needs_popup = false;
+    let mut needs_sw = false;
 
     let sw_rel = compiled_manifest
         .pointer("/background/service_worker")
@@ -832,6 +831,21 @@ fn current_report(
     Some(report)
 }
 
+fn has_generated_name_collision(src_dir: &Path, filename: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(filename)
+        } else {
+            name == filename
+        }
+    })
+}
+
 /// Kaynak uzantıyı (değiştirmeden) WebView2 uyumlu etkin klasöre hardlink öncelikli ve atomik olarak derler.
 pub fn compile_extension_to_active_dir(
     src_dir: &Path,
@@ -864,6 +878,18 @@ pub fn compile_extension_to_active_dir(
 
     let (needs_popup_shim, needs_sw_shim) =
         scan_js_shim_needs(src_dir, &compiled_manifest, original_mv == 2);
+
+    if (needs_popup_shim || needs_sw_shim) && has_generated_name_collision(src_dir, COMPAT_SHIM_FILE)
+    {
+        return Err(format!(
+            "Uzantı kökü üretilen uyumluluk dosyasıyla çakışıyor: {COMPAT_SHIM_FILE}"
+        ));
+    }
+    if mv2_scripts.is_some() && has_generated_name_collision(src_dir, COMPAT_MV2_SW_FILE) {
+        return Err(format!(
+            "Uzantı kökü üretilen uyumluluk dosyasıyla çakışıyor: {COMPAT_MV2_SW_FILE}"
+        ));
+    }
 
     // Prepare list of files we will write freshly so hardlinking never aliases a patched file
     let mut skip_rel_paths: HashSet<String> = HashSet::new();
@@ -1238,28 +1264,54 @@ mod tests {
         assert_eq!(bad_tier, CompatTier::Incompatible);
         assert!(bad_blockers.len() >= 3);
         assert!(transform_manifest_for_webview2(&bad_mv2, None).is_err());
+
+        // Competing MV2 actions: browser_action wins and leftover page_action is stripped
+        let competing_mv2 = serde_json::json!({
+            "manifest_version": 2,
+            "name": "Competing Actions",
+            "version": "1.0.0",
+            "browser_action": { "default_title": "Primary" },
+            "page_action": { "default_popup": "old.html", "default_icon": "old.png" }
+        });
+        let (comp_out, _, _, _) = transform_manifest_for_webview2(&competing_mv2, None).unwrap();
+        assert_eq!(comp_out["action"]["default_title"], "Primary");
+        assert!(comp_out.get("browser_action").is_none());
+        assert!(comp_out.get("page_action").is_none());
+
+        // Higher-priority action with only title strips competing page_action
+        let action_wins = serde_json::json!({
+            "manifest_version": 2,
+            "name": "Action Wins",
+            "version": "1.0.0",
+            "action": { "default_title": "Title Only" },
+            "page_action": { "default_popup": "old.html", "default_icon": "old.png" }
+        });
+        let (aw_out, _, _, _) = transform_manifest_for_webview2(&action_wins, None).unwrap();
+        assert_eq!(aw_out["action"]["default_title"], "Title Only");
+        assert!(aw_out["action"].get("default_popup").is_none());
+        assert!(aw_out.get("page_action").is_none());
     }
     #[test]
     fn html_and_sw_injectors_are_idempotent_and_respect_module_type() {
         let html =
             "<!doctype html><html><HEAD><meta charset=\"utf-8\"></HEAD><body>hi</body></html>";
         let once = inject_script_into_html(html);
-        assert!(once.contains("<HEAD><script src=\"/_oxi_compat.js\"></script>"));
+        assert!(once.contains("<HEAD><script src=\"/oxibrowser-compat.js\"></script>"));
         assert_eq!(inject_script_into_html(&once), once);
 
         let no_head = "<div>popup</div>";
         let once_nh = inject_script_into_html(no_head);
-        assert!(once_nh.starts_with("<script src=\"/_oxi_compat.js\"></script>"));
+        assert!(once_nh.starts_with("<script src=\"/oxibrowser-compat.js\"></script>"));
         assert_eq!(inject_script_into_html(&once_nh), once_nh);
 
         let sw_classic = "console.log('ok');";
         let sw_c1 = inject_shim_into_sw(sw_classic, false);
-        assert!(sw_c1.starts_with("importScripts(\"/_oxi_compat.js\");\n"));
+        assert!(sw_c1.starts_with("importScripts(\"/oxibrowser-compat.js\");\n"));
         assert_eq!(inject_shim_into_sw(&sw_c1, false), sw_c1);
 
         let sw_mod = "export const x = 1;";
         let sw_m1 = inject_shim_into_sw(sw_mod, true);
-        assert!(sw_m1.starts_with("import \"/_oxi_compat.js\";\n"));
+        assert!(sw_m1.starts_with("import \"/oxibrowser-compat.js\";\n"));
         assert_eq!(inject_shim_into_sw(&sw_m1, true), sw_m1);
     }
 
@@ -1427,6 +1479,56 @@ mod tests {
         assert!(!is_compiled_up_to_date(&src, &dst, Some(&key_a)));
         compile_extension_to_active_dir(&src, &dst, Some(&key_a)).unwrap();
         assert!(is_compiled_up_to_date(&src, &dst, Some(&key_a)));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn generated_names_avoid_underscore_prefix_emit_links_and_reject_collisions() {
+        assert_eq!(COMPAT_SHIM_FILE, "oxibrowser-compat.js");
+        assert_eq!(COMPAT_MV2_SW_FILE, "oxibrowser-mv2-sw.js");
+        assert!(!COMPAT_SHIM_FILE.starts_with('_'));
+        assert!(!COMPAT_MV2_SW_FILE.starts_with('_'));
+
+        let base = std::env::temp_dir().join(format!(
+            "oxibrowser-compat-names-{}",
+            COMPAT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("active");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"Names","version":"1.0","browser_action":{"default_popup":"popup.html"},"background":{"scripts":["bg.js"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(src.join("popup.html"), "<html><head></head></html>").unwrap();
+        std::fs::write(src.join("bg.js"), "console.log('bg');").unwrap();
+
+        compile_extension_to_active_dir(&src, &dst, None).unwrap();
+        assert!(dst.join("oxibrowser-compat.js").is_file());
+        assert!(dst.join("oxibrowser-mv2-sw.js").is_file());
+        assert!(std::fs::read_to_string(dst.join("popup.html"))
+            .unwrap()
+            .contains(r#"src="/oxibrowser-compat.js""#));
+        let wrapper = std::fs::read_to_string(dst.join("oxibrowser-mv2-sw.js")).unwrap();
+        assert!(wrapper.contains(r#"importScripts("/oxibrowser-compat.js");"#));
+        assert!(wrapper.contains(r#"importScripts("/bg.js");"#));
+
+        // Collision with generated shim file must fail without overwriting source or output
+        std::fs::write(src.join(COMPAT_SHIM_FILE), "user-shim").unwrap();
+        let err = compile_extension_to_active_dir(&src, &base.join("active-col-shim"), None)
+            .expect_err("shim collision must be rejected");
+        assert!(err.contains(COMPAT_SHIM_FILE));
+        assert_eq!(std::fs::read_to_string(src.join(COMPAT_SHIM_FILE)).unwrap(), "user-shim");
+        std::fs::remove_file(src.join(COMPAT_SHIM_FILE)).unwrap();
+
+        // Collision with generated MV2 wrapper must fail without overwriting source or output
+        std::fs::write(src.join(COMPAT_MV2_SW_FILE), "user-sw").unwrap();
+        let err = compile_extension_to_active_dir(&src, &base.join("active-col-sw"), None)
+            .expect_err("wrapper collision must be rejected");
+        assert!(err.contains(COMPAT_MV2_SW_FILE));
+        assert_eq!(std::fs::read_to_string(src.join(COMPAT_MV2_SW_FILE)).unwrap(), "user-sw");
 
         let _ = std::fs::remove_dir_all(&base);
     }
