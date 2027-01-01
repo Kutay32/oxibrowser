@@ -1118,6 +1118,14 @@ pub fn layout_for(
     }
 }
 
+/// Satır sırasından bağımsız olarak `DownloadIdentity` eşleşen satırın güncel konumunu bulur.
+pub fn find_download_row_by_identity(
+    snapshot: &QuickDownloadsSnapshot,
+    identity: &DownloadIdentity,
+) -> Option<usize> {
+    snapshot.rows.iter().position(|r| &r.identity == identity)
+}
+
 pub fn resolve_target_action(
     target: QuickPanelTarget,
     downloads: &QuickDownloadsSnapshot,

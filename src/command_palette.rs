@@ -56,6 +56,7 @@ pub struct TabResultMeta {
     pub muted: bool,
     pub active: bool,
     pub sleeping: bool,
+    pub incognito: bool,
     pub mru_rank: Option<usize>,
 }
 
@@ -1485,6 +1486,7 @@ impl PaletteCache {
                 muted: tab.muted,
                 active,
                 sleeping,
+                incognito: tab.incognito,
                 mru_rank,
             }),
         }
@@ -2408,6 +2410,22 @@ pub fn draw_command_palette_with_scroll(
     }
 }
 
+/// Komut paleti giriş kutusunun yerel mantıksal dikdörtgeni (çizim ve erişilebilirlik tek kaynak).
+pub const fn palette_input_rect() -> (f32, f32, f32, f32) {
+    (0.0, 0.0, PALETTE_WIDTH, PALETTE_INPUT_HEIGHT)
+}
+
+/// Komut paleti görünür satırının (`0..PALETTE_MAX_ITEMS`) yerel mantıksal dikdörtgeni.
+pub fn palette_row_rect(visible_row_idx: usize) -> (f32, f32, f32, f32) {
+    let list_top = PALETTE_INPUT_HEIGHT + PALETTE_DIVIDER + PALETTE_PAD;
+    (
+        PALETTE_PAD,
+        list_top + (visible_row_idx as f32) * PALETTE_ROW_HEIGHT,
+        PALETTE_WIDTH - PALETTE_PAD * 2.0,
+        PALETTE_ROW_HEIGHT - 2.0,
+    )
+}
+
 /// Palet içi yerel mantıksal koordinatlar için satır hit-test'i.
 pub fn hit_test_command_palette(mx: f32, my: f32, item_count: usize) -> Option<usize> {
     if !mx.is_finite() || !my.is_finite() || item_count == 0 {
@@ -2679,6 +2697,10 @@ mod tests {
         assert_eq!(hit_test_command_palette(f32::NAN, list_top + 10.0, 4), None);
         assert_eq!(hit_test_command_palette(10.0, f32::INFINITY, 4), None);
         assert_eq!(hit_test_command_palette(10.0, list_top + 5.0, 0), None);
+        let (ix, iy, iw, ih) = palette_input_rect();
+        assert_eq!((ix, iy, iw, ih), (0.0, 0.0, PALETTE_WIDTH, PALETTE_INPUT_HEIGHT));
+        let (rx, ry, rw, rh) = palette_row_rect(2);
+        assert_eq!(hit_test_command_palette(rx + rw * 0.5, ry + rh * 0.5, 4), Some(2));
     }
 
     #[test]

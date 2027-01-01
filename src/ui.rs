@@ -284,6 +284,11 @@ enum ZoomChange {
 #[derive(Debug)]
 enum AppEvent {
     A11y(accesskit::ActionRequest),
+    PopupA11y {
+        surface: crate::a11y::A11ySurfaceKind,
+        generation: u64,
+        request: accesskit::ActionRequest,
+    },
     InstanceMailbox,
     FaviconReady,
     DownloadsChanged,
@@ -876,9 +881,11 @@ impl BrowserUI {
             overflow_cache_key: None,
             overflow_anchor_x: 0.0,
             overflow_selected: None,
+            overflow_hovered: None,
             overflow_scroll: 0,
             bookmarks_bar_cache: None,
             hovered_menu_action: None,
+            menu_focused_action: None,
             menu_window: None,
             menu_surface: None,
             menu_pixmap: None,
@@ -886,6 +893,10 @@ impl BrowserUI {
             menu_needs_open: false,
             menu_needs_redraw: false,
             menu_closed_at: None,
+            menu_return_focus: None,
+            menu_a11y: None,
+            menu_a11y_actions: HashMap::new(),
+            overflow_a11y_actions: HashMap::new(),
             omnibox_window: None,
             omnibox_surface: None,
             omnibox_pixmap: None,
@@ -910,6 +921,8 @@ impl BrowserUI {
             palette_needs_redraw: false,
             palette_cursor_pos: PhysicalPosition::new(-1.0, -1.0),
             palette_closed_at: None,
+            palette_a11y: None,
+            palette_a11y_actions: HashMap::new(),
             quick_panel_kind: None,
             quick_panel_open: false,
             quick_panel_window: None,
@@ -924,6 +937,10 @@ impl BrowserUI {
             quick_panel_focused: None,
             quick_panel_scroll_y: 0.0,
             quick_panel_closed_at: None,
+            quick_panel_a11y: None,
+            downloads_a11y_actions: HashMap::new(),
+            settings_a11y_actions: HashMap::new(),
+            media_a11y_actions: HashMap::new(),
             quick_panel_downloads: QuickDownloadsSnapshot::default(),
             quick_panel_settings: QuickSettingsSnapshot::default(),
             quick_panel_media: MediaPanelSnapshot::default(),
@@ -939,8 +956,10 @@ impl BrowserUI {
             omnibox_selected: None,
             hovered_omnibox_row: None,
             hovered_bookmark_url: None,
+            focused_bookmark_url: None,
             active_autofill_banner: None,
             hovered_autofill_btn: None,
+            focused_autofill_btn: None,
             last_banner_check_key: None,
             dismissed_unlock_banners: HashSet::new(),
             hovered_link_url: None,
@@ -949,6 +968,8 @@ impl BrowserUI {
             url_input: crate::url_input::UrlInputState::new(),
             focus_target: FocusTarget::WebPage,
             find_bar: FindBarState::new(),
+            find_bar_focused_hit: None,
+            find_bar_return_focus: None,
             shortcut_limiter: Arc::new(Mutex::new(ShortcutRateLimiter::default())),
             pending_shortcuts: Arc::new(Mutex::new(Vec::new())),
             pending_vault_actions: Arc::new(Mutex::new(Vec::new())),
@@ -999,6 +1020,7 @@ impl BrowserUI {
             last_tab_drag_scroll: None,
             a11y_adapter: None,
             a11y_proxy: event_loop.create_proxy(),
+            a11y_next_generation: 1,
             menu_focused: false,
             a11y_snapshot: Arc::new(Mutex::new(crate::a11y::ChromeA11yState {
                 snapshot: crate::a11y::ChromeA11ySnapshot {
@@ -1021,6 +1043,8 @@ impl BrowserUI {
                 toolbar_controls: Vec::new(),
                 focused_node_id: None,
             })),
+            a11y_extras: Arc::new(Mutex::new(crate::a11y::ChromeA11yExtras::default())),
+            main_a11y_actions: crate::a11y::MainA11yActionMap::default(),
         };
 
         event_loop
@@ -1089,9 +1113,11 @@ struct BrowserApp {
     overflow_cache_key: Option<(u64, u32)>,
     overflow_anchor_x: f32,
     overflow_selected: Option<usize>,
+    overflow_hovered: Option<usize>,
     overflow_scroll: usize,
     bookmarks_bar_cache: Option<(u64, u32, u32, chrome_menu::VisibleBookmarksBar)>,
     hovered_menu_action: Option<MenuAction>,
+    menu_focused_action: Option<MenuAction>,
     menu_window: Option<Arc<Window>>,
     menu_surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     menu_pixmap: Option<Pixmap>,
@@ -1099,6 +1125,10 @@ struct BrowserApp {
     menu_needs_open: bool,
     menu_needs_redraw: bool,
     menu_closed_at: Option<Instant>,
+    menu_return_focus: Option<ChromeHit>,
+    menu_a11y: Option<PopupA11yHost>,
+    menu_a11y_actions: HashMap<u64, MenuAction>,
+    overflow_a11y_actions: HashMap<u64, crate::a11y::OverflowA11yTarget>,
     omnibox_window: Option<Arc<Window>>,
     omnibox_surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     omnibox_pixmap: Option<Pixmap>,
@@ -1123,6 +1153,8 @@ struct BrowserApp {
     palette_needs_redraw: bool,
     palette_cursor_pos: PhysicalPosition<f64>,
     palette_closed_at: Option<Instant>,
+    palette_a11y: Option<PopupA11yHost>,
+    palette_a11y_actions: HashMap<u64, crate::a11y::PaletteA11yTarget>,
     quick_panel_kind: Option<QuickPanelKind>,
     quick_panel_open: bool,
     quick_panel_window: Option<Arc<Window>>,
@@ -1137,6 +1169,10 @@ struct BrowserApp {
     quick_panel_focused: Option<QuickPanelTarget>,
     quick_panel_scroll_y: f32,
     quick_panel_closed_at: Option<(QuickPanelKind, Instant)>,
+    quick_panel_a11y: Option<PopupA11yHost>,
+    downloads_a11y_actions: HashMap<u64, crate::a11y::DownloadsA11yTarget>,
+    settings_a11y_actions: HashMap<u64, QuickPanelTarget>,
+    media_a11y_actions: HashMap<u64, crate::a11y::MediaA11yTarget>,
     quick_panel_downloads: QuickDownloadsSnapshot,
     quick_panel_settings: QuickSettingsSnapshot,
     quick_panel_media: MediaPanelSnapshot,
@@ -1153,8 +1189,10 @@ struct BrowserApp {
     omnibox_selected: Option<usize>,
     hovered_omnibox_row: Option<usize>,
     hovered_bookmark_url: Option<String>,
+    focused_bookmark_url: Option<String>,
     active_autofill_banner: Option<crate::autofill_banner::AutofillBannerMode>,
     hovered_autofill_btn: Option<crate::autofill_banner::AutofillBannerHit>,
+    focused_autofill_btn: Option<crate::autofill_banner::AutofillBannerHit>,
     last_banner_check_key: Option<(u32, String, usize, u8)>,
     dismissed_unlock_banners: HashSet<(u32, String)>,
     hovered_link_url: Option<String>,
@@ -1163,6 +1201,8 @@ struct BrowserApp {
     url_input: crate::url_input::UrlInputState,
     focus_target: FocusTarget,
     find_bar: FindBarState,
+    find_bar_focused_hit: Option<FindBarHit>,
+    find_bar_return_focus: Option<ChromeHit>,
     shortcut_limiter: Arc<Mutex<ShortcutRateLimiter>>,
     pending_shortcuts: Arc<Mutex<Vec<String>>>,
     pending_vault_actions: Arc<Mutex<Vec<(u32, String, serde_json::Value)>>>,
@@ -1213,18 +1253,23 @@ struct BrowserApp {
     last_tab_drag_scroll: Option<Instant>,
     a11y_adapter: Option<accesskit_winit::Adapter>,
     a11y_proxy: winit::event_loop::EventLoopProxy<AppEvent>,
+    a11y_next_generation: u64,
     menu_focused: bool,
     a11y_snapshot: Arc<Mutex<crate::a11y::ChromeA11yState>>,
+    a11y_extras: Arc<Mutex<crate::a11y::ChromeA11yExtras>>,
+    main_a11y_actions: crate::a11y::MainA11yActionMap,
 }
 
 struct OxiA11yActivationHandler {
     last_snapshot: Arc<Mutex<crate::a11y::ChromeA11yState>>,
+    last_extras: Arc<Mutex<crate::a11y::ChromeA11yExtras>>,
 }
 
 impl accesskit::ActivationHandler for OxiA11yActivationHandler {
     fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
         let state = self.last_snapshot.lock().ok()?.clone();
-        Some(crate::a11y::build_chrome_a11y_tree_full(&state))
+        let extras = self.last_extras.lock().ok()?.clone();
+        Some(crate::a11y::build_chrome_a11y_tree_with_extras(&state, &extras))
     }
 }
 
@@ -1240,6 +1285,96 @@ struct OxiA11yDeactivationHandler;
 
 impl accesskit::DeactivationHandler for OxiA11yDeactivationHandler {
     fn deactivate_accessibility(&mut self) {}
+}
+
+struct PopupA11yActivationHandler {
+    last_tree: Arc<Mutex<Option<accesskit::TreeUpdate>>>,
+}
+
+impl accesskit::ActivationHandler for PopupA11yActivationHandler {
+    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        self.last_tree.lock().ok()?.clone()
+    }
+}
+
+struct PopupA11yActionHandler {
+    surface: crate::a11y::A11ySurfaceKind,
+    generation: u64,
+    proxy: winit::event_loop::EventLoopProxy<AppEvent>,
+}
+
+impl accesskit::ActionHandler for PopupA11yActionHandler {
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        let _ = self.proxy.send_event(AppEvent::PopupA11y {
+            surface: self.surface,
+            generation: self.generation,
+            request,
+        });
+    }
+}
+
+struct PopupA11yHost {
+    surface: crate::a11y::A11ySurfaceKind,
+    generation: u64,
+    adapter: accesskit_winit::Adapter,
+    last_tree: Arc<Mutex<Option<accesskit::TreeUpdate>>>,
+}
+
+impl PopupA11yHost {
+    fn create(
+        event_loop: &ActiveEventLoop,
+        window: &Window,
+        surface: crate::a11y::A11ySurfaceKind,
+        generation: u64,
+        initial_tree: accesskit::TreeUpdate,
+        proxy: winit::event_loop::EventLoopProxy<AppEvent>,
+    ) -> Option<Self> {
+        if !surface.allows_own_adapter() || !surface.is_focusable_popup() {
+            return None;
+        }
+        let last_tree = Arc::new(Mutex::new(Some(initial_tree)));
+        let adapter = accesskit_winit::Adapter::with_direct_handlers(
+            event_loop,
+            window,
+            PopupA11yActivationHandler {
+                last_tree: Arc::clone(&last_tree),
+            },
+            PopupA11yActionHandler {
+                surface,
+                generation,
+                proxy,
+            },
+            OxiA11yDeactivationHandler,
+        );
+        Some(Self {
+            surface,
+            generation,
+            adapter,
+            last_tree,
+        })
+    }
+
+    fn publish(
+        &mut self,
+        expected_surface: crate::a11y::A11ySurfaceKind,
+        tree: accesskit::TreeUpdate,
+    ) {
+        if self.surface != expected_surface {
+            return;
+        }
+        let should_send = {
+            let mut guard = self.last_tree.lock().unwrap_or_else(|p| p.into_inner());
+            if crate::a11y::should_publish_tree_update(guard.as_ref(), &tree) {
+                *guard = Some(tree.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if should_send {
+            self.adapter.update_if_active(|| tree);
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1563,6 +1698,14 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         let request = match event {
             AppEvent::A11y(request) => request,
+            AppEvent::PopupA11y {
+                surface,
+                generation,
+                request,
+            } => {
+                self.handle_popup_a11y_action(event_loop, surface, generation, request);
+                return;
+            }
             AppEvent::InstanceMailbox => {
                 self.instance_wake_pending = true;
                 return;
@@ -1610,6 +1753,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 }
                 Action::Focus => {
                     self.set_focused_toolbar_btn(Some(hit));
+                    self.push_main_a11y_focus_sync();
                     if let Some(w) = &self.window {
                         crate::win_focus::focus_parent_window(w);
                     }
@@ -1629,6 +1773,149 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 return;
             }
         }
+        // Bul çubuğu, yer imleri çubuğu, odak almayan Omnibox katmanı ve Autofill şeridi eylemleri
+        match (id, request.action) {
+            (FIND_INPUT_ID, Action::Focus) if self.find_bar.open && self.main_a11y_actions.find_bar_open => {
+                self.focus_find_bar_hit(FindBarHit::Input);
+                return;
+            }
+            (FIND_INPUT_ID, Action::SetValue) if self.find_bar.open && self.main_a11y_actions.find_bar_open => {
+                let Some(ActionData::Value(value)) = request.data else { return; };
+                let s = value.into_string();
+                if !is_valid_a11y_text_input(&s) {
+                    return;
+                }
+                self.focus_find_bar_hit(FindBarHit::Input);
+                self.find_bar.input.set_text(s.clone(), false);
+                if s.trim().is_empty() {
+                    self.find_bar.clear_counts();
+                }
+                self.lock_browser().set_find_query(s.clone());
+                self.find_in_active_page(&s, false);
+                return;
+            }
+            (FIND_PREV_ID, Action::Click) if self.find_bar.open && self.main_a11y_actions.find_bar_open => {
+                if !self.find_bar.query().trim().is_empty() && self.find_bar.total_matches != Some(0) {
+                    self.find_prev();
+                }
+                return;
+            }
+            (FIND_PREV_ID, Action::Focus) if self.find_bar.open && self.main_a11y_actions.find_bar_open => {
+                if !self.find_bar.query().trim().is_empty() && self.find_bar.total_matches != Some(0) {
+                    self.focus_find_bar_hit(FindBarHit::Prev);
+                }
+                return;
+            }
+            (FIND_NEXT_ID, Action::Click) if self.find_bar.open && self.main_a11y_actions.find_bar_open => {
+                if !self.find_bar.query().trim().is_empty() && self.find_bar.total_matches != Some(0) {
+                    self.find_next();
+                }
+                return;
+            }
+            (FIND_NEXT_ID, Action::Focus) if self.find_bar.open && self.main_a11y_actions.find_bar_open => {
+                if !self.find_bar.query().trim().is_empty() && self.find_bar.total_matches != Some(0) {
+                    self.focus_find_bar_hit(FindBarHit::Next);
+                }
+                return;
+            }
+            (FIND_CLOSE_ID, Action::Click) if self.find_bar.open && self.main_a11y_actions.find_bar_open => {
+                self.close_find_bar();
+                return;
+            }
+            (FIND_CLOSE_ID, Action::Focus) if self.find_bar.open && self.main_a11y_actions.find_bar_open => {
+                self.focus_find_bar_hit(FindBarHit::Close);
+                return;
+            }
+            (AUTOFILL_PRIMARY_ID, Action::Focus)
+                if self.active_autofill_banner.is_some() && self.main_a11y_actions.autofill_open =>
+            {
+                self.focus_autofill_btn(crate::autofill_banner::AutofillBannerHit::PrimaryAction);
+                return;
+            }
+            (AUTOFILL_DISMISS_ID, Action::Focus)
+                if self.active_autofill_banner.is_some() && self.main_a11y_actions.autofill_open =>
+            {
+                self.focus_autofill_btn(crate::autofill_banner::AutofillBannerHit::Dismiss);
+                return;
+            }
+            (AUTOFILL_PRIMARY_ID, Action::Click)
+                if self.active_autofill_banner.is_some() && self.main_a11y_actions.autofill_open =>
+            {
+                match self.active_autofill_banner {
+                    Some(crate::autofill_banner::AutofillBannerMode::PromptCredentials { .. }) => {
+                        self.approve_autofill_banner();
+                    }
+                    Some(crate::autofill_banner::AutofillBannerMode::PromptUnlockVault { .. }) => {
+                        self.unlock_autofill_vault();
+                    }
+                    None => {}
+                }
+                return;
+            }
+            (AUTOFILL_DISMISS_ID, Action::Click)
+                if self.active_autofill_banner.is_some() && self.main_a11y_actions.autofill_open =>
+            {
+                self.deny_autofill_banner();
+                return;
+            }
+            (_, Action::Click | Action::Focus) => {
+                if let Some(bm_action) = self.main_a11y_actions.bookmark_chips.get(&id).cloned() {
+                    let bar_open = self.lock_browser().profile.data.settings.show_bookmarks_bar;
+                    if !bar_open {
+                        return;
+                    }
+                    match (bm_action, request.action) {
+                        (MainBookmarkAction::Overflow, Action::Focus) => {
+                            self.focus_bookmark_chip(
+                                chrome_menu::BOOKMARKS_OVERFLOW_SENTINEL.to_string(),
+                            );
+                        }
+                        (MainBookmarkAction::Overflow, Action::Click) => {
+                            self.open_bookmarks_overflow_from_cache();
+                        }
+                        (MainBookmarkAction::Url(url), Action::Focus) => {
+                            self.focus_bookmark_chip(url);
+                        }
+                        (MainBookmarkAction::Url(url), Action::Click) => {
+                            if chrome_menu::is_safe_bookmark_url(&url) {
+                                self.clear_all_chrome_focus(true);
+                                self.navigate_active(&url);
+                                self.request_redraw();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if let Some(omni_action) = self.main_a11y_actions.omnibox_items.get(&id).cloned() {
+                    if !self.omnibox_popup_open || self.focus_target != FocusTarget::UrlBar {
+                        return;
+                    }
+                    let Some(idx) = self
+                        .omnibox_suggestions
+                        .iter()
+                        .position(|s| s.kind == omni_action.kind && s.url == omni_action.url)
+                    else {
+                        return;
+                    };
+                    if request.action == Action::Focus {
+                        self.omnibox_selected = Some(idx);
+                        self.omnibox_needs_redraw = true;
+                        self.request_redraw();
+                    } else {
+                        let url = self.omnibox_suggestions[idx].url.clone();
+                        self.focus_target = FocusTarget::WebPage;
+                        self.url_input.anchor = None;
+                        self.close_omnibox();
+                        self.navigate_active(&url);
+                        self.focus_active_webview();
+                        self.request_redraw();
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
         self.set_focused_toolbar_btn(None);
         match (id, request.action) {
             (BTN_NEW_TAB_ID, Action::Click) => {
@@ -1640,9 +1927,10 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
             (URL_BAR_ID, Action::Focus) => self.focus_url_bar_and_select_all(),
             (URL_BAR_ID, Action::SetValue) => {
                 let Some(ActionData::Value(value)) = request.data else { return; };
-                if value.len() > 65536 || value.chars().any(char::is_control) { return; }
+                let s = value.into_string();
+                if !is_valid_a11y_text_input(&s) { return; }
                 self.focus_url_bar_and_select_all();
-                self.url_input.set_text(value.into_string(), false);
+                self.url_input.set_text(s, false);
                 let mut b = self.lock_browser();
                 b.url_bar_text = self.url_input.text.clone();
                 b.url_bar_select_all = false;
@@ -1691,6 +1979,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
             &window,
             OxiA11yActivationHandler {
                 last_snapshot: Arc::clone(&self.a11y_snapshot),
+                last_extras: Arc::clone(&self.a11y_extras),
             },
             OxiA11yActionHandler(self.a11y_proxy.clone()),
             OxiA11yDeactivationHandler,
@@ -1760,18 +2049,32 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
             }
         }
         if self.menu_window.as_ref().map(|w| w.id()) == Some(window_id) {
+            if let (Some(ref mut host), Some(ref popup)) = (&mut self.menu_a11y, &self.menu_window) {
+                host.adapter.process_event(popup, &event);
+            }
             self.handle_menu_window_event(event_loop, event);
             return;
         }
         if self.omnibox_window.as_ref().map(|w| w.id()) == Some(window_id) {
+            // WS_EX_NOACTIVATE odak almayan yüzey: kendi AccessKit adaptörü yok, ana ağaçta temsil edilir.
             self.handle_omnibox_window_event(event);
             return;
         }
         if self.palette_window.as_ref().map(|w| w.id()) == Some(window_id) {
+            if let (Some(ref mut host), Some(ref popup)) =
+                (&mut self.palette_a11y, &self.palette_window)
+            {
+                host.adapter.process_event(popup, &event);
+            }
             self.handle_palette_window_event(event);
             return;
         }
         if self.quick_panel_window.as_ref().map(|w| w.id()) == Some(window_id) {
+            if let (Some(ref mut host), Some(ref popup)) =
+                (&mut self.quick_panel_a11y, &self.quick_panel_window)
+            {
+                host.adapter.process_event(popup, &event);
+            }
             self.handle_quick_panel_window_event(event);
             return;
         }
@@ -2424,6 +2727,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             )
                         };
                         if let Some(hit) = hit_action {
+                            self.focused_bookmark_url = None;
                             match hit {
                                 chrome_menu::BookmarksBarHit::Overflow { anchor_x } => {
                                     let (rev, overflow_items) = {
@@ -2534,6 +2838,8 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                     };
                     self.pressed_toolbar_btn = if hit_enabled { hit } else { None };
                     if hit.is_some() {
+                        self.focused_bookmark_url = None;
+                        self.focused_autofill_btn = None;
                         self.set_focused_toolbar_btn(None);
                     }
                     match hit {
@@ -2558,20 +2864,11 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             self.request_redraw();
                         }
                         Some(ChromeHit::UrlBar) => {
+                            self.focused_bookmark_url = None;
                             self.focus_url_bar_and_select_all();
                         }
                         Some(ChromeHit::FindInput) => {
-                            self.focus_target = FocusTarget::FindBar;
-                            {
-                                let mut b = self.lock_browser();
-                                if b.url_bar_focused {
-                                    b.blur_url_bar();
-                                }
-                            }
-                            if let Some(w) = &self.window {
-                                crate::win_focus::focus_parent_window(w);
-                            }
-                            self.request_redraw();
+                            self.focus_find_bar_hit(FindBarHit::Input);
                         }
                         Some(ChromeHit::FindPrev) => {
                             self.find_prev();
@@ -2628,74 +2925,13 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             self.request_exit(event_loop);
                         }
                         Some(ChromeHit::AutofillApprove) => {
-                            let active_info = self
-                                .active_autofill_banner
-                                .as_ref()
-                                .and_then(|mode| match mode {
-                                    crate::autofill_banner::AutofillBannerMode::PromptCredentials {
-                                        tab_id,
-                                        ..
-                                    } => Some(*tab_id),
-                                    _ => None,
-                                });
-                            if let Some(tab_id) = active_info {
-                                let url_opt = {
-                                    let browser = self.lock_browser();
-                                    browser.tab(tab_id).map(|t| t.url.clone())
-                                };
-                                if let Some(url) = url_opt {
-                                    let mut browser = self.lock_browser();
-                                    browser.vault_locker.touch_activity();
-                                    browser.autofill.approve(tab_id, &url);
-                                }
-                            }
-                            self.active_autofill_banner = None;
-                            self.hovered_autofill_btn = None;
-                            self.last_banner_check_key = None;
-                            self.update_webview_bounds();
-                            self.apply_password_autofill();
-                            self.request_redraw();
+                            self.approve_autofill_banner();
                         }
                         Some(ChromeHit::AutofillDeny) => {
-                            let mode_opt = self.active_autofill_banner.clone();
-                            match mode_opt {
-                                Some(
-                                    crate::autofill_banner::AutofillBannerMode::PromptCredentials {
-                                        tab_id,
-                                        ..
-                                    },
-                                ) => {
-                                    let url_opt = {
-                                        let browser = self.lock_browser();
-                                        browser.tab(tab_id).map(|t| t.url.clone())
-                                    };
-                                    if let Some(url) = url_opt {
-                                        let mut browser = self.lock_browser();
-                                        browser.autofill.deny(tab_id, &url);
-                                    }
-                                }
-                                Some(
-                                    crate::autofill_banner::AutofillBannerMode::PromptUnlockVault {
-                                        tab_id,
-                                        origin,
-                                    },
-                                ) => {
-                                    self.dismissed_unlock_banners.insert((tab_id, origin));
-                                }
-                                None => {}
-                            }
-                            self.active_autofill_banner = None;
-                            self.hovered_autofill_btn = None;
-                            self.last_banner_check_key = None;
-                            self.update_webview_bounds();
-                            self.request_redraw();
+                            self.deny_autofill_banner();
                         }
                         Some(ChromeHit::AutofillUnlockVault) => {
-                            self.active_autofill_banner = None;
-                            self.hovered_autofill_btn = None;
-                            self.last_banner_check_key = None;
-                            self.update_webview_bounds();
-                            self.navigate_active("about:vault");
+                            self.unlock_autofill_vault();
                         }
                         _ => {
                             // Check if clicking mute icon on an audible/muted horizontal tab
@@ -2796,6 +3032,9 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                                 }
                             } else {
                                 let page_click = logical_my >= self.top_chrome_height();
+                                self.focused_bookmark_url = None;
+                                self.focused_autofill_btn = None;
+                                self.find_bar_focused_hit = None;
                                 {
                                     let mut b = self.lock_browser();
                                     if b.url_bar_focused {
@@ -2903,6 +3142,140 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             return;
                         }
                         self.set_focused_toolbar_btn(None);
+                    } else if let Some(ref cur_bm_url) = self.focused_bookmark_url.clone() {
+                        let layout = self.layer_layout();
+                        let logical_w = self
+                            .window
+                            .as_ref()
+                            .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+                            .unwrap_or(self.window_width);
+                        let bar_open = self.lock_browser().profile.data.settings.show_bookmarks_bar;
+                        if !bar_open {
+                            self.focused_bookmark_url = None;
+                        } else {
+                            let chips: Vec<chrome_menu::BookmarksBarChip> = self
+                                .ensure_bookmarks_bar_cache(layout.bookmarks_bar_y, logical_w)
+                                .to_vec();
+                            if chips.is_empty() {
+                                self.focused_bookmark_url = None;
+                            } else {
+                                match event.physical_key {
+                                    PhysicalKey::Code(KeyCode::Escape) => {
+                                        self.focused_bookmark_url = None;
+                                        self.focus_active_webview();
+                                        self.request_redraw();
+                                        return;
+                                    }
+                                    PhysicalKey::Code(
+                                        KeyCode::ArrowRight | KeyCode::ArrowLeft | KeyCode::Tab,
+                                    ) if !primary && !is_alt => {
+                                        let forward = match event.physical_key {
+                                            PhysicalKey::Code(KeyCode::ArrowRight) => true,
+                                            PhysicalKey::Code(KeyCode::ArrowLeft) => false,
+                                            _ => !is_shift,
+                                        };
+                                        let len = chips.len();
+                                        let cur_idx =
+                                            chips.iter().position(|c| c.url == *cur_bm_url);
+                                        let next_idx = match cur_idx {
+                                            Some(i) if forward => (i + 1) % len,
+                                            Some(i) => (i + len - 1) % len,
+                                            None if forward => 0,
+                                            None => len - 1,
+                                        };
+                                        self.focused_bookmark_url = Some(chips[next_idx].url.clone());
+                                        self.request_redraw();
+                                        return;
+                                    }
+                                    PhysicalKey::Code(KeyCode::Home) if !primary && !is_alt => {
+                                        self.focused_bookmark_url = Some(chips[0].url.clone());
+                                        self.request_redraw();
+                                        return;
+                                    }
+                                    PhysicalKey::Code(KeyCode::End) if !primary && !is_alt => {
+                                        self.focused_bookmark_url =
+                                            Some(chips[chips.len() - 1].url.clone());
+                                        self.request_redraw();
+                                        return;
+                                    }
+                                    PhysicalKey::Code(
+                                        KeyCode::Enter | KeyCode::Space | KeyCode::NumpadEnter,
+                                    ) if !primary && !is_alt => {
+                                        if let Some(chip) =
+                                            chips.iter().find(|c| c.url == *cur_bm_url)
+                                        {
+                                            if chip.is_overflow {
+                                                self.open_bookmarks_overflow_from_cache();
+                                            } else if chrome_menu::is_safe_bookmark_url(&chip.url) {
+                                                let url = chip.url.clone();
+                                                self.focused_bookmark_url = None;
+                                                self.close_omnibox();
+                                                self.navigate_active(&url);
+                                                self.request_redraw();
+                                            }
+                                        }
+                                        return;
+                                    }
+                                    _ => {
+                                        self.focused_bookmark_url = None;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(cur_af_btn) = self.focused_autofill_btn {
+                        if self.active_autofill_banner.is_none() {
+                            self.focused_autofill_btn = None;
+                        } else {
+                            match event.physical_key {
+                                PhysicalKey::Code(KeyCode::Escape) => {
+                                    self.focused_autofill_btn = None;
+                                    self.push_main_a11y_focus_sync();
+                                    self.focus_active_webview();
+                                    self.request_redraw();
+                                    return;
+                                }
+                                PhysicalKey::Code(
+                                    KeyCode::ArrowRight | KeyCode::ArrowLeft | KeyCode::Tab,
+                                ) if !primary && !is_alt => {
+                                    let next = match cur_af_btn {
+                                        crate::autofill_banner::AutofillBannerHit::PrimaryAction => {
+                                            crate::autofill_banner::AutofillBannerHit::Dismiss
+                                        }
+                                        crate::autofill_banner::AutofillBannerHit::Dismiss => {
+                                            crate::autofill_banner::AutofillBannerHit::PrimaryAction
+                                        }
+                                    };
+                                    self.focused_autofill_btn = Some(next);
+                                    self.push_main_a11y_focus_sync();
+                                    self.request_redraw();
+                                    return;
+                                }
+                                PhysicalKey::Code(
+                                    KeyCode::Enter | KeyCode::Space | KeyCode::NumpadEnter,
+                                ) if !primary && !is_alt => {
+                                    match cur_af_btn {
+                                        crate::autofill_banner::AutofillBannerHit::Dismiss => {
+                                            self.deny_autofill_banner();
+                                        }
+                                        crate::autofill_banner::AutofillBannerHit::PrimaryAction => {
+                                            match self.active_autofill_banner {
+                                                Some(crate::autofill_banner::AutofillBannerMode::PromptCredentials { .. }) => {
+                                                    self.approve_autofill_banner();
+                                                }
+                                                Some(crate::autofill_banner::AutofillBannerMode::PromptUnlockVault { .. }) => {
+                                                    self.unlock_autofill_vault();
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                                _ => {
+                                    self.focused_autofill_btn = None;
+                                }
+                            }
+                        }
                     }
                     let printable =
                         extract_printable_text(event.text.as_deref(), &event.logical_key);
@@ -2916,6 +3289,52 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                         if primary && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyF)) {
                             self.open_find_bar();
                             return;
+                        }
+                        if !primary && !is_alt && event.physical_key == PhysicalKey::Code(KeyCode::Tab) {
+                            let can_step = !self.find_bar.query().trim().is_empty()
+                                && self.find_bar.total_matches != Some(0);
+                            let mut next = self.find_bar_focused_hit.unwrap_or(FindBarHit::Input);
+                            for _ in 0..FindBarHit::focus_order().len() {
+                                next = FindBarHit::step_focus(Some(next), !is_shift);
+                                if can_step
+                                    || !matches!(next, FindBarHit::Prev | FindBarHit::Next)
+                                {
+                                    break;
+                                }
+                            }
+                            self.find_bar_focused_hit = Some(next);
+                            self.request_redraw();
+                            return;
+                        }
+                        if matches!(
+                            self.find_bar_focused_hit,
+                            Some(FindBarHit::Prev | FindBarHit::Next | FindBarHit::Close)
+                        ) {
+                            match event.physical_key {
+                                PhysicalKey::Code(KeyCode::Escape) => {
+                                    self.close_find_bar();
+                                    return;
+                                }
+                                PhysicalKey::Code(
+                                    KeyCode::Enter | KeyCode::Space | KeyCode::NumpadEnter,
+                                ) if !primary && !is_alt => {
+                                    let can_step = !self.find_bar.query().trim().is_empty()
+                                        && self.find_bar.total_matches != Some(0);
+                                    match self.find_bar_focused_hit {
+                                        Some(FindBarHit::Prev) if can_step => self.find_prev(),
+                                        Some(FindBarHit::Next) if can_step => self.find_next(),
+                                        Some(FindBarHit::Prev | FindBarHit::Next) => {
+                                            self.find_bar_focused_hit = Some(FindBarHit::Input);
+                                            self.push_main_a11y_focus_sync();
+                                            self.request_redraw();
+                                        }
+                                        Some(FindBarHit::Close) => self.close_find_bar(),
+                                        _ => {}
+                                    }
+                                    return;
+                                }
+                                _ => return,
+                            }
                         }
                         match apply_text_edit_key(
                             &mut self.find_bar.input,
@@ -2937,6 +3356,14 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                             }
                             TextEditOutcome::Modified => {
                                 let q = self.find_bar.query().to_string();
+                                if q.trim().is_empty()
+                                    && matches!(
+                                        self.find_bar_focused_hit,
+                                        Some(FindBarHit::Prev | FindBarHit::Next)
+                                    )
+                                {
+                                    self.find_bar_focused_hit = Some(FindBarHit::Input);
+                                }
                                 self.lock_browser().set_find_query(q.clone());
                                 self.find_in_active_page(&q, false);
                                 return;
@@ -5596,15 +6023,19 @@ impl BrowserApp {
         let url_w = nav_layout.url_bar.w as f64;
         let top = self.top_chrome_height();
         let width = self.current_sidebar_width();
-        let window_title = if self.last_window_title.is_empty() {
+        let window_title = if chrome.incognito {
+            "OxiBrowser — Gizli sekme"
+        } else if self.last_window_title.is_empty() {
             "OxiBrowser"
         } else {
             self.last_window_title.as_str()
         };
-        let url_value = if chrome.url_bar_focused {
-            chrome.url_bar_text.as_str()
+        let url_value = if chrome.incognito && !chrome.url_bar_focused {
+            String::new()
+        } else if chrome.url_bar_focused {
+            chrome.url_bar_text.clone()
         } else {
-            chrome.url.as_str()
+            crate::a11y::redact_a11y_secret_text(&chrome.url)
         };
         let url_bounds = (url_x, nav_layout.url_bar.y as f64, url_w, nav_layout.url_bar.h as f64);
         let back_bounds = nav_layout.back.to_f64_tuple();
@@ -5655,6 +6086,176 @@ impl BrowserApp {
                         && c.bounds.3 > 0.0
                 })
             });
+        let layer = ChromeLayerLayout::compute(
+            chrome.bookmarks_bar_open,
+            self.menu_open,
+            self.omnibox_suggestions.len(),
+            self.find_bar.open,
+            self.active_autofill_banner.is_some(),
+        );
+        let find_bar_a11y = if self.find_bar.open {
+            let r = find_bar::FindBarRects::compute(logical_width, layer.find_bar_y);
+            crate::a11y::FindBarA11yState {
+                open: true,
+                query: self.find_bar.query().to_string(),
+                status_label: self.find_bar.status_label(),
+                total_matches: self.find_bar.total_matches,
+                focused_hit: (self.focus_target == FocusTarget::FindBar)
+                    .then_some(self.find_bar_focused_hit.unwrap_or(FindBarHit::Input)),
+                bar_bounds: (r.bar_x as f64, r.bar_y as f64, r.bar_w as f64, r.bar_h as f64),
+                input_bounds: (
+                    r.input_x as f64,
+                    r.input_y as f64,
+                    r.input_w as f64,
+                    r.input_h as f64,
+                ),
+                prev_bounds: (r.prev_x as f64, r.prev_y as f64, r.prev_w as f64, r.prev_h as f64),
+                next_bounds: (r.next_x as f64, r.next_y as f64, r.next_w as f64, r.next_h as f64),
+                close_bounds: (
+                    r.close_x as f64,
+                    r.close_y as f64,
+                    r.close_w as f64,
+                    r.close_h as f64,
+                ),
+            }
+        } else {
+            crate::a11y::FindBarA11yState::default()
+        };
+        let bookmarks_bar_a11y = if chrome.bookmarks_bar_open {
+            let chips = self
+                .bookmarks_bar_cache
+                .as_ref()
+                .map(|c| c.3.chips.clone())
+                .unwrap_or_default();
+            crate::a11y::BookmarksBarA11yState {
+                open: true,
+                bar_bounds: (
+                    0.0,
+                    layer.bookmarks_bar_y as f64,
+                    logical_width as f64,
+                    BOOKMARKS_BAR_HEIGHT as f64,
+                ),
+                chips,
+                focused_url: self.focused_bookmark_url.clone(),
+            }
+        } else {
+            crate::a11y::BookmarksBarA11yState::default()
+        };
+        let omnibox_a11y = if self.omnibox_popup_open && !self.omnibox_suggestions.is_empty() {
+            let list_w = nav_layout.url_bar.w.max(200.0) as f64;
+            let list_h = omnibox::omnibox_height(self.omnibox_suggestions.len()) as f64;
+            let (omni_x, omni_y) = match (&self.window, &self.omnibox_window) {
+                (Some(main_w), Some(omni_w)) => {
+                    match (main_w.inner_position(), omni_w.outer_position()) {
+                        (Ok(mp), Ok(op))
+                            if self.scale_factor.is_finite() && self.scale_factor > 0.0 =>
+                        {
+                            (
+                                (op.x - mp.x) as f64 / self.scale_factor,
+                                (op.y - mp.y) as f64 / self.scale_factor,
+                            )
+                        }
+                        _ => (url_x, TAB_STRIP_HEIGHT as f64 + 40.0),
+                    }
+                }
+                _ => (url_x, TAB_STRIP_HEIGHT as f64 + 40.0),
+            };
+            let items = self
+                .omnibox_suggestions
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| crate::a11y::OmniboxA11yItem {
+                    kind: s.kind,
+                    title: s.title.clone(),
+                    url: s.url.clone(),
+                    bounds: (
+                        omni_x,
+                        omni_y + 2.0 + idx as f64 * omnibox::OMNIBOX_ROW_HEIGHT as f64,
+                        list_w,
+                        omnibox::OMNIBOX_ROW_HEIGHT as f64,
+                    ),
+                })
+                .collect();
+            crate::a11y::OmniboxA11yState {
+                open: true,
+                list_bounds: (omni_x, omni_y, list_w, list_h),
+                selected: self.omnibox_selected,
+                incognito: chrome.incognito,
+                items,
+            }
+        } else {
+            crate::a11y::OmniboxA11yState::default()
+        };
+        let autofill_banner_a11y = self.active_autofill_banner.as_ref().map(|mode| {
+            let rects = crate::autofill_banner::AutofillBannerRects::compute(
+                logical_width,
+                layer.banner_y,
+            );
+            let bar_bounds = (
+                0.0,
+                layer.banner_y as f64,
+                logical_width as f64,
+                crate::autofill_banner::AUTOFILL_BANNER_HEIGHT as f64,
+            );
+            let primary_bounds = (
+                rects.primary_x as f64,
+                rects.primary_y as f64,
+                rects.primary_w as f64,
+                rects.primary_h as f64,
+            );
+            let dismiss_bounds = (
+                rects.dismiss_x as f64,
+                rects.dismiss_y as f64,
+                rects.dismiss_w as f64,
+                rects.dismiss_h as f64,
+            );
+            let focused_btn = self.focused_autofill_btn.map(|h| match h {
+                crate::autofill_banner::AutofillBannerHit::PrimaryAction => {
+                    crate::a11y::AutofillBannerA11yHit::Primary
+                }
+                crate::autofill_banner::AutofillBannerHit::Dismiss => {
+                    crate::a11y::AutofillBannerA11yHit::Dismiss
+                }
+            });
+            match mode {
+                crate::autofill_banner::AutofillBannerMode::PromptCredentials {
+                    origin,
+                    credential_count,
+                    ..
+                } => crate::a11y::AutofillBannerA11yState {
+                    origin: origin.clone(),
+                    credential_count: Some(*credential_count),
+                    is_unlock_prompt: false,
+                    incognito: chrome.incognito,
+                    focused_btn,
+                    bar_bounds,
+                    primary_bounds,
+                    dismiss_bounds,
+                },
+                crate::autofill_banner::AutofillBannerMode::PromptUnlockVault {
+                    origin, ..
+                } => crate::a11y::AutofillBannerA11yState {
+                    origin: origin.clone(),
+                    credential_count: None,
+                    is_unlock_prompt: true,
+                    incognito: chrome.incognito,
+                    focused_btn,
+                    bar_bounds,
+                    primary_bounds,
+                    dismiss_bounds,
+                },
+            }
+        });
+        let next_extras = crate::a11y::ChromeA11yExtras {
+            find_bar: find_bar_a11y,
+            bookmarks_bar: bookmarks_bar_a11y,
+            omnibox: omnibox_a11y,
+            autofill_banner: autofill_banner_a11y,
+        };
+        let extras_unchanged = {
+            let guard = self.a11y_extras.lock().unwrap_or_else(|p| p.into_inner());
+            *guard == next_extras
+        };
         let existing_tabs = {
             let guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
             let snap = &guard.snapshot;
@@ -5674,7 +6275,7 @@ impl BrowserApp {
                 && guard.tab_scroll == tab_scroll
                 && guard.toolbar_controls == toolbar_controls
                 && guard.focused_node_id == focused_node_id;
-            if meta_unchanged && prepared_tabs.is_none() {
+            if meta_unchanged && extras_unchanged && prepared_tabs.is_none() {
                 return;
             }
             if prepared_tabs.is_none() {
@@ -5689,7 +6290,7 @@ impl BrowserApp {
                 scale: self.scale_factor,
                 menu_focused: self.menu_focused,
                 window_title: window_title.to_string(),
-                url_value: url_value.to_string(),
+                url_value,
                 url_focused: chrome.url_bar_focused,
                 url_bounds,
                 tabs,
@@ -5705,18 +6306,19 @@ impl BrowserApp {
             toolbar_controls,
             focused_node_id,
         };
-        if let Some(ref mut adapter) = self.a11y_adapter {
-            let state_for_tree = next_state.clone();
-            {
-                let mut guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
-                *guard = next_state;
-            }
-            adapter.update_if_active(|| {
-                crate::a11y::build_chrome_a11y_tree_full(&state_for_tree)
-            });
-        } else {
+        let (tree, action_map) =
+            crate::a11y::build_chrome_a11y_with_map(&next_state, &next_extras);
+        self.main_a11y_actions = action_map;
+        {
             let mut guard = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
             *guard = next_state;
+        }
+        {
+            let mut guard = self.a11y_extras.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = next_extras;
+        }
+        if let Some(ref mut adapter) = self.a11y_adapter {
+            adapter.update_if_active(|| tree);
         }
     }
 
@@ -6365,6 +6967,7 @@ impl BrowserApp {
         self.omnibox_window = None;
         if was_open {
             self.sync_nchittest_geometry();
+            self.request_redraw();
         }
     }
 
@@ -6529,6 +7132,7 @@ impl BrowserApp {
         // Odağı her zaman ana pencerede tut -> URL çubuğunda kesintisiz yazma
         crate::win_focus::focus_parent_window(&main_window);
         popup.request_redraw();
+        self.request_redraw();
     }
 
     fn handle_omnibox_window_event(&mut self, event: WindowEvent) {
@@ -6647,6 +7251,822 @@ impl BrowserApp {
         }
     }
 
+    fn next_a11y_generation(&mut self) -> u64 {
+        let gen_id = self.a11y_next_generation;
+        self.a11y_next_generation = self.a11y_next_generation.saturating_add(1).max(1);
+        gen_id
+    }
+
+    fn resolve_toolbar_or_fallback_hit(&self, origin: Option<ChromeHit>) -> Option<ChromeHit> {
+        let (ext_count, pins) = {
+            let browser = self.lock_browser();
+            (
+                browser
+                    .profile
+                    .data
+                    .extensions
+                    .iter()
+                    .filter(|e| e.enabled)
+                    .take(MAX_TOOLBAR_EXTENSIONS)
+                    .count(),
+                browser.profile.data.settings.toolbar_pins,
+            )
+        };
+        let logical_w = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+            .unwrap_or(self.window_width);
+        let has_media = self.media_registry.has_toolbar_media();
+        let layout = toolbar_layout_for_media(logical_w, ext_count, pins, has_media);
+        let origin_visible = origin.is_some_and(|hit| {
+            hit.to_nav()
+                .is_some_and(|nav| layout.rect_of(nav).is_some())
+        });
+        let menu_visible = layout.rect_of(NavControl::Menu).is_some();
+        match crate::a11y::resolve_restore_focus(origin_visible, menu_visible) {
+            crate::a11y::RestoreFocusOutcome::Origin => origin,
+            crate::a11y::RestoreFocusOutcome::MenuFallback => Some(ChromeHit::Menu),
+            crate::a11y::RestoreFocusOutcome::WebViewFallback => None,
+        }
+    }
+
+    fn clear_all_chrome_focus(&mut self, leave_url: bool) {
+        self.focused_toolbar_btn = None;
+        self.menu_focused = false;
+        self.focused_bookmark_url = None;
+        self.find_bar_focused_hit = None;
+        self.focused_autofill_btn = None;
+        if leave_url && (self.focus_target == FocusTarget::UrlBar || self.lock_browser().url_bar_focused) {
+            self.leave_url_editor();
+        } else {
+            self.focus_target = FocusTarget::WebPage;
+        }
+    }
+
+    fn focus_parent_window_now(&self) {
+        if let Some(w) = &self.window {
+            crate::win_focus::focus_parent_window(w);
+        }
+    }
+
+    fn push_main_a11y_focus_sync(&mut self) {
+        if self.fullscreen.is_active() {
+            return;
+        }
+        let focused_node_id = self.focused_toolbar_btn.and_then(ChromeHit::a11y_node_id);
+        let url_focused = self.focus_target == FocusTarget::UrlBar;
+        let find_bar_focused_hit = (self.focus_target == FocusTarget::FindBar)
+            .then_some(self.find_bar_focused_hit.unwrap_or(FindBarHit::Input));
+        let focused_autofill_btn = self.focused_autofill_btn.map(|h| match h {
+            crate::autofill_banner::AutofillBannerHit::PrimaryAction => {
+                crate::a11y::AutofillBannerA11yHit::Primary
+            }
+            crate::autofill_banner::AutofillBannerHit::Dismiss => {
+                crate::a11y::AutofillBannerA11yHit::Dismiss
+            }
+        });
+        let (state_clone, extras_clone) = {
+            let mut st = self.a11y_snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            let mut ex = self.a11y_extras.lock().unwrap_or_else(|p| p.into_inner());
+            crate::a11y::apply_chrome_focus_snapshot(
+                &mut st,
+                &mut ex,
+                focused_node_id,
+                self.menu_focused,
+                url_focused,
+                self.focused_bookmark_url.clone(),
+                find_bar_focused_hit,
+                focused_autofill_btn,
+            );
+            (st.clone(), ex.clone())
+        };
+        let (tree, action_map) =
+            crate::a11y::build_chrome_a11y_with_map(&state_clone, &extras_clone);
+        self.main_a11y_actions = action_map;
+        if let Some(ref mut adapter) = self.a11y_adapter {
+            adapter.update_if_active(|| tree);
+        }
+    }
+
+    fn focus_bookmark_chip(&mut self, url: String) {
+        self.clear_all_chrome_focus(true);
+        self.focused_bookmark_url = Some(url);
+        self.push_main_a11y_focus_sync();
+        self.focus_parent_window_now();
+        self.request_redraw();
+    }
+
+    fn focus_find_bar_hit(&mut self, hit: FindBarHit) {
+        self.clear_all_chrome_focus(true);
+        self.focus_target = FocusTarget::FindBar;
+        self.find_bar_focused_hit = Some(hit);
+        self.push_main_a11y_focus_sync();
+        self.focus_parent_window_now();
+        self.request_redraw();
+    }
+
+    fn focus_autofill_btn(&mut self, hit: crate::autofill_banner::AutofillBannerHit) {
+        self.clear_all_chrome_focus(true);
+        self.focused_autofill_btn = Some(hit);
+        self.push_main_a11y_focus_sync();
+        self.focus_parent_window_now();
+        self.request_redraw();
+    }
+
+    fn restore_toolbar_or_fallback(&mut self, origin: Option<ChromeHit>) {
+        if let Some(hit) = self.resolve_toolbar_or_fallback_hit(origin) {
+            self.set_focused_toolbar_btn(Some(hit));
+            self.push_main_a11y_focus_sync();
+            self.focus_parent_window_now();
+            self.request_redraw();
+        } else {
+            self.clear_all_chrome_focus(false);
+            self.push_main_a11y_focus_sync();
+            self.focus_active_webview();
+            self.request_redraw();
+        }
+    }
+
+    fn approve_autofill_banner(&mut self) {
+        let active_info = self
+            .active_autofill_banner
+            .as_ref()
+            .and_then(|mode| match mode {
+                crate::autofill_banner::AutofillBannerMode::PromptCredentials {
+                    tab_id, ..
+                } => Some(*tab_id),
+                _ => None,
+            });
+        if let Some(tab_id) = active_info {
+            let url_opt = {
+                let browser = self.lock_browser();
+                browser.tab(tab_id).map(|t| t.url.clone())
+            };
+            if let Some(url) = url_opt {
+                let mut browser = self.lock_browser();
+                browser.vault_locker.touch_activity();
+                browser.autofill.approve(tab_id, &url);
+            }
+        }
+        self.active_autofill_banner = None;
+        self.hovered_autofill_btn = None;
+        self.focused_autofill_btn = None;
+        self.last_banner_check_key = None;
+        self.update_webview_bounds();
+        self.apply_password_autofill();
+        self.request_redraw();
+    }
+
+    fn deny_autofill_banner(&mut self) {
+        let mode_opt = self.active_autofill_banner.clone();
+        match mode_opt {
+            Some(crate::autofill_banner::AutofillBannerMode::PromptCredentials {
+                tab_id, ..
+            }) => {
+                let url_opt = {
+                    let browser = self.lock_browser();
+                    browser.tab(tab_id).map(|t| t.url.clone())
+                };
+                if let Some(url) = url_opt {
+                    let mut browser = self.lock_browser();
+                    browser.autofill.deny(tab_id, &url);
+                }
+            }
+            Some(crate::autofill_banner::AutofillBannerMode::PromptUnlockVault {
+                tab_id,
+                origin,
+            }) => {
+                self.dismissed_unlock_banners.insert((tab_id, origin));
+            }
+            None => {}
+        }
+        self.active_autofill_banner = None;
+        self.hovered_autofill_btn = None;
+        self.focused_autofill_btn = None;
+        self.last_banner_check_key = None;
+        self.update_webview_bounds();
+        self.request_redraw();
+    }
+
+    fn unlock_autofill_vault(&mut self) {
+        self.active_autofill_banner = None;
+        self.hovered_autofill_btn = None;
+        self.focused_autofill_btn = None;
+        self.last_banner_check_key = None;
+        self.update_webview_bounds();
+        self.navigate_active("about:vault");
+    }
+
+    fn open_bookmarks_overflow_from_cache(&mut self) {
+        let layout = self.layer_layout();
+        let logical_w = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+            .unwrap_or(self.window_width);
+        let anchor_opt = self
+            .ensure_bookmarks_bar_cache(layout.bookmarks_bar_y, logical_w)
+            .iter()
+            .find(|c| c.is_overflow)
+            .map(|c| c.x);
+        let Some(anchor_x) = anchor_opt else {
+            return;
+        };
+        let (rev, overflow_items) = {
+            let overflow_start = self
+                .bookmarks_bar_cache
+                .as_ref()
+                .and_then(|c| c.3.overflow_start);
+            let browser = self.lock_browser();
+            (
+                browser.bookmarks_revision(),
+                chrome_menu::bookmarks_bar_overflow_from_start(
+                    &browser.profile.data.bookmarks,
+                    overflow_start,
+                ),
+            )
+        };
+        self.open_bookmarks_overflow_popup(
+            anchor_x,
+            overflow_items,
+            (rev, logical_w.to_bits()),
+        );
+    }
+
+    fn close_menu_and_restore_overflow_focus(&mut self) {
+        let bar_open = self.lock_browser().profile.data.settings.show_bookmarks_bar;
+        let has_overflow = if bar_open {
+            let layout = self.layer_layout();
+            let logical_w = self
+                .window
+                .as_ref()
+                .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+                .unwrap_or(self.window_width);
+            self.ensure_bookmarks_bar_cache(layout.bookmarks_bar_y, logical_w)
+                .iter()
+                .any(|c| c.is_overflow)
+        } else {
+            false
+        };
+        if has_overflow {
+            // DestroyWindow WM_SETFOCUS göndermeden önce odak hedefini AccessKit'e senkron it.
+            self.clear_all_chrome_focus(true);
+            self.focused_bookmark_url =
+                Some(chrome_menu::BOOKMARKS_OVERFLOW_SENTINEL.to_string());
+            self.push_main_a11y_focus_sync();
+            self.close_menu_popup(true);
+            self.focus_parent_window_now();
+            self.request_redraw();
+            return;
+        }
+        if let Some(hit) = self.resolve_toolbar_or_fallback_hit(Some(ChromeHit::Menu)) {
+            self.set_focused_toolbar_btn(Some(hit));
+            self.push_main_a11y_focus_sync();
+            self.close_menu_popup(true);
+            self.focus_parent_window_now();
+            self.request_redraw();
+        } else {
+            self.clear_all_chrome_focus(true);
+            self.push_main_a11y_focus_sync();
+            self.close_menu_popup(true);
+            self.focus_active_webview();
+            self.request_redraw();
+        }
+    }
+
+    fn build_menu_popup_state(&self) -> MenuPopupState {
+        let browser = self.lock_browser();
+        let profile = browser.user_profile();
+        let zoom_percent = browser
+            .active_tab()
+            .map(|t| t.zoom_percent)
+            .unwrap_or(DEFAULT_ZOOM_PERCENT);
+        let active_download_count = browser
+            .profile
+            .data
+            .downloads
+            .iter()
+            .filter(|d| d.state == crate::browser::DownloadState::InProgress)
+            .count();
+        let ext_count = browser
+            .profile
+            .data
+            .extensions
+            .iter()
+            .filter(|e| e.enabled)
+            .take(MAX_TOOLBAR_EXTENSIONS)
+            .count();
+        let logical_w = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+            .unwrap_or(self.window_width);
+        let has_media = self.media_registry.has_toolbar_media();
+        let nav_layout = toolbar_layout_for_media(
+            logical_w,
+            ext_count,
+            browser.profile.data.settings.toolbar_pins,
+            has_media,
+        );
+        MenuPopupState {
+            user_display_name: profile.display_name.clone(),
+            user_avatar_color: profile.avatar_color,
+            user_signed_in: profile.signed_in,
+            zoom_percent,
+            bookmarks_bar_open: browser.profile.data.settings.show_bookmarks_bar,
+            theme_mode: browser.profile.data.settings.theme_mode,
+            vertical_tabs: browser.profile.data.settings.vertical_tabs,
+            split_view_active: self.split_view.active,
+            active_tab_pinned: browser.active_tab().is_some_and(|t| t.pinned),
+            active_download_count,
+            overflow_quick_actions: nav_layout.overflow_actions,
+            hovered: self.hovered_menu_action.or(self.menu_focused_action),
+        }
+    }
+
+    fn sync_menu_a11y(&mut self, state: &MenuPopupState, scale: f64) {
+        let focused = self.menu_focused_action.or(self.hovered_menu_action);
+        let (tree, map) = crate::a11y::build_chrome_menu_a11y_tree(state, focused, scale);
+        self.menu_a11y_actions = map;
+        if let Some(ref mut host) = self.menu_a11y {
+            host.publish(crate::a11y::A11ySurfaceKind::ChromeMenu, tree);
+        }
+    }
+
+    fn sync_overflow_a11y(&mut self, max_rows: usize, scale: f64) {
+        let (tree, map) = crate::a11y::build_bookmarks_overflow_a11y_tree(
+            &self.overflow_bookmarks,
+            self.overflow_scroll,
+            self.overflow_selected.or(self.overflow_hovered),
+            max_rows,
+            scale,
+        );
+        self.overflow_a11y_actions = map;
+        if let Some(ref mut host) = self.menu_a11y {
+            host.publish(crate::a11y::A11ySurfaceKind::BookmarksOverflow, tree);
+        }
+    }
+
+    fn sync_palette_a11y(&mut self, scale: f64) {
+        let (tree, map) = crate::a11y::build_command_palette_a11y_tree(
+            &self.palette_query,
+            &self.palette_items,
+            self.palette_selected,
+            self.palette_scroll_offset,
+            scale,
+        );
+        self.palette_a11y_actions = map;
+        if let Some(ref mut host) = self.palette_a11y {
+            host.publish(crate::a11y::A11ySurfaceKind::CommandPalette, tree);
+        }
+    }
+
+    fn sync_quick_panel_a11y(&mut self, kind: QuickPanelKind, scale: f64) {
+        let expected_surface = match kind {
+            QuickPanelKind::Downloads => crate::a11y::A11ySurfaceKind::DownloadsPanel,
+            QuickPanelKind::Settings => crate::a11y::A11ySurfaceKind::SettingsPanel,
+            QuickPanelKind::Media => crate::a11y::A11ySurfaceKind::MediaPanel,
+        };
+        let tree = match kind {
+            QuickPanelKind::Downloads => {
+                let (tree, map) = crate::a11y::build_downloads_a11y_tree(
+                    &self.quick_panel_downloads,
+                    self.quick_panel_scroll_y,
+                    self.quick_panel_focused,
+                    scale,
+                );
+                self.downloads_a11y_actions = map;
+                tree
+            }
+            QuickPanelKind::Settings => {
+                let (tree, map) = crate::a11y::build_settings_a11y_tree(
+                    &self.quick_panel_settings,
+                    self.quick_panel_focused,
+                    scale,
+                );
+                self.settings_a11y_actions = map;
+                tree
+            }
+            QuickPanelKind::Media => {
+                let (tree, map) = crate::a11y::build_media_a11y_tree(
+                    &self.quick_panel_media,
+                    self.quick_panel_scroll_y,
+                    self.quick_panel_focused.and_then(quick_target_to_media),
+                    scale,
+                );
+                self.media_a11y_actions = map;
+                tree
+            }
+        };
+        if let Some(ref mut host) = self.quick_panel_a11y {
+            host.publish(expected_surface, tree);
+        }
+    }
+
+    fn handle_popup_a11y_action(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        surface: crate::a11y::A11ySurfaceKind,
+        generation: u64,
+        request: accesskit::ActionRequest,
+    ) {
+        use crate::a11y::*;
+        use accesskit::{Action, ActionData};
+        if self.fullscreen.is_active() {
+            return;
+        }
+        let id = request.target_node.0;
+        match surface {
+            A11ySurfaceKind::ChromeMenu => {
+                let (active_surface, active_gen) = self
+                    .menu_a11y
+                    .as_ref()
+                    .filter(|_| self.menu_open && self.menu_popup_mode == MenuPopupMode::Main)
+                    .map(|h| (Some(h.surface), Some(h.generation)))
+                    .unwrap_or((None, None));
+                if !validate_popup_action_request(
+                    request.target_tree,
+                    surface,
+                    active_surface,
+                    generation,
+                    active_gen,
+                ) {
+                    return;
+                }
+                let Some(action) = self.menu_a11y_actions.get(&id).copied() else {
+                    return;
+                };
+                match request.action {
+                    Action::Click => self.execute_menu_action(event_loop, action),
+                    Action::Focus => {
+                        self.menu_focused_action = Some(action);
+                        self.hovered_menu_action = Some(action);
+                        self.menu_needs_redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+            A11ySurfaceKind::BookmarksOverflow => {
+                let (active_surface, active_gen) = self
+                    .menu_a11y
+                    .as_ref()
+                    .filter(|_| {
+                        self.menu_open && self.menu_popup_mode == MenuPopupMode::BookmarksOverflow
+                    })
+                    .map(|h| (Some(h.surface), Some(h.generation)))
+                    .unwrap_or((None, None));
+                if !validate_popup_action_request(
+                    request.target_tree,
+                    surface,
+                    active_surface,
+                    generation,
+                    active_gen,
+                ) {
+                    return;
+                }
+                let max_rows = self.current_overflow_actual_max_rows();
+                let total = self.overflow_bookmarks.len();
+                match request.action {
+                    Action::ScrollUp | Action::ScrollDown => {
+                        let visible = chrome_menu::overflow_menu_visible_rows(total, max_rows);
+                        let max_scroll = total.saturating_sub(visible);
+                        let next = if request.action == Action::ScrollUp {
+                            self.overflow_scroll.saturating_sub(1)
+                        } else {
+                            (self.overflow_scroll + 1).min(max_scroll)
+                        };
+                        if next != self.overflow_scroll {
+                            self.overflow_scroll = next;
+                            self.menu_needs_redraw = true;
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+                let Some(target) = self.overflow_a11y_actions.get(&id).cloned() else {
+                    return;
+                };
+                match (target, request.action) {
+                    (OverflowA11yTarget::ManageAll, Action::Click) => {
+                        self.close_menu_popup(true);
+                        self.navigate_active("about:bookmarks");
+                        self.request_redraw();
+                    }
+                    (OverflowA11yTarget::ManageAll, Action::Focus) => {
+                        self.overflow_selected = Some(total);
+                        self.menu_needs_redraw = true;
+                    }
+                    (OverflowA11yTarget::Bookmark { url, title, id: bm_id }, act) => {
+                        let Some(idx) = self.overflow_bookmarks.iter().position(|b| {
+                            b.id == bm_id
+                                && b.url == url
+                                && (bm_id != 0 || b.title == title)
+                        }) else {
+                            return;
+                        };
+                        if !chrome_menu::is_safe_bookmark_url(&url) {
+                            return;
+                        }
+                        if act == Action::Focus {
+                            self.overflow_selected = Some(idx);
+                            let visible =
+                                chrome_menu::overflow_menu_visible_rows(total, max_rows);
+                            if idx < self.overflow_scroll {
+                                self.overflow_scroll = idx;
+                            } else if idx >= self.overflow_scroll + visible {
+                                self.overflow_scroll = idx + 1 - visible;
+                            }
+                            self.menu_needs_redraw = true;
+                        } else if act == Action::Click {
+                            self.close_menu_popup(true);
+                            self.navigate_active(&url);
+                            self.request_redraw();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            A11ySurfaceKind::CommandPalette => {
+                let (active_surface, active_gen) = self
+                    .palette_a11y
+                    .as_ref()
+                    .filter(|_| self.palette_open)
+                    .map(|h| (Some(h.surface), Some(h.generation)))
+                    .unwrap_or((None, None));
+                if !validate_popup_action_request(
+                    request.target_tree,
+                    surface,
+                    active_surface,
+                    generation,
+                    active_gen,
+                ) {
+                    return;
+                }
+                match request.action {
+                    Action::SetValue if id == PALETTE_INPUT_ID => {
+                        let Some(ActionData::Value(value)) = request.data else { return; };
+                        let s = value.into_string();
+                        if !is_valid_a11y_text_input(&s) {
+                            return;
+                        }
+                        const MAX_PALETTE_A11Y_QUERY_CHARS: usize = 256;
+                        let clamped: String = s.chars().take(MAX_PALETTE_A11Y_QUERY_CHARS).collect();
+                        if self.palette_mru_cycle {
+                            self.palette_mru_cycle = false;
+                            self.tab_cycle = None;
+                        }
+                        self.palette_query = clamped;
+                        self.refresh_palette_items();
+                    }
+                    Action::ScrollUp => self.scroll_palette_by_steps(-1),
+                    Action::ScrollDown => self.scroll_palette_by_steps(1),
+                    Action::Focus | Action::Click => {
+                        let Some(PaletteA11yTarget::Item(action)) =
+                            self.palette_a11y_actions.get(&id).cloned()
+                        else {
+                            return;
+                        };
+                        let Some(idx) = self
+                            .palette_items
+                            .iter()
+                            .position(|it| it.action == action)
+                        else {
+                            return;
+                        };
+                        if request.action == Action::Focus {
+                            self.set_palette_selection(Some(idx));
+                        } else {
+                            let item = self.palette_items[idx].clone();
+                            let owner_id = item
+                                .tab_meta
+                                .as_ref()
+                                .and_then(|m| m.window_id)
+                                .or(self.palette_owner_id);
+                            self.close_palette_popup(true);
+                            self.execute_command_action_for_window(item.action, owner_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            A11ySurfaceKind::DownloadsPanel => {
+                let (active_surface, active_gen) = self
+                    .quick_panel_a11y
+                    .as_ref()
+                    .filter(|_| {
+                        self.quick_panel_open
+                            && self.quick_panel_kind == Some(QuickPanelKind::Downloads)
+                    })
+                    .map(|h| (Some(h.surface), Some(h.generation)))
+                    .unwrap_or((None, None));
+                if !validate_popup_action_request(
+                    request.target_tree,
+                    surface,
+                    active_surface,
+                    generation,
+                    active_gen,
+                ) {
+                    return;
+                }
+                match request.action {
+                    Action::ScrollUp | Action::ScrollDown => {
+                        let layout = quick_panels::downloads_layout(
+                            &self.quick_panel_downloads,
+                            self.quick_panel_scroll_y,
+                        );
+                        let delta = if request.action == Action::ScrollUp {
+                            -quick_panels::DOWNLOAD_ROW_HEIGHT
+                        } else {
+                            quick_panels::DOWNLOAD_ROW_HEIGHT
+                        };
+                        self.quick_panel_scroll_y =
+                            (layout.scroll_offset + delta).clamp(0.0, layout.max_scroll);
+                        self.quick_panel_needs_redraw = true;
+                        return;
+                    }
+                    Action::Click | Action::Focus => {}
+                    _ => return,
+                }
+                let Some(target) = self.downloads_a11y_actions.get(&id).cloned() else {
+                    return;
+                };
+                let resolved = match target {
+                    DownloadsA11yTarget::Close => Some(QuickPanelTarget::Close),
+                    DownloadsA11yTarget::ClearCompleted => {
+                        (self.quick_panel_downloads.completed_count > 0)
+                            .then_some(QuickPanelTarget::ClearCompleted)
+                    }
+                    DownloadsA11yTarget::OpenFullDownloads => {
+                        Some(QuickPanelTarget::OpenFullDownloads)
+                    }
+                    DownloadsA11yTarget::Cancel(identity) => {
+                        quick_panels::find_download_row_by_identity(
+                            &self.quick_panel_downloads,
+                            &identity,
+                        )
+                        .filter(|&pos| self.quick_panel_downloads.rows[pos].can_cancel)
+                        .map(QuickPanelTarget::DownloadCancel)
+                    }
+                    DownloadsA11yTarget::Reveal(identity) => {
+                        quick_panels::find_download_row_by_identity(
+                            &self.quick_panel_downloads,
+                            &identity,
+                        )
+                        .filter(|&pos| self.quick_panel_downloads.rows[pos].can_reveal)
+                        .map(QuickPanelTarget::DownloadReveal)
+                    }
+                    DownloadsA11yTarget::Remove(identity) => {
+                        quick_panels::find_download_row_by_identity(
+                            &self.quick_panel_downloads,
+                            &identity,
+                        )
+                        .filter(|&pos| self.quick_panel_downloads.rows[pos].can_remove)
+                        .map(QuickPanelTarget::DownloadRemove)
+                    }
+                };
+                let Some(qp_target) = resolved else {
+                    return;
+                };
+                if request.action == Action::Focus {
+                    self.quick_panel_focused = Some(qp_target);
+                    self.quick_panel_scroll_y = quick_panels::ensure_target_visible(
+                        &self.quick_panel_downloads,
+                        self.quick_panel_scroll_y,
+                        qp_target,
+                    );
+                    self.quick_panel_needs_redraw = true;
+                } else {
+                    self.activate_quick_panel_target(qp_target);
+                }
+            }
+            A11ySurfaceKind::SettingsPanel => {
+                let (active_surface, active_gen) = self
+                    .quick_panel_a11y
+                    .as_ref()
+                    .filter(|_| {
+                        self.quick_panel_open
+                            && self.quick_panel_kind == Some(QuickPanelKind::Settings)
+                    })
+                    .map(|h| (Some(h.surface), Some(h.generation)))
+                    .unwrap_or((None, None));
+                if !validate_popup_action_request(
+                    request.target_tree,
+                    surface,
+                    active_surface,
+                    generation,
+                    active_gen,
+                ) {
+                    return;
+                }
+                let Some(qp_target) = self.settings_a11y_actions.get(&id).copied() else {
+                    return;
+                };
+                let layout = quick_panels::settings_layout(&self.quick_panel_settings);
+                if !layout.can_focus(qp_target) {
+                    return;
+                }
+                if request.action == Action::Focus {
+                    self.quick_panel_focused = Some(qp_target);
+                    self.quick_panel_needs_redraw = true;
+                } else if request.action == Action::Click {
+                    self.activate_quick_panel_target(qp_target);
+                }
+            }
+            A11ySurfaceKind::MediaPanel => {
+                let (active_surface, active_gen) = self
+                    .quick_panel_a11y
+                    .as_ref()
+                    .filter(|_| {
+                        self.quick_panel_open
+                            && self.quick_panel_kind == Some(QuickPanelKind::Media)
+                    })
+                    .map(|h| (Some(h.surface), Some(h.generation)))
+                    .unwrap_or((None, None));
+                if !validate_popup_action_request(
+                    request.target_tree,
+                    surface,
+                    active_surface,
+                    generation,
+                    active_gen,
+                ) {
+                    return;
+                }
+                match request.action {
+                    Action::ScrollUp | Action::ScrollDown => {
+                        let layout = media_controls::media_panel_layout(
+                            &self.quick_panel_media,
+                            self.quick_panel_scroll_y,
+                        );
+                        let delta = if request.action == Action::ScrollUp {
+                            -media_controls::MEDIA_ROW_HEIGHT
+                        } else {
+                            media_controls::MEDIA_ROW_HEIGHT
+                        };
+                        self.quick_panel_scroll_y =
+                            (layout.scroll_offset + delta).clamp(0.0, layout.max_scroll);
+                        self.quick_panel_needs_redraw = true;
+                        return;
+                    }
+                    Action::Click | Action::Focus => {}
+                    _ => return,
+                }
+                let Some(target) = self.media_a11y_actions.get(&id).cloned() else {
+                    return;
+                };
+                let resolved = match target {
+                    MediaA11yTarget::Close => Some(MediaTarget::Close),
+                    MediaA11yTarget::Select(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| r.key == key)
+                        .map(MediaTarget::Select),
+                    MediaA11yTarget::Return(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| r.key == key)
+                        .map(MediaTarget::Return),
+                    MediaA11yTarget::PlayPause(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| r.key == key)
+                        .map(MediaTarget::PlayPause),
+                    MediaA11yTarget::Mute(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| r.key == key)
+                        .map(MediaTarget::Mute),
+                    MediaA11yTarget::Pip(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| r.key == key && r.pip_supported)
+                        .map(MediaTarget::Pip),
+                };
+                let Some(media_target) = resolved else {
+                    return;
+                };
+                let qp_target = media_target_to_quick(media_target);
+                if request.action == Action::Focus {
+                    self.quick_panel_focused = Some(qp_target);
+                    self.quick_panel_scroll_y = media_controls::ensure_media_target_visible(
+                        &self.quick_panel_media,
+                        self.quick_panel_scroll_y,
+                        media_target,
+                    );
+                    self.quick_panel_needs_redraw = true;
+                } else {
+                    self.activate_quick_panel_target(qp_target);
+                }
+            }
+            A11ySurfaceKind::Main | A11ySurfaceKind::OmniboxOverlay => {}
+        }
+    }
+
     fn toggle_command_palette(&mut self) {
         self.toggle_palette_with_query_and_origin("", None);
     }
@@ -6686,6 +8106,7 @@ impl BrowserApp {
         self.close_menu_popup(false);
         self.close_quick_panel_popup(false);
         self.close_omnibox();
+        self.focused_bookmark_url = None;
         self.palette_mru_cycle = false;
         self.tab_cycle = None;
         self.palette_return_focus = origin;
@@ -6876,6 +8297,8 @@ impl BrowserApp {
         self.palette_needs_redraw = false;
         let was_open = self.palette_open || self.palette_window.is_some();
         self.palette_open = false;
+        self.palette_a11y = None;
+        self.palette_a11y_actions.clear();
         self.palette_surface = None;
         self.palette_pixmap = None;
         self.palette_window = None;
@@ -6898,41 +8321,23 @@ impl BrowserApp {
 
     fn cancel_palette_and_restore_focus(&mut self) {
         let return_focus = self.palette_return_focus;
-        self.close_palette_popup(true);
-        if let Some(hit) = return_focus {
-            let valid_hit = {
-                let (ext_count, pins) = {
-                    let browser = self.lock_browser();
-                    (
-                        browser
-                            .profile
-                            .data
-                            .extensions
-                            .iter()
-                            .filter(|e| e.enabled)
-                            .take(MAX_TOOLBAR_EXTENSIONS)
-                            .count(),
-                        browser.profile.data.settings.toolbar_pins,
-                    )
-                };
-                let logical_w = self
-                    .window
-                    .as_ref()
-                    .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
-                    .unwrap_or(self.window_width);
-                let has_media = self.media_registry.has_toolbar_media();
-                let layout = toolbar_layout_for_media(logical_w, ext_count, pins, has_media);
-                match hit.to_nav() {
-                    Some(nav) if layout.rect_of(nav).is_some() => hit,
-                    _ => ChromeHit::Menu,
-                }
-            };
-            self.set_focused_toolbar_btn(Some(valid_hit));
-            if let Some(w) = &self.window {
-                crate::win_focus::focus_parent_window(w);
+        if return_focus.is_some() {
+            let target = self.resolve_toolbar_or_fallback_hit(return_focus);
+            if let Some(hit) = target {
+                self.set_focused_toolbar_btn(Some(hit));
+            } else {
+                self.clear_all_chrome_focus(true);
+            }
+            self.push_main_a11y_focus_sync();
+            self.close_palette_popup(true);
+            if target.is_some() {
+                self.focus_parent_window_now();
+            } else {
+                self.focus_active_webview();
             }
             self.request_redraw();
         } else {
+            self.close_palette_popup(true);
             self.focus_active_webview();
         }
     }
@@ -7078,7 +8483,7 @@ impl BrowserApp {
             .with_title("OxiBrowser Komut Paleti")
             .with_decorations(false)
             .with_resizable(false)
-            .with_visible(true)
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(PALETTE_WIDTH, popup_h))
             .with_position(PhysicalPosition::new(x, y));
 
@@ -7099,6 +8504,25 @@ impl BrowserApp {
         };
         let palette = self.active_palette();
         crate::win_focus::apply_win11_frameless_style_themed(&popup, palette.is_dark);
+        let popup_scale = popup.scale_factor();
+        let (init_tree, init_map) = crate::a11y::build_command_palette_a11y_tree(
+            &self.palette_query,
+            &self.palette_items,
+            self.palette_selected,
+            self.palette_scroll_offset,
+            popup_scale,
+        );
+        let gen_id = self.next_a11y_generation();
+        self.palette_a11y_actions = init_map;
+        self.palette_a11y = PopupA11yHost::create(
+            event_loop,
+            &popup,
+            crate::a11y::A11ySurfaceKind::CommandPalette,
+            gen_id,
+            init_tree,
+            self.a11y_proxy.clone(),
+        );
+        popup.set_visible(true);
         let popup = Arc::new(popup);
 
         let surface = self
@@ -7412,6 +8836,7 @@ impl BrowserApp {
                 let _ = buffer.present();
             }
         }
+        self.sync_palette_a11y(scale as f64);
     }
 
     fn execute_command_action_for_window(
@@ -7481,6 +8906,7 @@ impl BrowserApp {
         self.close_menu_popup(false);
         self.close_palette_popup(false);
         self.close_omnibox();
+        self.focused_bookmark_url = None;
         self.quick_panel_kind = Some(kind);
         self.quick_panel_scroll_y = 0.0;
         self.quick_panel_hovered = None;
@@ -7745,6 +9171,10 @@ impl BrowserApp {
         let was_open = self.quick_panel_open || self.quick_panel_window.is_some();
         let closed_kind = self.quick_panel_kind.take();
         self.quick_panel_open = false;
+        self.quick_panel_a11y = None;
+        self.downloads_a11y_actions.clear();
+        self.settings_a11y_actions.clear();
+        self.media_a11y_actions.clear();
         self.quick_panel_surface = None;
         self.quick_panel_pixmap = None;
         self.quick_panel_row_pixmap = None;
@@ -7768,41 +9198,33 @@ impl BrowserApp {
     }
 
     fn close_quick_panel_and_restore_focus(&mut self) {
-        let origin = self.quick_panel_kind.map(QuickPanelKind::nav_control);
-        self.close_quick_panel_popup(true);
-        if let Some(nav) = origin {
-            let focus_hit = {
-                let (ext_count, pins) = {
-                    let browser = self.lock_browser();
-                    (
-                        browser
-                            .profile
-                            .data
-                            .extensions
-                            .iter()
-                            .filter(|e| e.enabled)
-                            .take(MAX_TOOLBAR_EXTENSIONS)
-                            .count(),
-                        browser.profile.data.settings.toolbar_pins,
-                    )
-                };
-                let logical_w = self
-                    .window
-                    .as_ref()
-                    .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
-                    .unwrap_or(self.window_width);
-                let has_media = self.media_registry.has_toolbar_media();
-                let layout = toolbar_layout_for_media(logical_w, ext_count, pins, has_media);
-                if layout.rect_of(nav).is_some() {
-                    ChromeHit::from_nav(nav)
-                } else {
-                    ChromeHit::Menu
-                }
-            };
-            self.set_focused_toolbar_btn(Some(focus_hit));
+        let origin = self
+            .quick_panel_kind
+            .map(QuickPanelKind::nav_control)
+            .map(ChromeHit::from_nav);
+        let pre_target = self.resolve_toolbar_or_fallback_hit(origin);
+        if let Some(hit) = pre_target {
+            self.set_focused_toolbar_btn(Some(hit));
+        } else {
+            self.clear_all_chrome_focus(true);
         }
-        if let Some(w) = &self.window {
-            crate::win_focus::focus_parent_window(w);
+        // DestroyWindow WM_SETFOCUS göndermeden önce açan düğme odağını AccessKit'e yaz.
+        self.push_main_a11y_focus_sync();
+        self.close_quick_panel_popup(true);
+        // Media paneli kapanınca duraklatılmış kayıtlar temizlenebildiğinden hedefi yeniden doğrula.
+        let final_target = self.resolve_toolbar_or_fallback_hit(origin);
+        if final_target != pre_target {
+            if let Some(hit) = final_target {
+                self.set_focused_toolbar_btn(Some(hit));
+            } else {
+                self.clear_all_chrome_focus(true);
+            }
+            self.push_main_a11y_focus_sync();
+        }
+        if final_target.is_some() {
+            self.focus_parent_window_now();
+        } else {
+            self.focus_active_webview();
         }
         self.request_redraw();
     }
@@ -7823,7 +9245,7 @@ impl BrowserApp {
             .with_title(format!("OxiBrowser {}", kind.title_tr()))
             .with_decorations(false)
             .with_resizable(false)
-            .with_visible(true)
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(layout.width, layout.height))
             .with_position(PhysicalPosition::new(x, y));
 
@@ -7845,6 +9267,48 @@ impl BrowserApp {
         };
         let palette = self.active_palette();
         crate::win_focus::apply_win11_frameless_style_themed(&popup, palette.is_dark);
+        let scale = popup.scale_factor();
+        let (surface_kind, init_tree) = match kind {
+            QuickPanelKind::Downloads => {
+                let (tree, map) = crate::a11y::build_downloads_a11y_tree(
+                    &self.quick_panel_downloads,
+                    self.quick_panel_scroll_y,
+                    self.quick_panel_focused,
+                    scale,
+                );
+                self.downloads_a11y_actions = map;
+                (crate::a11y::A11ySurfaceKind::DownloadsPanel, tree)
+            }
+            QuickPanelKind::Settings => {
+                let (tree, map) = crate::a11y::build_settings_a11y_tree(
+                    &self.quick_panel_settings,
+                    self.quick_panel_focused,
+                    scale,
+                );
+                self.settings_a11y_actions = map;
+                (crate::a11y::A11ySurfaceKind::SettingsPanel, tree)
+            }
+            QuickPanelKind::Media => {
+                let (tree, map) = crate::a11y::build_media_a11y_tree(
+                    &self.quick_panel_media,
+                    self.quick_panel_scroll_y,
+                    self.quick_panel_focused.and_then(quick_target_to_media),
+                    scale,
+                );
+                self.media_a11y_actions = map;
+                (crate::a11y::A11ySurfaceKind::MediaPanel, tree)
+            }
+        };
+        let gen_id = self.next_a11y_generation();
+        self.quick_panel_a11y = PopupA11yHost::create(
+            event_loop,
+            &popup,
+            surface_kind,
+            gen_id,
+            init_tree,
+            self.a11y_proxy.clone(),
+        );
+        popup.set_visible(true);
         let popup = Arc::new(popup);
 
         let surface = self
@@ -8420,6 +9884,7 @@ impl BrowserApp {
                 let _ = buffer.present();
             }
         }
+        self.sync_quick_panel_a11y(kind, scale as f64);
     }
 
     fn drain_pending_favicon_events(&mut self) {
@@ -8727,6 +10192,8 @@ impl BrowserApp {
         }
         self.close_omnibox();
         self.close_quick_panel_popup(false);
+        self.focused_bookmark_url = None;
+        self.menu_return_focus = Some(ChromeHit::Menu);
         self.menu_popup_mode = MenuPopupMode::Main;
         self.menu_needs_open = true;
     }
@@ -8782,11 +10249,14 @@ impl BrowserApp {
         }
         self.close_omnibox();
         self.close_quick_panel_popup(false);
+        self.focused_bookmark_url = None;
+        self.menu_return_focus = None;
         self.menu_popup_mode = MenuPopupMode::BookmarksOverflow;
         self.overflow_anchor_x = anchor_x;
         self.overflow_bookmarks = overflow;
         self.overflow_cache_key = Some(cache_key);
         self.overflow_selected = Some(0);
+        self.overflow_hovered = None;
         self.overflow_scroll = 0;
         self.menu_needs_open = true;
     }
@@ -8796,12 +10266,18 @@ impl BrowserApp {
         self.menu_needs_redraw = false;
         let was_open = self.menu_open || self.menu_window.is_some();
         self.menu_open = false;
+        self.menu_a11y = None;
+        self.menu_a11y_actions.clear();
+        self.overflow_a11y_actions.clear();
+        self.menu_return_focus = None;
         self.menu_popup_mode = MenuPopupMode::Main;
         self.overflow_bookmarks.clear();
         self.overflow_cache_key = None;
         self.overflow_selected = None;
+        self.overflow_hovered = None;
         self.overflow_scroll = 0;
         self.hovered_menu_action = None;
+        self.menu_focused_action = None;
         self.menu_surface = None;
         self.menu_pixmap = None;
         self.menu_window = None;
@@ -8885,7 +10361,7 @@ impl BrowserApp {
             .with_title(title)
             .with_decorations(false)
             .with_resizable(false)
-            .with_visible(true)
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(popup_w, popup_h))
             .with_position(PhysicalPosition::new(x, y));
 
@@ -8901,11 +10377,56 @@ impl BrowserApp {
             }
         }
 
+        if self.menu_popup_mode == MenuPopupMode::BookmarksOverflow
+            && self.overflow_bookmarks.is_empty()
+        {
+            return;
+        }
         let Ok(popup) = event_loop.create_window(attrs) else {
             return;
         };
         let palette = self.active_palette();
         crate::win_focus::apply_win11_frameless_style_themed(&popup, palette.is_dark);
+        if self.menu_popup_mode == MenuPopupMode::Main {
+            let first = chrome_menu::keyboard_action(None, true);
+            self.menu_focused_action = first;
+            self.hovered_menu_action = first;
+        }
+        let popup_scale = popup.scale_factor();
+        let (surface_kind, init_tree) = match self.menu_popup_mode {
+            MenuPopupMode::Main => {
+                let menu_state = self.build_menu_popup_state();
+                let (tree, map) = crate::a11y::build_chrome_menu_a11y_tree(
+                    &menu_state,
+                    self.menu_focused_action,
+                    popup_scale,
+                );
+                self.menu_a11y_actions = map;
+                (crate::a11y::A11ySurfaceKind::ChromeMenu, tree)
+            }
+            MenuPopupMode::BookmarksOverflow => {
+                let max_rows = overflow_max_visible_rows_for_height(logical_monitor_h);
+                let (tree, map) = crate::a11y::build_bookmarks_overflow_a11y_tree(
+                    &self.overflow_bookmarks,
+                    self.overflow_scroll,
+                    self.overflow_selected,
+                    max_rows,
+                    popup_scale,
+                );
+                self.overflow_a11y_actions = map;
+                (crate::a11y::A11ySurfaceKind::BookmarksOverflow, tree)
+            }
+        };
+        let gen_id = self.next_a11y_generation();
+        self.menu_a11y = PopupA11yHost::create(
+            event_loop,
+            &popup,
+            surface_kind,
+            gen_id,
+            init_tree,
+            self.a11y_proxy.clone(),
+        );
+        popup.set_visible(true);
         let popup = Arc::new(popup);
 
         let surface = self
@@ -8924,9 +10445,6 @@ impl BrowserApp {
         self.menu_surface = surface;
         self.menu_pixmap = pixmap;
         self.menu_open = true;
-        if self.menu_popup_mode == MenuPopupMode::Main {
-            self.hovered_menu_action = chrome_menu::keyboard_action(None, true);
-        }
         self.menu_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
         self.sync_nchittest_geometry();
         crate::win_focus::focus_parent_window(&popup);
@@ -8962,6 +10480,9 @@ impl BrowserApp {
                 }
                 if next_hover != self.hovered_menu_action {
                     self.hovered_menu_action = next_hover;
+                    if let Some(action) = next_hover {
+                        self.menu_focused_action = Some(action);
+                    }
                     self.menu_needs_redraw = true;
                 }
             }
@@ -8987,21 +10508,64 @@ impl BrowserApp {
                     self.execute_menu_action(event_loop, action);
                 }
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let is_shift = ModifierFlags::from_winit(self.modifiers).shift;
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::Escape) => {
+                        let return_focus = self.menu_return_focus.or(Some(ChromeHit::Menu));
+                        let target = self.resolve_toolbar_or_fallback_hit(return_focus);
+                        if let Some(hit) = target {
+                            self.set_focused_toolbar_btn(Some(hit));
+                        } else {
+                            self.clear_all_chrome_focus(true);
+                        }
+                        self.push_main_a11y_focus_sync();
                         self.close_menu_popup(true);
-                        self.set_focused_toolbar_btn(Some(ChromeHit::Menu));
-                        if let Some(w) = &self.window { crate::win_focus::focus_parent_window(w); }
+                        if target.is_some() {
+                            self.focus_parent_window_now();
+                        } else {
+                            self.focus_active_webview();
+                        }
                         self.request_redraw();
                     }
                     PhysicalKey::Code(KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight) => {
                         let forward = matches!(event.physical_key, PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::ArrowRight));
-                        self.hovered_menu_action = chrome_menu::keyboard_action(self.hovered_menu_action, forward);
+                        let next = chrome_menu::keyboard_action(
+                            self.menu_focused_action.or(self.hovered_menu_action),
+                            forward,
+                        );
+                        self.menu_focused_action = next;
+                        self.hovered_menu_action = next;
                         self.menu_needs_redraw = true;
                     }
-                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
-                        if let Some(action) = self.hovered_menu_action { self.execute_menu_action(event_loop, action); }
+                    PhysicalKey::Code(KeyCode::Tab) => {
+                        let next = chrome_menu::keyboard_action(
+                            self.menu_focused_action.or(self.hovered_menu_action),
+                            !is_shift,
+                        );
+                        self.menu_focused_action = next;
+                        self.hovered_menu_action = next;
+                        self.menu_needs_redraw = true;
+                    }
+                    PhysicalKey::Code(KeyCode::Home) => {
+                        let first = chrome_menu::keyboard_action(None, true);
+                        self.menu_focused_action = first;
+                        self.hovered_menu_action = first;
+                        self.menu_needs_redraw = true;
+                    }
+                    PhysicalKey::Code(KeyCode::End) => {
+                        let last = chrome_menu::keyboard_action(None, false);
+                        self.menu_focused_action = last;
+                        self.hovered_menu_action = last;
+                        self.menu_needs_redraw = true;
+                    }
+                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) => {
+                        if let Some(action) = self.menu_focused_action.or(self.hovered_menu_action) {
+                            self.execute_menu_action(event_loop, action);
+                        }
                     }
                     _ => {}
                 }
@@ -9071,13 +10635,20 @@ impl BrowserApp {
                         CursorIcon::Default
                     });
                 }
-                if next != self.overflow_selected {
-                    self.overflow_selected = next;
+                if next != self.overflow_hovered {
+                    self.overflow_hovered = next;
+                    if let Some(sel) = next {
+                        self.overflow_selected = Some(sel);
+                    }
                     self.menu_needs_redraw = true;
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.menu_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
+                if self.overflow_hovered.is_some() {
+                    self.overflow_hovered = None;
+                    self.menu_needs_redraw = true;
+                }
                 if let Some(ref w) = self.menu_window {
                     w.set_cursor(CursorIcon::Default);
                 }
@@ -9135,49 +10706,58 @@ impl BrowserApp {
                     self.request_redraw();
                 }
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let count = total + 1; // son satır: "Tüm yer imlerini yönet..."
+                let is_shift = ModifierFlags::from_winit(self.modifiers).shift;
+                let update_scroll = |selected: usize, scroll: &mut usize| {
+                    let visible = chrome_menu::overflow_menu_visible_rows(total, max_rows);
+                    if selected < total {
+                        if selected < *scroll {
+                            *scroll = selected;
+                        } else if selected >= *scroll + visible {
+                            *scroll = selected + 1 - visible;
+                        }
+                    }
+                };
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::Escape) => {
-                        self.close_menu_popup(true);
-                        if let Some(w) = &self.window {
-                            crate::win_focus::focus_parent_window(w);
-                        }
-                        self.request_redraw();
+                        self.close_menu_and_restore_overflow_focus();
                     }
-                    PhysicalKey::Code(KeyCode::ArrowDown) => {
-                        let next = self
-                            .overflow_selected
-                            .map(|i| (i + 1) % count)
-                            .unwrap_or(0);
-                        self.overflow_selected = Some(next);
-                        let visible = chrome_menu::overflow_menu_visible_rows(total, max_rows);
-                        if next < total {
-                            if next < self.overflow_scroll {
-                                self.overflow_scroll = next;
-                            } else if next >= self.overflow_scroll + visible {
-                                self.overflow_scroll = next + 1 - visible;
-                            }
+                    PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::ArrowUp | KeyCode::Tab) => {
+                        let forward = match event.physical_key {
+                            PhysicalKey::Code(KeyCode::ArrowDown) => true,
+                            PhysicalKey::Code(KeyCode::ArrowUp) => false,
+                            _ => !is_shift,
+                        };
+                        if let Some(next) =
+                            chrome_menu::keyboard_overflow_step(self.overflow_selected, total, forward)
+                        {
+                            self.overflow_selected = Some(next);
+                            update_scroll(next, &mut self.overflow_scroll);
+                            self.menu_needs_redraw = true;
                         }
-                        self.menu_needs_redraw = true;
                     }
-                    PhysicalKey::Code(KeyCode::ArrowUp) => {
-                        let next = self
-                            .overflow_selected
-                            .map(|i| (i + count - 1) % count)
-                            .unwrap_or(count - 1);
-                        self.overflow_selected = Some(next);
-                        let visible = chrome_menu::overflow_menu_visible_rows(total, max_rows);
-                        if next < total {
-                            if next < self.overflow_scroll {
-                                self.overflow_scroll = next;
-                            } else if next >= self.overflow_scroll + visible {
-                                self.overflow_scroll = next + 1 - visible;
-                            }
+                    PhysicalKey::Code(KeyCode::Home) => {
+                        if let Some(first) =
+                            chrome_menu::keyboard_overflow_step(None, total, true)
+                        {
+                            self.overflow_selected = Some(first);
+                            update_scroll(first, &mut self.overflow_scroll);
+                            self.menu_needs_redraw = true;
                         }
-                        self.menu_needs_redraw = true;
                     }
-                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                    PhysicalKey::Code(KeyCode::End) => {
+                        if let Some(last) =
+                            chrome_menu::keyboard_overflow_step(None, total, false)
+                        {
+                            self.overflow_selected = Some(last);
+                            update_scroll(last, &mut self.overflow_scroll);
+                            self.menu_needs_redraw = true;
+                        }
+                    }
+                    PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) => {
                         let target_url = match self.overflow_selected {
                             Some(idx) if idx < total => self
                                 .overflow_bookmarks
@@ -9289,7 +10869,7 @@ impl BrowserApp {
                 height,
                 &self.overflow_bookmarks,
                 self.overflow_scroll,
-                self.overflow_selected,
+                self.overflow_hovered.or(self.overflow_selected),
                 max_rows,
                 scale,
                 &palette,
@@ -9306,57 +10886,10 @@ impl BrowserApp {
                     let _ = buffer.present();
                 }
             }
+            self.sync_overflow_a11y(max_rows, scale as f64);
             return;
         }
-        let state = {
-            let browser = self.lock_browser();
-            let profile = browser.user_profile();
-            let zoom_percent = browser
-                .active_tab()
-                .map(|t| t.zoom_percent)
-                .unwrap_or(DEFAULT_ZOOM_PERCENT);
-            let active_download_count = browser
-                .profile
-                .data
-                .downloads
-                .iter()
-                .filter(|d| d.state == crate::browser::DownloadState::InProgress)
-                .count();
-            let ext_count = browser
-                .profile
-                .data
-                .extensions
-                .iter()
-                .filter(|e| e.enabled)
-                .take(MAX_TOOLBAR_EXTENSIONS)
-                .count();
-            let logical_w = self
-                .window
-                .as_ref()
-                .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
-                .unwrap_or(self.window_width);
-            let has_media = self.media_registry.has_toolbar_media();
-            let nav_layout = toolbar_layout_for_media(
-                logical_w,
-                ext_count,
-                browser.profile.data.settings.toolbar_pins,
-                has_media,
-            );
-            MenuPopupState {
-                user_display_name: profile.display_name.clone(),
-                user_avatar_color: profile.avatar_color,
-                user_signed_in: profile.signed_in,
-                zoom_percent,
-                bookmarks_bar_open: browser.profile.data.settings.show_bookmarks_bar,
-                theme_mode: browser.profile.data.settings.theme_mode,
-                vertical_tabs: browser.profile.data.settings.vertical_tabs,
-                split_view_active: self.split_view.active,
-                active_tab_pinned: browser.active_tab().is_some_and(|t| t.pinned),
-                active_download_count,
-                overflow_quick_actions: nav_layout.overflow_actions,
-                hovered: self.hovered_menu_action,
-            }
-        };
+        let state = self.build_menu_popup_state();
 
         if self
             .menu_pixmap
@@ -9384,9 +10917,11 @@ impl BrowserApp {
                 let _ = buffer.present();
             }
         }
+        self.sync_menu_a11y(&state, scale as f64);
     }
 
     fn toggle_bookmarks_bar(&mut self) {
+        self.focused_bookmark_url = None;
         {
             let mut browser = self.lock_browser();
             browser.toggle_bookmarks_bar();
@@ -11569,17 +13104,47 @@ impl BrowserApp {
     }
 
     fn toggle_toolbar_focus(&mut self) {
-        if self.focused_toolbar_btn.is_some() {
-            self.set_focused_toolbar_btn(None);
-            self.focus_target = FocusTarget::WebPage;
-            self.focus_active_webview();
+        // F6 cycles toolbar -> visible bookmark bar -> visible autofill banner -> web content.
+        if self.focused_toolbar_btn.is_some()
+            || self.focused_bookmark_url.is_some()
+            || self.focused_autofill_btn.is_some()
+        {
+            let from_toolbar = self.focused_toolbar_btn.is_some();
+            let from_bookmarks = self.focused_bookmark_url.is_some();
+            let show_bookmarks =
+                from_toolbar && self.lock_browser().profile.data.settings.show_bookmarks_bar;
+            let show_autofill = (from_toolbar || from_bookmarks)
+                && self.active_autofill_banner.is_some();
+            self.clear_all_chrome_focus(true);
+            if show_bookmarks {
+                let bar_y = self.layer_layout().bookmarks_bar_y;
+                let width = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.inner_size().width as f32 / self.scale_factor as f32)
+                    .unwrap_or(self.window_width);
+                self.focused_bookmark_url = self
+                    .ensure_bookmarks_bar_cache(bar_y, width)
+                    .first()
+                    .map(|chip| chip.url.clone());
+            }
+            if self.focused_bookmark_url.is_none() && show_autofill {
+                self.focused_autofill_btn =
+                    Some(crate::autofill_banner::AutofillBannerHit::PrimaryAction);
+            }
+            if self.focused_bookmark_url.is_some() || self.focused_autofill_btn.is_some() {
+                self.push_main_a11y_focus_sync();
+                self.focus_parent_window_now();
+            } else {
+                self.push_main_a11y_focus_sync();
+                self.focus_active_webview();
+            }
         } else {
-            self.close_omnibox();
+            self.clear_all_chrome_focus(true);
             let next = self.step_toolbar_focus(None, true);
             self.set_focused_toolbar_btn(next);
-            if let Some(w) = &self.window {
-                crate::win_focus::focus_parent_window(w);
-            }
+            self.push_main_a11y_focus_sync();
+            self.focus_parent_window_now();
         }
         self.request_redraw();
     }
@@ -11595,8 +13160,8 @@ impl BrowserApp {
     }
 
     fn set_focused_toolbar_btn(&mut self, next: Option<ChromeHit>) {
-        if next.is_some() && self.focus_target == FocusTarget::UrlBar {
-            self.leave_url_editor();
+        if next.is_some() {
+            self.clear_all_chrome_focus(true);
         }
         self.focused_toolbar_btn = next;
         self.menu_focused = next == Some(ChromeHit::Menu);
@@ -11682,7 +13247,7 @@ impl BrowserApp {
                 let home = self.lock_browser().profile.data.settings.home_url.clone();
                 self.navigate_active(&home);
             }
-            ChromeHit::FindToggle => self.toggle_find_bar(),
+            ChromeHit::FindToggle => self.toggle_find_bar_with_origin(Some(ChromeHit::FindToggle)),
             ChromeHit::SearchAction => {
                 let query = self.url_input.text.trim().to_string();
                 if self.focus_target == FocusTarget::UrlBar && !query.is_empty() {
@@ -11883,6 +13448,7 @@ impl BrowserApp {
         if next_banner != self.active_autofill_banner {
             self.active_autofill_banner = next_banner;
             self.hovered_autofill_btn = None;
+            self.focused_autofill_btn = None;
             self.update_webview_bounds();
             self.request_redraw();
         }
@@ -12111,7 +13677,7 @@ impl BrowserApp {
     }
 
     fn focus_url_bar_and_select_all(&mut self) {
-        self.set_focused_toolbar_btn(None);
+        self.clear_all_chrome_focus(false);
         if let Ok(mut pending) = self.pending_webview_focus.lock() { *pending = None; }
         let url_text = {
             let mut b = self.lock_browser();
@@ -12128,6 +13694,11 @@ impl BrowserApp {
     }
 
     fn open_find_bar(&mut self) {
+        self.open_find_bar_with_origin(None);
+    }
+
+    fn open_find_bar_with_origin(&mut self, origin: Option<ChromeHit>) {
+        let was_open = self.find_bar.open;
         let previous = {
             let mut b = self.lock_browser();
             let prev = b.last_find_query.clone();
@@ -12136,16 +13707,27 @@ impl BrowserApp {
             b.find_bar_active = true;
             prev
         };
+        let preserved_origin = if origin.is_some() {
+            origin
+        } else if was_open {
+            self.find_bar_return_focus
+        } else {
+            None
+        };
+        self.clear_all_chrome_focus(true);
+        self.find_bar_return_focus = preserved_origin;
         self.find_bar.open_with_last(&previous);
         self.focus_target = FocusTarget::FindBar;
+        self.find_bar_focused_hit = Some(FindBarHit::Input);
         self.update_webview_bounds();
-        if let Some(w) = &self.window {
-            crate::win_focus::focus_parent_window(w);
-        }
+        self.push_main_a11y_focus_sync();
+        self.focus_parent_window_now();
         self.request_redraw();
     }
 
     fn close_find_bar(&mut self) {
+        let origin = self.find_bar_return_focus.take();
+        self.find_bar_focused_hit = None;
         self.find_bar.close();
         {
             let mut b = self.lock_browser();
@@ -12155,15 +13737,20 @@ impl BrowserApp {
             self.focus_target = FocusTarget::WebPage;
         }
         self.update_webview_bounds();
-        self.focus_active_webview();
-        self.request_redraw();
+        if origin.is_some() {
+            self.restore_toolbar_or_fallback(origin);
+        } else {
+            self.push_main_a11y_focus_sync();
+            self.focus_active_webview();
+            self.request_redraw();
+        }
     }
 
-    fn toggle_find_bar(&mut self) {
+    fn toggle_find_bar_with_origin(&mut self, origin: Option<ChromeHit>) {
         if self.find_bar.open {
             self.close_find_bar();
         } else {
-            self.open_find_bar();
+            self.open_find_bar_with_origin(origin);
         }
     }
 
@@ -12416,6 +14003,15 @@ impl BrowserApp {
             if self.find_bar.open && active_id == Some(tab_id) {
                 let capped_total = total.min(1_000_000);
                 self.find_bar.set_match_counts(active, capped_total);
+                if capped_total == 0
+                    && matches!(
+                        self.find_bar_focused_hit,
+                        Some(FindBarHit::Prev | FindBarHit::Next)
+                    )
+                {
+                    self.find_bar_focused_hit = Some(FindBarHit::Input);
+                    self.push_main_a11y_focus_sync();
+                }
                 self.request_redraw();
             }
         }
@@ -13892,12 +15488,13 @@ impl BrowserApp {
                 .as_ref()
                 .map(|c| c.3.chips.as_slice())
                 .unwrap_or(&[]);
-            chrome_menu::draw_bookmarks_bar_chips(
+            chrome_menu::draw_bookmarks_bar_chips_with_focus(
                 pixmap,
                 width,
                 layout.bookmarks_bar_y,
                 chips,
                 self.hovered_bookmark_url.as_deref(),
+                self.focused_bookmark_url.as_deref(),
                 scale,
                 &palette,
             );
@@ -13910,12 +15507,14 @@ impl BrowserApp {
                 Some(ChromeHit::FindClose) => Some(FindBarHit::Close),
                 _ => None,
             };
-            find_bar::draw_find_bar(
+            let focused_find = (self.focus_target == FocusTarget::FindBar)
+                .then_some(self.find_bar_focused_hit.unwrap_or(FindBarHit::Input));
+            find_bar::draw_find_bar_with_focus(
                 pixmap,
                 width,
                 layout.find_bar_y,
                 &self.find_bar,
-                self.focus_target == FocusTarget::FindBar,
+                focused_find,
                 hovered_find,
                 scale,
                 logical_width,
@@ -13929,7 +15528,7 @@ impl BrowserApp {
                     width,
                     layout.banner_y,
                     banner_mode,
-                    self.hovered_autofill_btn,
+                    self.hovered_autofill_btn.or(self.focused_autofill_btn),
                     scale,
                     logical_width,
                     &palette,
@@ -15811,6 +17410,7 @@ fn horizontal_a11y_tab_bounds(
 trait TabMeta {
     fn tab_id(&self) -> u32;
     fn tab_title(&self) -> &str;
+    fn tab_incognito(&self) -> bool;
 }
 
 impl TabMeta for TabInfo {
@@ -15821,6 +17421,10 @@ impl TabMeta for TabInfo {
     fn tab_title(&self) -> &str {
         &self.title
     }
+
+    fn tab_incognito(&self) -> bool {
+        self.incognito
+    }
 }
 
 impl TabMeta for crate::browser::Tab {
@@ -15830,6 +17434,18 @@ impl TabMeta for crate::browser::Tab {
 
     fn tab_title(&self) -> &str {
         display_tab_title(&self.title)
+    }
+
+    fn tab_incognito(&self) -> bool {
+        self.incognito
+    }
+}
+
+fn a11y_effective_tab_title<T: TabMeta>(tab: &T) -> &str {
+    if tab.tab_incognito() {
+        "Gizli sekme"
+    } else {
+        tab.tab_title()
     }
 }
 
@@ -15853,7 +17469,7 @@ fn a11y_tabs_match_horizontal<T: TabMeta>(
             || prev.id != tab.tab_id()
             || prev.selected != (idx == active_tab_index)
             || prev.bounds != bounds
-            || prev.title != tab.tab_title()
+            || prev.title != a11y_effective_tab_title(tab)
         {
             return false;
         }
@@ -15876,7 +17492,7 @@ fn build_horizontal_a11y_tabs<T: TabMeta>(
         let bounds = horizontal_a11y_tab_bounds(idx, slot, tab_layout);
         out.push(crate::a11y::A11yTabSnapshot {
             id: tab.tab_id(),
-            title: tab.tab_title().to_string(),
+            title: a11y_effective_tab_title(tab).to_string(),
             is_group: false,
             selected: idx == active_tab_index,
             bounds,
@@ -15931,7 +17547,7 @@ fn a11y_tabs_match_vertical_ungrouped<T: TabMeta>(
             || prev.id != tab.tab_id()
             || prev.selected != (idx == active_tab_index)
             || prev.bounds != bounds
-            || prev.title != tab.tab_title()
+            || prev.title != a11y_effective_tab_title(tab)
         {
             return false;
         }
@@ -15955,7 +17571,7 @@ fn build_vertical_a11y_tabs_ungrouped<T: TabMeta>(
         out.push(crate::a11y::A11yTabSnapshot {
             id: tab.tab_id(),
             is_group: false,
-            title: tab.tab_title().to_string(),
+            title: a11y_effective_tab_title(tab).to_string(),
             selected: idx == active_tab_index,
             bounds,
         });
@@ -16003,7 +17619,7 @@ fn a11y_tabs_match_vertical<T: TabMeta>(
                     || prev.id != tab.tab_id()
                     || prev.selected != (idx == active_tab_index)
                     || prev.bounds != bounds
-                    || prev.title != tab.tab_title()
+                    || prev.title != a11y_effective_tab_title(tab)
                 {
                     return false;
                 }
@@ -16042,7 +17658,7 @@ fn build_vertical_a11y_tabs_from_entries<T: TabMeta>(
                 out.push(crate::a11y::A11yTabSnapshot {
                     id: tab.tab_id(),
                     is_group: false,
-                    title: tab.tab_title().to_string(),
+                    title: a11y_effective_tab_title(tab).to_string(),
                     selected: idx == active_tab_index,
                     bounds,
                 });
@@ -21663,5 +23279,144 @@ mod tests {
         assert_eq!(b.profile.data.settings.theme_mode, crate::theme::ThemeMode::Dark);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_51_restore_focus_and_popup_policy_cover_missing_origin() {
+        use crate::a11y::{
+            resolve_restore_focus, validate_popup_action_request, A11ySurfaceKind,
+            RestoreFocusOutcome,
+        };
+        assert_eq!(resolve_restore_focus(true, true), RestoreFocusOutcome::Origin);
+        assert_eq!(resolve_restore_focus(false, true), RestoreFocusOutcome::MenuFallback);
+        assert_eq!(resolve_restore_focus(false, false), RestoreFocusOutcome::WebViewFallback);
+        assert!(!A11ySurfaceKind::OmniboxOverlay.allows_own_adapter());
+        for kind in [
+            A11ySurfaceKind::ChromeMenu,
+            A11ySurfaceKind::BookmarksOverflow,
+            A11ySurfaceKind::CommandPalette,
+            A11ySurfaceKind::DownloadsPanel,
+            A11ySurfaceKind::SettingsPanel,
+            A11ySurfaceKind::MediaPanel,
+        ] {
+            assert!(kind.allows_own_adapter());
+            assert!(kind.is_focusable_popup());
+            assert!(validate_popup_action_request(
+                accesskit::TreeId::ROOT,
+                kind,
+                Some(kind),
+                9,
+                Some(9),
+            ));
+            assert!(!validate_popup_action_request(
+                accesskit::TreeId::ROOT,
+                kind,
+                None,
+                9,
+                None,
+            ));
+        }
+    }
+
+    #[test]
+    fn phase_51_find_bar_and_bookmarks_bar_draw_focus_and_a11y_match() {
+        let mut find_state = FindBarState::new();
+        find_state.open_with_last("istanbul");
+        find_state.set_match_counts(2, 4);
+        let r = find_bar::FindBarRects::compute(1024.0, CHROME_HEIGHT);
+        let palette = ThemePalette::resolve(crate::theme::ThemeMode::Light, false);
+        let dark = ThemePalette::resolve(crate::theme::ThemeMode::Dark, false);
+        for (scale, pal) in [(1.0_f32, &palette), (1.25, &dark), (1.5, &palette)] {
+            let mut pm = Pixmap::new((1024.0 * scale) as u32, (FIND_BAR_HEIGHT * scale) as u32).unwrap();
+            let width = pm.width();
+            find_bar::draw_find_bar_with_focus(
+                &mut pm,
+                width,
+                0.0,
+                &find_state,
+                Some(FindBarHit::Next),
+                None,
+                scale,
+                1024.0,
+                pal,
+            );
+            assert!(pm.data().iter().any(|&b| b != 0));
+        }
+        assert_eq!(FindBarHit::step_focus(Some(FindBarHit::Input), true), FindBarHit::Prev);
+        assert_eq!(FindBarHit::step_focus(Some(FindBarHit::Close), true), FindBarHit::Input);
+        assert_eq!(FindBarHit::step_focus(Some(FindBarHit::Input), false), FindBarHit::Close);
+
+        let chips = vec![
+            chrome_menu::BookmarksBarChip {
+                label: "OxiVault".to_string(),
+                url: "about:vault".to_string(),
+                x: 12.0,
+                y: 4.0,
+                w: 78.0,
+                h: 22.0,
+                is_overflow: false,
+            },
+            chrome_menu::BookmarksBarChip {
+                label: "Diğer yer imleri ▾".to_string(),
+                url: chrome_menu::BOOKMARKS_OVERFLOW_SENTINEL.to_string(),
+                x: 96.0,
+                y: 4.0,
+                w: 132.0,
+                h: 22.0,
+                is_overflow: true,
+            },
+        ];
+        let mut bm_pm = Pixmap::new(1024, BOOKMARKS_BAR_HEIGHT as u32).unwrap();
+        chrome_menu::draw_bookmarks_bar_chips_with_focus(
+            &mut bm_pm,
+            1024,
+            0.0,
+            &chips,
+            None,
+            Some(chrome_menu::BOOKMARKS_OVERFLOW_SENTINEL),
+            1.0,
+            &dark,
+        );
+        assert!(bm_pm.data().iter().any(|&b| b != 0));
+        assert!(r.next_x + r.next_w <= r.close_x);
+    }
+
+    #[test]
+    fn phase_51_incognito_tab_titles_redacted_in_main_a11y_builders() {
+        let mut inc = crate::browser::Tab {
+            id: 42,
+            title: "Gizli Banka Hesabı".to_string(),
+            url: "https://private-bank.example".to_string(),
+            history: Vec::new(),
+            history_pos: 0,
+            zoom_percent: DEFAULT_ZOOM_PERCENT,
+            loading: false,
+            incognito: true,
+            pinned: false,
+            group_id: None,
+            audible: false,
+            muted: false,
+            favicon_url: None,
+        };
+        let pub_tab = crate::browser::Tab {
+            id: 43,
+            title: "Açık Sayfa".to_string(),
+            incognito: false,
+            ..inc.clone()
+        };
+        let tabs = [inc.clone(), pub_tab];
+        let layout = horizontal_tab_layout(tabs.len(), 0, 1024.0, 0, true);
+        let h_a11y = build_horizontal_a11y_tabs(&tabs, 0, &layout);
+        assert_eq!(h_a11y[0].title, "Gizli sekme");
+        assert_eq!(h_a11y[1].title, "Açık Sayfa");
+        assert!(a11y_tabs_match_horizontal(&h_a11y, &tabs, 0, &layout));
+
+        let v_a11y = build_vertical_a11y_tabs_ungrouped(&tabs, 0, 220.0, 86.0, 500.0, 0.0);
+        assert_eq!(v_a11y[0].title, "Gizli sekme");
+        assert_eq!(v_a11y[1].title, "Açık Sayfa");
+        assert!(a11y_tabs_match_vertical_ungrouped(&v_a11y, &tabs, 0, 220.0, 86.0, 500.0, 0.0));
+
+        inc.title = "Farklı Gizli Başlık".to_string();
+        assert!(a11y_tabs_match_horizontal(&h_a11y, &[inc, tabs[1].clone()], 0, &layout));
     }
 }
