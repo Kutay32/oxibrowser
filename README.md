@@ -24,6 +24,14 @@ OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünü
 
 ---
 
+## Windows’ta indirme
+
+[GitHub Releases](https://github.com/Kutay32/oxibrowser/releases/latest) sayfasında **Assets** bölümünden **OxiBrowser.exe** dosyasını indirip çift tıklayın. Windows x64 için ayrı bir OxiBrowser kurulumu gerekmez. Eski sürümlerde yalnızca ZIP varsa önce arşivi çıkarın.
+
+- Microsoft Edge WebView2 Runtime gerekir. Eksikse uygulama [Microsoft’un indirme sayfasını](https://developer.microsoft.com/microsoft-edge/webview2/#download-section) açmayı önerir. Evergreen Runtime kurulduktan sonra OxiBrowser’ı yeniden açın.
+- Ayarlar ve profil varsayılan olarak `%LOCALAPPDATA%\OxiBrowser` altında tutulur. Güncellemek için tarayıcıyı kapatıp EXE dosyasını yeni sürümle değiştirin.
+- Lisanslar `about:version` sayfasında bulunur. İndirme bütünlüğünü kontrol etmek için `Get-FileHash .\OxiBrowser.exe -Algorithm SHA256` sonucunu `OxiBrowser.exe.sha256` ile karşılaştırın.
+
 ## ✨ Özellikler
 
 ### 🧭 Gezinme & Arayüz (Chrome Refresh UI)
@@ -215,6 +223,12 @@ node scripts/test_media_controls.mjs
 ```
 
 GitHub Actions, master dalına yapılan gönderilerde ve bu dalı hedefleyen PR'larda Windows, macOS ve Linux testlerini çalıştırır. Ayrı işler Rust 1.89 desteğini, lisansları, sürüm tutarlılığını ve medya denetimlerini sınar.
+
+### Windows x64 yayın dosyası
+
+Windows SDK ve MSVC kurulu x64 geliştirici ortamında `python scripts/package_windows.py` çalıştırın. Betik kilitli bağımlılıklarla derler, Visual C++ çalışma zamanı kitaplıklarını statik bağlar ve simge ile sürüm bilgisini ekler. Çıktılar `target/windows-release/OxiBrowser.exe` ve `OxiBrowser.exe.sha256` dosyalarıdır. Betiği sınamak için `python -m unittest discover -s scripts -p test_package_windows.py` çalıştırın.
+
+**Windows EXE** iş akışı GitHub Release yayımlandığında etiketin Cargo sürümüyle eşleşmesini kontrol eder. Derleme bitince EXE ve özeti ilgili sürüme ekler. Mevcut dosyaların üzerine yazmaz. PR ve elle başlatılan çalıştırmalar yalnızca Actions çıktısı üretir. Yayını GitHub arayüzünden veya `gh release create` ile oluşturun. Paketleme işi bittiğinde iki dosyanın da sürüme eklendiğini doğrulayın.
 
 ### Yerel satır kapsamı
 

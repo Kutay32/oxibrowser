@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "ios", allow(unused_imports))]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 //! OxiBrowser - Rust shell + native WebView web tarayıcısı
 //!
@@ -31,6 +32,39 @@ fn main() {
     println!("OxiBrowser iOS - build with Xcode or cargo-xcode");
 }
 
+#[cfg(windows)]
+fn check_webview2() {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, SW_SHOWNORMAL,
+    };
+
+    if wry::webview_version().is_ok_and(|v| !v.trim().is_empty() && v != "0.0.0.0") {
+        return;
+    }
+    // Only open the fixed Microsoft URL after the user explicitly agrees.
+    unsafe {
+        let choice = MessageBoxW(
+            None,
+            w!("OxiBrowser için Microsoft Edge WebView2 Runtime gerekiyor.\n\nMicrosoft’un indirme sayfası açılsın mı? Evergreen Runtime kurulumundan sonra OxiBrowser’ı yeniden açın."),
+            w!("OxiBrowser · WebView2 bulunamadı"),
+            MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2,
+        );
+        if choice == IDYES {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("https://developer.microsoft.com/microsoft-edge/webview2/#download-section"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    std::process::exit(1);
+}
+
 #[cfg(not(target_os = "ios"))]
 fn main() {
     let startup_origin = std::time::Instant::now();
@@ -41,6 +75,9 @@ fn main() {
         "Rust alt sürüm (MSRV): {}",
         option_env!("CARGO_PKG_RUST_VERSION").unwrap_or("bilinmiyor")
     );
+
+    #[cfg(windows)]
+    check_webview2();
 
     let startup_url = std::env::args()
         .nth(1)
