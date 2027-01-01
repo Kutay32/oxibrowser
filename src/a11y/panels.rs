@@ -1357,6 +1357,12 @@ pub enum MediaA11yTarget {
     PlayPause(MediaPlayerKey),
     Mute(MediaPlayerKey),
     Pip(MediaPlayerKey),
+    SeekBar(MediaPlayerKey),
+    SeekBack10(MediaPlayerKey),
+    SeekForward10(MediaPlayerKey),
+    VolumeBar(MediaPlayerKey),
+    SpeedDown(MediaPlayerKey),
+    SpeedUp(MediaPlayerKey),
 }
 
 fn media_key_hash(key: &MediaPlayerKey) -> u64 {
@@ -1426,27 +1432,174 @@ pub fn build_media_a11y_tree(
     for (pos, row) in snapshot.rows.iter().enumerate() {
         let key_hash = media_key_hash(&row.key);
         let row_id = allocate_popup_dynamic_id(1, key_hash, &mut used);
-        let raw_y = vp.y
-            + pos as f32 * (media_controls::MEDIA_ROW_HEIGHT + media_controls::MEDIA_ROW_GAP)
-            - layout.scroll_offset;
+        let (content_y, _) = media_controls::media_row_bounds_in_content(snapshot, pos);
+        let raw_y = vp.y + content_y - layout.scroll_offset;
         let row_rect = layout
             .rect_of(MediaTarget::Select(pos))
             .map(rect_from_nav)
             .unwrap_or_else(|| zero_height_at_viewport(raw_y, vp));
 
-        // Gizli sekme medyası: başlık ve alan adı genel bildirimlerden/etiketlerden çıkarılır.
+        // Gizli sekme medyası: başlık, sanatçı ve alan adı genel bildirimlerden/etiketlerden çıkarılır.
         let safe_title = if row.is_incognito {
             "Gizli sekme medyası".to_string()
         } else {
             redact_a11y_secret_text(&row.title)
         };
         let safe_desc = if row.is_incognito {
-            row.state_label.clone()
+            let mut parts = vec![row.state_label.clone()];
+            if !snapshot.legacy_controls {
+                if row.is_live {
+                    parts.push("Canlı".to_string());
+                } else if let Some(dur) = row.duration_ms.filter(|&d| d > 0) {
+                    parts.push(media_controls::format_media_time_ms(dur));
+                }
+            }
+            parts.join(" · ")
         } else {
             redact_a11y_secret_text(&row.subtitle)
         };
 
         let mut row_children = Vec::new();
+        if row.show_enhanced_controls(snapshot.legacy_controls) {
+            if row.can_seek_absolute() {
+                if let Some(dur_ms) = row.duration_ms {
+                    let seek_id = allocate_popup_dynamic_id(6, key_hash, &mut used);
+                    let seek_rect = layout
+                        .rect_of(MediaTarget::SeekBar(pos))
+                        .map(rect_from_nav)
+                        .unwrap_or_else(|| zero_height_at_viewport(raw_y, vp));
+                    let cur_ms = row.position_ms.unwrap_or(0).min(dur_ms);
+                    let mut slider = Node::new(Role::Slider);
+                    slider.add_action(Action::Focus);
+                    slider.add_action(Action::Increment);
+                    slider.add_action(Action::Decrement);
+                    slider.add_action(Action::SetValue);
+                    slider.set_label(format!("{safe_title} — Zaman çizelgesi"));
+                    slider.set_value(format!(
+                        "{} / {}",
+                        media_controls::format_media_time_ms(cur_ms),
+                        media_controls::format_media_time_ms(dur_ms)
+                    ));
+                    slider.set_min_numeric_value(0.0);
+                    slider.set_max_numeric_value(dur_ms as f64);
+                    slider.set_numeric_value_step(media_controls::MEDIA_SEEK_STEP_MS as f64);
+                    slider.set_numeric_value(cur_ms as f64);
+                    slider.set_bounds(seek_rect);
+                    actions.insert(seek_id.0, MediaA11yTarget::SeekBar(row.key.clone()));
+                    if focused == Some(MediaTarget::SeekBar(pos)) {
+                        focus_node = Some(seek_id);
+                    }
+                    row_children.push(seek_id);
+                    nodes.push((seek_id, slider));
+                }
+            }
+            if row.can_seek_relative() {
+                let sb_id = allocate_popup_dynamic_id(7, key_hash, &mut used);
+                let sb_rect = layout
+                    .rect_of(MediaTarget::SeekBack10(pos))
+                    .map(rect_from_nav)
+                    .unwrap_or_else(|| zero_height_at_viewport(raw_y, vp));
+                let sb_btn = make_button(
+                    format!("{safe_title} — 10 saniye geri sar"),
+                    sb_rect,
+                    true,
+                    None,
+                );
+                actions.insert(sb_id.0, MediaA11yTarget::SeekBack10(row.key.clone()));
+                if focused == Some(MediaTarget::SeekBack10(pos)) {
+                    focus_node = Some(sb_id);
+                }
+                row_children.push(sb_id);
+                nodes.push((sb_id, sb_btn));
+
+                let sf_id = allocate_popup_dynamic_id(8, key_hash, &mut used);
+                let sf_rect = layout
+                    .rect_of(MediaTarget::SeekForward10(pos))
+                    .map(rect_from_nav)
+                    .unwrap_or_else(|| zero_height_at_viewport(raw_y, vp));
+                let sf_btn = make_button(
+                    format!("{safe_title} — 10 saniye ileri sar"),
+                    sf_rect,
+                    true,
+                    None,
+                );
+                actions.insert(sf_id.0, MediaA11yTarget::SeekForward10(row.key.clone()));
+                if focused == Some(MediaTarget::SeekForward10(pos)) {
+                    focus_node = Some(sf_id);
+                }
+                row_children.push(sf_id);
+                nodes.push((sf_id, sf_btn));
+            }
+            let vol_id = allocate_popup_dynamic_id(9, key_hash, &mut used);
+            let vol_rect = layout
+                .rect_of(MediaTarget::VolumeBar(pos))
+                .map(rect_from_nav)
+                .unwrap_or_else(|| zero_height_at_viewport(raw_y, vp));
+            let displayed_vol = if row.muted { 0 } else { row.volume_pct };
+            let mut vol_slider = Node::new(Role::Slider);
+            vol_slider.add_action(Action::Focus);
+            vol_slider.add_action(Action::Increment);
+            vol_slider.add_action(Action::Decrement);
+            vol_slider.add_action(Action::SetValue);
+            vol_slider.set_label(format!("{safe_title} — Ses düzeyi"));
+            vol_slider.set_value(if row.muted {
+                format!("%{displayed_vol} (Sessiz)")
+            } else {
+                format!("%{displayed_vol}")
+            });
+            vol_slider.set_min_numeric_value(f64::from(media_controls::MEDIA_MIN_VOLUME_PCT));
+            vol_slider.set_max_numeric_value(f64::from(media_controls::MEDIA_MAX_VOLUME_PCT));
+            vol_slider.set_numeric_value_step(f64::from(media_controls::MEDIA_VOLUME_STEP_PCT));
+            vol_slider.set_numeric_value(f64::from(displayed_vol));
+            vol_slider.set_bounds(vol_rect);
+            actions.insert(vol_id.0, MediaA11yTarget::VolumeBar(row.key.clone()));
+            if focused == Some(MediaTarget::VolumeBar(pos)) {
+                focus_node = Some(vol_id);
+            }
+            row_children.push(vol_id);
+            nodes.push((vol_id, vol_slider));
+
+            if row.can_change_rate() {
+                let rate_lbl = media_controls::format_media_rate_tr(row.playback_rate_bps);
+                let sd_id = allocate_popup_dynamic_id(10, key_hash, &mut used);
+                let sd_rect = layout
+                    .rect_of(MediaTarget::SpeedDown(pos))
+                    .map(rect_from_nav)
+                    .unwrap_or_else(|| zero_height_at_viewport(raw_y, vp));
+                let sd_enabled = row.can_speed_down();
+                let sd_btn = make_button(
+                    format!("{safe_title} — Hızı azalt ({rate_lbl})"),
+                    sd_rect,
+                    sd_enabled,
+                    None,
+                );
+                actions.insert(sd_id.0, MediaA11yTarget::SpeedDown(row.key.clone()));
+                if focused == Some(MediaTarget::SpeedDown(pos)) && sd_enabled {
+                    focus_node = Some(sd_id);
+                }
+                row_children.push(sd_id);
+                nodes.push((sd_id, sd_btn));
+
+                let su_id = allocate_popup_dynamic_id(11, key_hash, &mut used);
+                let su_rect = layout
+                    .rect_of(MediaTarget::SpeedUp(pos))
+                    .map(rect_from_nav)
+                    .unwrap_or_else(|| zero_height_at_viewport(raw_y, vp));
+                let su_enabled = row.can_speed_up();
+                let su_btn = make_button(
+                    format!("{safe_title} — Hızı artır ({rate_lbl})"),
+                    su_rect,
+                    su_enabled,
+                    None,
+                );
+                actions.insert(su_id.0, MediaA11yTarget::SpeedUp(row.key.clone()));
+                if focused == Some(MediaTarget::SpeedUp(pos)) && su_enabled {
+                    focus_node = Some(su_id);
+                }
+                row_children.push(su_id);
+                nodes.push((su_id, su_btn));
+            }
+        }
         let ret_id = allocate_popup_dynamic_id(2, key_hash, &mut used);
         let ret_rect = layout
             .rect_of(MediaTarget::Return(pos))
@@ -1541,7 +1694,7 @@ pub fn build_media_a11y_tree(
         row_node.set_size_of_set(snapshot.rows.len());
         row_node.set_bounds(row_rect);
         row_node.set_children(row_children);
-        if focused == Some(MediaTarget::Select(pos)) {
+        if snapshot.rows.len() > 1 && focused == Some(MediaTarget::Select(pos)) {
             focus_node = Some(row_id);
         }
         list_children.push(row_id);
@@ -2198,7 +2351,8 @@ mod tests {
             },
             kind: MediaKind::Video,
             title: "Gizli Video Başlığı".to_string(),
-            subtitle: "secret.example · Video oynuyor".to_string(),
+            artist: "Gizli Sanatçı".to_string(),
+            subtitle: "secret.example · Gizli Sanatçı · Video oynuyor · 02:00".to_string(),
             tab_title: "Gizli Sekme".to_string(),
             state_label: "Video oynuyor".to_string(),
             playing: true,
@@ -2209,6 +2363,15 @@ mod tests {
             is_active_tab: true,
             is_incognito: true,
             is_selected: true,
+            duration_ms: Some(120_000),
+            position_ms: Some(30_000),
+            is_live: false,
+            volume_pct: 80,
+            playback_rate_bps: 100,
+            seekable_ranges: vec![media_controls::SeekableRangeMs {
+                start_ms: 0,
+                end_ms: 120_000,
+            }],
         };
         let r2 = MediaRowSnapshot {
             key: MediaPlayerKey {
@@ -2218,7 +2381,8 @@ mod tests {
             },
             kind: MediaKind::Audio,
             title: "Türkçe Müzik".to_string(),
-            subtitle: "music.example · Duraklatıldı".to_string(),
+            artist: "Anadolu Grup".to_string(),
+            subtitle: "music.example · Anadolu Grup · Duraklatıldı · Canlı".to_string(),
             tab_title: "Müzik".to_string(),
             state_label: "Duraklatıldı".to_string(),
             playing: false,
@@ -2229,6 +2393,12 @@ mod tests {
             is_active_tab: false,
             is_incognito: false,
             is_selected: false,
+            duration_ms: None,
+            position_ms: None,
+            is_live: true,
+            volume_pct: 60,
+            playback_rate_bps: 100,
+            seekable_ranges: Vec::new(),
         };
         let s1 = MediaPanelSnapshot {
             rows: vec![r1.clone(), r2.clone()],
@@ -2236,6 +2406,7 @@ mod tests {
             playing_count: 1,
             pip_count: 0,
             notice: None,
+            legacy_controls: false,
         };
         let s2 = MediaPanelSnapshot {
             rows: vec![r2.clone(), r1.clone()],
@@ -2248,8 +2419,65 @@ mod tests {
 
         for (_, node) in &t1.nodes {
             assert!(!node.label().unwrap_or("").contains("Gizli Video Başlığı"));
+            assert!(!node.label().unwrap_or("").contains("Gizli Sanatçı"));
             assert!(!node.description().unwrap_or("").contains("secret.example"));
+            assert!(!node.description().unwrap_or("").contains("Gizli Sanatçı"));
         }
+        assert!(m1.values().any(|v| *v == MediaA11yTarget::SeekBar(r1.key.clone())));
+        assert!(m1.values().any(|v| *v == MediaA11yTarget::VolumeBar(r1.key.clone())));
+        assert!(m1.values().any(|v| *v == MediaA11yTarget::SpeedDown(r1.key.clone())));
+        assert!(m1.values().any(|v| *v == MediaA11yTarget::SpeedUp(r1.key.clone())));
+
+        let mut legacy = s1.clone();
+        legacy.legacy_controls = true;
+        let (t_legacy, m_legacy) = build_media_a11y_tree(&legacy, 0.0, Some(MediaTarget::PlayPause(0)), 1.0);
+        assert_tree_invariants(&t_legacy, 1.0);
+        assert!(!m_legacy.values().any(|v| matches!(
+            v,
+            MediaA11yTarget::SeekBar(_)
+                | MediaA11yTarget::SeekBack10(_)
+                | MediaA11yTarget::SeekForward10(_)
+                | MediaA11yTarget::VolumeBar(_)
+                | MediaA11yTarget::SpeedDown(_)
+                | MediaA11yTarget::SpeedUp(_)
+        )));
+
+        let mut live_sel = s1.clone();
+        live_sel.rows[0].is_selected = false;
+        live_sel.rows[1].is_selected = true;
+        let (t_live, m_live) = build_media_a11y_tree(&live_sel, 0.0, Some(MediaTarget::VolumeBar(1)), 1.0);
+        assert_tree_invariants(&t_live, 1.0);
+        assert!(!m_live.values().any(|v| matches!(
+            v,
+            MediaA11yTarget::SeekBar(_)
+                | MediaA11yTarget::SeekBack10(_)
+                | MediaA11yTarget::SeekForward10(_)
+                | MediaA11yTarget::SpeedDown(_)
+                | MediaA11yTarget::SpeedUp(_)
+        )));
+        assert!(m_live.values().any(|v| *v == MediaA11yTarget::VolumeBar(r2.key.clone())));
+        // Finding 5: SeekBack10 / SeekForward10 must not advertise Left/Right shortcuts.
+        for (id, target) in &m1 {
+            if matches!(
+                target,
+                MediaA11yTarget::SeekBack10(_) | MediaA11yTarget::SeekForward10(_)
+            ) {
+                let node = &t1.nodes.iter().find(|(nid, _)| nid.0 == *id).unwrap().1;
+                assert_eq!(node.keyboard_shortcut(), None);
+            }
+        }
+        // Finding 4: single-row Select(0) is not focusable; focus falls back to close_id.
+        let single = MediaPanelSnapshot {
+            rows: vec![r1.clone()],
+            tab_count: 1,
+            playing_count: 1,
+            pip_count: 0,
+            notice: None,
+            legacy_controls: false,
+        };
+        let (t_single, _) = build_media_a11y_tree(&single, 0.0, Some(MediaTarget::Select(0)), 1.0);
+        assert_tree_invariants(&t_single, 1.0);
+        assert_eq!(t_single.focus, NodeId(POPUP_CLOSE_ID));
         let play_1 = *m1
             .iter()
             .find(|(_, v)| **v == MediaA11yTarget::PlayPause(r1.key.clone()))

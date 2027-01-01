@@ -22,8 +22,8 @@ use crate::input::{
 };
 use crate::media_controls::{
     self, MediaActionResult, MediaCommand, MediaEventKind, MediaIpcEvent, MediaKind,
-    MediaPanelSnapshot, MediaRegistry, MediaTabMeta, MediaTarget, PendingMediaQueue,
-    MAX_PENDING_MEDIA_RESULTS,
+    MediaPanelSnapshot, MediaPositionCoordinator, MediaPositionEvent, MediaRegistry, MediaTabMeta,
+    MediaTarget, PendingMediaPositionQueue, PendingMediaQueue, MAX_PENDING_MEDIA_RESULTS,
 };
 use crate::navbar::{self, NavControl, QuickAction, ToolbarBtnState, ToolbarLayout, ToolbarPins};
 use crate::omnibox::{self, OmniboxSuggestion};
@@ -93,6 +93,12 @@ fn media_target_to_quick(target: MediaTarget) -> QuickPanelTarget {
         MediaTarget::PlayPause(i) => QuickPanelTarget::MediaPlayPause(i),
         MediaTarget::Mute(i) => QuickPanelTarget::MediaMute(i),
         MediaTarget::Pip(i) => QuickPanelTarget::MediaPip(i),
+        MediaTarget::SeekBar(i) => QuickPanelTarget::MediaSeekBar(i),
+        MediaTarget::SeekBack10(i) => QuickPanelTarget::MediaSeekBack10(i),
+        MediaTarget::SeekForward10(i) => QuickPanelTarget::MediaSeekForward10(i),
+        MediaTarget::VolumeBar(i) => QuickPanelTarget::MediaVolumeBar(i),
+        MediaTarget::SpeedDown(i) => QuickPanelTarget::MediaSpeedDown(i),
+        MediaTarget::SpeedUp(i) => QuickPanelTarget::MediaSpeedUp(i),
     }
 }
 
@@ -104,6 +110,12 @@ fn quick_target_to_media(target: QuickPanelTarget) -> Option<MediaTarget> {
         QuickPanelTarget::MediaPlayPause(i) => Some(MediaTarget::PlayPause(i)),
         QuickPanelTarget::MediaMute(i) => Some(MediaTarget::Mute(i)),
         QuickPanelTarget::MediaPip(i) => Some(MediaTarget::Pip(i)),
+        QuickPanelTarget::MediaSeekBar(i) => Some(MediaTarget::SeekBar(i)),
+        QuickPanelTarget::MediaSeekBack10(i) => Some(MediaTarget::SeekBack10(i)),
+        QuickPanelTarget::MediaSeekForward10(i) => Some(MediaTarget::SeekForward10(i)),
+        QuickPanelTarget::MediaVolumeBar(i) => Some(MediaTarget::VolumeBar(i)),
+        QuickPanelTarget::MediaSpeedDown(i) => Some(MediaTarget::SpeedDown(i)),
+        QuickPanelTarget::MediaSpeedUp(i) => Some(MediaTarget::SpeedUp(i)),
         _ => None,
     }
 }
@@ -938,6 +950,8 @@ impl BrowserUI {
             quick_panel_scroll_y: 0.0,
             quick_panel_closed_at: None,
             quick_panel_a11y: None,
+            quick_panel_a11y_fresh_from_open: false,
+            quick_panel_media_first_frame_presented: false,
             downloads_a11y_actions: HashMap::new(),
             settings_a11y_actions: HashMap::new(),
             media_a11y_actions: HashMap::new(),
@@ -991,7 +1005,14 @@ impl BrowserUI {
             pending_media_audio: Arc::new(Mutex::new(Vec::new())),
             pending_audio_resync: Arc::new(Mutex::new(HashSet::new())),
             media_registry: MediaRegistry::default(),
+            media_position_coordinator: MediaPositionCoordinator::default(),
+            media_legacy_controls: media_controls::media_legacy_controls_requested(),
+            media_position_updates_enabled: media_controls::media_position_updates_requested(
+                media_controls::media_legacy_controls_requested(),
+            ),
             pending_media_events: Arc::new(Mutex::new(PendingMediaQueue::default())),
+            pending_media_positions: Arc::new(Mutex::new(PendingMediaPositionQueue::default())),
+            active_media_pos_filter: Arc::new(Mutex::new(None)),
             pending_media_resets: Arc::new(Mutex::new(HashSet::new())),
             pending_media_results: Arc::new(Mutex::new(Vec::new())),
             last_applied_dark_mode: None,
@@ -1170,6 +1191,8 @@ struct BrowserApp {
     quick_panel_scroll_y: f32,
     quick_panel_closed_at: Option<(QuickPanelKind, Instant)>,
     quick_panel_a11y: Option<PopupA11yHost>,
+    quick_panel_a11y_fresh_from_open: bool,
+    quick_panel_media_first_frame_presented: bool,
     downloads_a11y_actions: HashMap<u64, crate::a11y::DownloadsA11yTarget>,
     settings_a11y_actions: HashMap<u64, QuickPanelTarget>,
     media_a11y_actions: HashMap<u64, crate::a11y::MediaA11yTarget>,
@@ -1224,7 +1247,12 @@ struct BrowserApp {
     pending_media_audio: Arc<Mutex<Vec<(u32, bool, bool)>>>,
     pending_audio_resync: Arc<Mutex<HashSet<u32>>>,
     media_registry: MediaRegistry,
+    media_position_coordinator: MediaPositionCoordinator,
+    media_legacy_controls: bool,
+    media_position_updates_enabled: bool,
     pending_media_events: Arc<Mutex<PendingMediaQueue>>,
+    pending_media_positions: Arc<Mutex<PendingMediaPositionQueue>>,
+    active_media_pos_filter: Arc<Mutex<Option<(u32, u64)>>>,
     pending_media_resets: Arc<Mutex<HashSet<u32>>>,
     pending_media_results: Arc<Mutex<Vec<MediaActionResult>>>,
     last_applied_dark_mode: Option<bool>,
@@ -1576,6 +1604,7 @@ struct BrowserIpcMessage {
     audible: Option<bool>,
     doc_id: Option<String>,
     media_id: Option<String>,
+    sub_id: Option<u64>,
     seq: Option<u64>,
     event: Option<String>,
     media_kind: Option<String>,
@@ -1584,6 +1613,13 @@ struct BrowserIpcMessage {
     pip: Option<bool>,
     pip_supported: Option<bool>,
     title: Option<String>,
+    artist: Option<String>,
+    duration_ms: Option<serde_json::Value>,
+    position_ms: Option<serde_json::Value>,
+    is_live: Option<bool>,
+    volume_pct: Option<serde_json::Value>,
+    playback_rate_bps: Option<serde_json::Value>,
+    seekable: Option<serde_json::Value>,
     ok: Option<bool>,
     reason: Option<String>,
 }
@@ -3755,10 +3791,6 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         }
         self.drain_pending_download_cancels();
         self.drain_downloads_live_updates();
-        if self.quick_panel_needs_open {
-            self.quick_panel_needs_open = false;
-            self.open_quick_panel_popup(event_loop);
-        }
         self.drain_pending_new_tabs();
         self.drain_pending_internal_navs();
         self.drain_pending_https_upgrades();
@@ -3771,6 +3803,10 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         self.drain_pending_favicon_events();
         self.drain_pending_media_audio();
         self.drain_pending_media_state();
+        if self.quick_panel_needs_open {
+            self.quick_panel_needs_open = false;
+            self.open_quick_panel_popup(event_loop);
+        }
         if self.quick_panel_needs_redraw {
             self.quick_panel_needs_redraw = false;
             if let Some(ref w) = self.quick_panel_window {
@@ -3980,6 +4016,18 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
         } else {
             self.download_ui_throttle.borrow().next_wait(now)
         };
+        let media_pos_wait = if self.shutting_down
+            || !media_controls::media_panel_ready_for_position_sub(
+                self.quick_panel_open,
+                self.quick_panel_kind == Some(QuickPanelKind::Media),
+                self.quick_panel_media_first_frame_presented,
+                self.media_position_updates_enabled,
+            )
+        {
+            None
+        } else {
+            self.media_position_coordinator.next_wait(now)
+        };
         match crate::hw_accel::next_wait_deadline(
             now,
             &[
@@ -3990,6 +4038,7 @@ impl ApplicationHandler<AppEvent> for BrowserApp {
                 scheduled_loading_wait,
                 recovery_wait,
                 download_live_wait,
+                media_pos_wait,
             ],
         ) {
             Some(deadline) => {
@@ -6933,6 +6982,9 @@ impl BrowserApp {
             }
         }
         if changed {
+            if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Media) {
+                self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+            }
             self.request_redraw();
         }
     }
@@ -8008,12 +8060,105 @@ impl BrowserApp {
                         self.quick_panel_needs_redraw = true;
                         return;
                     }
-                    Action::Click | Action::Focus => {}
+                    Action::Click | Action::Focus | Action::Increment | Action::Decrement | Action::SetValue => {}
                     _ => return,
                 }
                 let Some(target) = self.media_a11y_actions.get(&id).cloned() else {
                     return;
                 };
+                if matches!(
+                    request.action,
+                    Action::Increment | Action::Decrement | Action::SetValue
+                ) {
+                    if self.media_legacy_controls {
+                        return;
+                    }
+                    match target {
+                        MediaA11yTarget::SeekBar(key) => {
+                            let Some(pos) = self.quick_panel_media.rows.iter().position(|r| {
+                                r.key == key
+                                    && r.show_enhanced_controls(self.media_legacy_controls)
+                                    && r.can_seek_absolute()
+                            }) else {
+                                return;
+                            };
+                            match request.action {
+                                Action::Increment => {
+                                    self.dispatch_media_row_command(
+                                        pos,
+                                        MediaCommand::SeekByMs(media_controls::MEDIA_SEEK_STEP_MS),
+                                    );
+                                }
+                                Action::Decrement => {
+                                    self.dispatch_media_row_command(
+                                        pos,
+                                        MediaCommand::SeekByMs(-media_controls::MEDIA_SEEK_STEP_MS),
+                                    );
+                                }
+                                Action::SetValue => {
+                                    let Some(ActionData::NumericValue(v)) = request.data else {
+                                        return;
+                                    };
+                                    let Some(ms) = media_controls::validate_finite_seek_ms(v) else {
+                                        return;
+                                    };
+                                    let row = &self.quick_panel_media.rows[pos];
+                                    let Some(clamped) = media_controls::clamp_absolute_seek_ms(
+                                        ms,
+                                        &row.seekable_ranges,
+                                        row.duration_ms,
+                                    ) else {
+                                        return;
+                                    };
+                                    self.dispatch_media_row_command(
+                                        pos,
+                                        MediaCommand::SeekToMs(clamped),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        MediaA11yTarget::VolumeBar(key) => {
+                            let Some(pos) = self.quick_panel_media.rows.iter().position(|r| {
+                                r.key == key
+                                    && r.show_enhanced_controls(self.media_legacy_controls)
+                            }) else {
+                                return;
+                            };
+                            match request.action {
+                                Action::Increment => {
+                                    self.execute_quick_panel_action(QuickPanelAction::MediaStepVolume {
+                                        pos,
+                                        up: true,
+                                    });
+                                }
+                                Action::Decrement => {
+                                    self.execute_quick_panel_action(QuickPanelAction::MediaStepVolume {
+                                        pos,
+                                        up: false,
+                                    });
+                                }
+                                Action::SetValue => {
+                                    let Some(ActionData::NumericValue(v)) = request.data else {
+                                        return;
+                                    };
+                                    let Some(pct) = media_controls::validate_finite_volume_pct(v) else {
+                                        return;
+                                    };
+                                    self.execute_quick_panel_action(
+                                        QuickPanelAction::MediaSetVolume {
+                                            pos,
+                                            volume_pct: pct,
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 let resolved = match target {
                     MediaA11yTarget::Close => Some(MediaTarget::Close),
                     MediaA11yTarget::Select(key) => self
@@ -8046,6 +8191,64 @@ impl BrowserApp {
                         .iter()
                         .position(|r| r.key == key && r.pip_supported)
                         .map(MediaTarget::Pip),
+                    MediaA11yTarget::SeekBar(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| {
+                            r.key == key
+                                && r.show_enhanced_controls(self.media_legacy_controls)
+                                && r.can_seek_absolute()
+                        })
+                        .map(MediaTarget::SeekBar),
+                    MediaA11yTarget::SeekBack10(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| {
+                            r.key == key
+                                && r.show_enhanced_controls(self.media_legacy_controls)
+                                && r.can_seek_relative()
+                        })
+                        .map(MediaTarget::SeekBack10),
+                    MediaA11yTarget::SeekForward10(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| {
+                            r.key == key
+                                && r.show_enhanced_controls(self.media_legacy_controls)
+                                && r.can_seek_relative()
+                        })
+                        .map(MediaTarget::SeekForward10),
+                    MediaA11yTarget::VolumeBar(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| {
+                            r.key == key && r.show_enhanced_controls(self.media_legacy_controls)
+                        })
+                        .map(MediaTarget::VolumeBar),
+                    MediaA11yTarget::SpeedDown(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| {
+                            r.key == key
+                                && r.show_enhanced_controls(self.media_legacy_controls)
+                                && r.can_speed_down()
+                        })
+                        .map(MediaTarget::SpeedDown),
+                    MediaA11yTarget::SpeedUp(key) => self
+                        .quick_panel_media
+                        .rows
+                        .iter()
+                        .position(|r| {
+                            r.key == key
+                                && r.show_enhanced_controls(self.media_legacy_controls)
+                                && r.can_speed_up()
+                        })
+                        .map(MediaTarget::SpeedUp),
                 };
                 let Some(media_target) = resolved else {
                     return;
@@ -8058,6 +8261,7 @@ impl BrowserApp {
                         self.quick_panel_scroll_y,
                         media_target,
                     );
+                    self.quick_panel_a11y_fresh_from_open = false;
                     self.quick_panel_needs_redraw = true;
                 } else {
                     self.activate_quick_panel_target(qp_target);
@@ -8921,6 +9125,15 @@ impl BrowserApp {
                 &self.quick_panel_settings,
             ),
         };
+        if kind == QuickPanelKind::Media {
+            if let Some(mt) = self.quick_panel_focused.and_then(quick_target_to_media) {
+                self.quick_panel_scroll_y = media_controls::ensure_media_target_visible(
+                    &self.quick_panel_media,
+                    self.quick_panel_scroll_y,
+                    mt,
+                );
+            }
+        }
         self.quick_panel_needs_open = true;
     }
 
@@ -9000,9 +9213,10 @@ impl BrowserApp {
                 let prev_snap = std::mem::take(&mut self.quick_panel_media);
                 let snap = {
                     let browser = self.lock_browser();
-                    self.media_registry.build_snapshot(
+                    self.media_registry.build_snapshot_with_mode(
                         browser.active_tab_id(),
                         notice,
+                        self.media_legacy_controls,
                         |tab_id| {
                             browser.tab(tab_id).map(|t| MediaTabMeta {
                                 title: t.title.clone(),
@@ -9057,8 +9271,11 @@ impl BrowserApp {
                 }
             }
         }
+        self.quick_panel_a11y_fresh_from_open = false;
         self.resize_quick_panel_window();
-        self.quick_panel_needs_redraw = true;
+        if self.quick_panel_window.is_some() {
+            self.quick_panel_needs_redraw = true;
+        }
     }
 
     fn quick_panel_target_position(
@@ -9172,6 +9389,8 @@ impl BrowserApp {
         let closed_kind = self.quick_panel_kind.take();
         self.quick_panel_open = false;
         self.quick_panel_a11y = None;
+        self.quick_panel_a11y_fresh_from_open = false;
+        self.quick_panel_media_first_frame_presented = false;
         self.downloads_a11y_actions.clear();
         self.settings_a11y_actions.clear();
         self.media_a11y_actions.clear();
@@ -9190,6 +9409,7 @@ impl BrowserApp {
         }
         if was_open {
             if closed_kind == Some(QuickPanelKind::Media) {
+                self.unsubscribe_media_position_all();
                 self.media_registry.purge_paused_non_pip();
             }
             self.sync_nchittest_geometry();
@@ -9327,6 +9547,9 @@ impl BrowserApp {
         self.quick_panel_surface = surface;
         self.quick_panel_pixmap = pixmap;
         self.quick_panel_open = true;
+        self.quick_panel_media_first_frame_presented = false;
+        self.quick_panel_a11y_fresh_from_open = true;
+        self.quick_panel_needs_redraw = false;
         self.quick_panel_cursor_pos = PhysicalPosition::new(-1.0, -1.0);
         self.sync_nchittest_geometry();
         crate::win_focus::focus_parent_window(&popup);
@@ -9343,6 +9566,7 @@ impl BrowserApp {
                 self.modifiers = mods.state();
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.quick_panel_a11y_fresh_from_open = false;
                 self.quick_panel_needs_redraw = true;
             }
             WindowEvent::RedrawRequested => {
@@ -9358,7 +9582,7 @@ impl BrowserApp {
                 let mx = position.x as f32 / scale;
                 let my = position.y as f32 / scale;
                 let layout = self.quick_panel_layout_for_current(kind);
-                let next_hover = layout.hit_test(mx, my);
+                let next_hover = layout.hit_test(mx, my).filter(|&t| layout.can_focus(t));
                 if let Some(ref w) = self.quick_panel_window {
                     w.set_cursor(if next_hover.is_some() {
                         CursorIcon::Pointer
@@ -9371,6 +9595,7 @@ impl BrowserApp {
                     if next_hover.is_some() {
                         self.quick_panel_focused = next_hover;
                     }
+                    self.quick_panel_a11y_fresh_from_open = false;
                     self.quick_panel_needs_redraw = true;
                 }
             }
@@ -9395,6 +9620,7 @@ impl BrowserApp {
                     let next = (layout.scroll_offset - scroll_delta).clamp(0.0, layout.max_scroll);
                     if (next - self.quick_panel_scroll_y).abs() > 0.01 {
                         self.quick_panel_scroll_y = next;
+                        self.quick_panel_a11y_fresh_from_open = false;
                         self.quick_panel_needs_redraw = true;
                     }
                 }
@@ -9412,7 +9638,7 @@ impl BrowserApp {
                 let mx = self.quick_panel_cursor_pos.x as f32 / scale;
                 let my = self.quick_panel_cursor_pos.y as f32 / scale;
                 let layout = self.quick_panel_layout_for_current(kind);
-                self.quick_panel_pressed = layout.hit_test(mx, my);
+                self.quick_panel_pressed = layout.hit_test(mx, my).filter(|&t| layout.can_focus(t));
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
@@ -9428,8 +9654,43 @@ impl BrowserApp {
                 let mx = self.quick_panel_cursor_pos.x as f32 / scale;
                 let my = self.quick_panel_cursor_pos.y as f32 / scale;
                 let layout = self.quick_panel_layout_for_current(kind);
-                if let Some(target) = layout.hit_test(mx, my) {
+                if let Some(target) = layout.hit_test(mx, my).filter(|&t| layout.can_focus(t)) {
                     if pressed == Some(target) {
+                        if kind == QuickPanelKind::Media && !self.media_legacy_controls {
+                            match target {
+                                QuickPanelTarget::MediaSeekBar(pos) => {
+                                    if let (Some(rect), Some(row)) = (
+                                        layout.rect_of(target),
+                                        self.quick_panel_media.rows.get(pos),
+                                    ) {
+                                        if let Some(ms) =
+                                            media_controls::media_seek_x_to_ms(row, rect, mx)
+                                        {
+                                            self.execute_quick_panel_action(
+                                                QuickPanelAction::MediaSeekTo {
+                                                    pos,
+                                                    position_ms: ms,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    return;
+                                }
+                                QuickPanelTarget::MediaVolumeBar(pos) => {
+                                    if let Some(rect) = layout.rect_of(target) {
+                                        let pct = media_controls::media_volume_x_to_pct(rect, mx);
+                                        self.execute_quick_panel_action(
+                                            QuickPanelAction::MediaSetVolume {
+                                                pos,
+                                                volume_pct: pct,
+                                            },
+                                        );
+                                    }
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
                         self.activate_quick_panel_target(target);
                     }
                 }
@@ -9472,16 +9733,40 @@ impl BrowserApp {
                                         );
                                 }
                             }
+                            self.quick_panel_a11y_fresh_from_open = false;
                             self.quick_panel_needs_redraw = true;
                         }
                     }
                     PhysicalKey::Code(
                         KeyCode::ArrowDown | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowLeft,
                     ) => {
+                        let is_horizontal = matches!(
+                            event.physical_key,
+                            PhysicalKey::Code(KeyCode::ArrowLeft | KeyCode::ArrowRight)
+                        );
                         let forward = matches!(
                             event.physical_key,
                             PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::ArrowRight)
                         );
+                        if kind == QuickPanelKind::Media && !self.media_legacy_controls && is_horizontal {
+                            match self.quick_panel_focused {
+                                Some(QuickPanelTarget::MediaSeekBar(pos)) => {
+                                    self.execute_quick_panel_action(if forward {
+                                        QuickPanelAction::MediaSeekForward10(pos)
+                                    } else {
+                                        QuickPanelAction::MediaSeekBack10(pos)
+                                    });
+                                    return;
+                                }
+                                Some(QuickPanelTarget::MediaVolumeBar(pos)) => {
+                                    self.execute_quick_panel_action(
+                                        QuickPanelAction::MediaStepVolume { pos, up: forward },
+                                    );
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
                         let layout = self.quick_panel_layout_for_current(kind);
                         if let Some(next) = layout.step_focus(self.quick_panel_focused, forward) {
                             self.quick_panel_focused = Some(next);
@@ -9501,12 +9786,52 @@ impl BrowserApp {
                                         );
                                 }
                             }
+                            self.quick_panel_a11y_fresh_from_open = false;
                             self.quick_panel_needs_redraw = true;
                         }
                     }
                     PhysicalKey::Code(KeyCode::Home | KeyCode::End) => {
+                        let is_home = event.physical_key == PhysicalKey::Code(KeyCode::Home);
+                        if kind == QuickPanelKind::Media && !self.media_legacy_controls {
+                            match self.quick_panel_focused {
+                                Some(QuickPanelTarget::MediaSeekBar(pos)) => {
+                                    if let Some(row) = self.quick_panel_media.rows.get(pos) {
+                                        if row.can_seek_absolute() {
+                                            let target_ms = if is_home {
+                                                row.seekable_ranges.first().map(|r| r.start_ms)
+                                            } else {
+                                                row.seekable_ranges.last().map(|r| r.end_ms)
+                                            };
+                                            if let Some(ms) = target_ms {
+                                                self.execute_quick_panel_action(
+                                                    QuickPanelAction::MediaSeekTo {
+                                                        pos,
+                                                        position_ms: ms,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                                Some(QuickPanelTarget::MediaVolumeBar(pos)) => {
+                                    self.execute_quick_panel_action(
+                                        QuickPanelAction::MediaSetVolume {
+                                            pos,
+                                            volume_pct: if is_home {
+                                                media_controls::MEDIA_MIN_VOLUME_PCT
+                                            } else {
+                                                media_controls::MEDIA_MAX_VOLUME_PCT
+                                            },
+                                        },
+                                    );
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
                         let layout = self.quick_panel_layout_for_current(kind);
-                        let next = if event.physical_key == PhysicalKey::Code(KeyCode::Home) {
+                        let next = if is_home {
                             layout.step_focus(None, true)
                         } else {
                             layout.step_focus(None, false)
@@ -9529,6 +9854,7 @@ impl BrowserApp {
                                         );
                                 }
                             }
+                            self.quick_panel_a11y_fresh_from_open = false;
                             self.quick_panel_needs_redraw = true;
                         }
                     }
@@ -9678,6 +10004,7 @@ impl BrowserApp {
                 if let Some(row) = self.quick_panel_media.rows.get(pos).cloned() {
                     if self.media_registry.select(row.key) {
                         self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+                        self.sync_media_position_subscription(false);
                     }
                 }
             }
@@ -9737,10 +10064,189 @@ impl BrowserApp {
             QuickPanelAction::MediaPip(pos) => {
                 self.dispatch_media_row_command(pos, MediaCommand::TogglePip);
             }
+            QuickPanelAction::MediaSeekBack10(pos) => {
+                self.dispatch_media_row_command(
+                    pos,
+                    MediaCommand::SeekByMs(-media_controls::MEDIA_SEEK_STEP_MS),
+                );
+            }
+            QuickPanelAction::MediaSeekForward10(pos) => {
+                self.dispatch_media_row_command(
+                    pos,
+                    MediaCommand::SeekByMs(media_controls::MEDIA_SEEK_STEP_MS),
+                );
+            }
+            QuickPanelAction::MediaSeekTo { pos, position_ms } => {
+                self.dispatch_media_row_command(pos, MediaCommand::SeekToMs(position_ms));
+            }
+            QuickPanelAction::MediaSetVolume { pos, volume_pct } => {
+                let Some(row) = self.quick_panel_media.rows.get(pos).cloned() else {
+                    self.refresh_quick_panel_snapshot(
+                        QuickPanelKind::Media,
+                        Some("Oynatıcı listesi güncellendi".to_string()),
+                    );
+                    return;
+                };
+                let clamped = volume_pct.min(media_controls::MEDIA_MAX_VOLUME_PCT);
+                if clamped > 0 && row.tab_muted {
+                    self.set_tab_muted(row.key.tab_id, false);
+                }
+                self.dispatch_media_row_command(pos, MediaCommand::SetVolumePct(clamped));
+            }
+            QuickPanelAction::MediaStepVolume { pos, up } => {
+                let Some(row) = self.quick_panel_media.rows.get(pos).cloned() else {
+                    self.refresh_quick_panel_snapshot(
+                        QuickPanelKind::Media,
+                        Some("Oynatıcı listesi güncellendi".to_string()),
+                    );
+                    return;
+                };
+                let base = if row.muted { 0 } else { row.volume_pct };
+                let next = if up {
+                    base.saturating_add(media_controls::MEDIA_VOLUME_STEP_PCT)
+                        .min(media_controls::MEDIA_MAX_VOLUME_PCT)
+                } else {
+                    base.saturating_sub(media_controls::MEDIA_VOLUME_STEP_PCT)
+                };
+                if next > 0 && row.tab_muted {
+                    self.set_tab_muted(row.key.tab_id, false);
+                }
+                self.dispatch_media_row_command(pos, MediaCommand::SetVolumePct(next));
+            }
+            QuickPanelAction::MediaSpeedDown(pos) => {
+                let Some(row) = self.quick_panel_media.rows.get(pos).cloned() else {
+                    return;
+                };
+                if let Some(next_bps) =
+                    media_controls::step_playback_rate_bps(row.playback_rate_bps, false)
+                {
+                    self.dispatch_media_row_command(
+                        pos,
+                        MediaCommand::SetPlaybackRateBps(next_bps),
+                    );
+                }
+            }
+            QuickPanelAction::MediaSpeedUp(pos) => {
+                let Some(row) = self.quick_panel_media.rows.get(pos).cloned() else {
+                    return;
+                };
+                if let Some(next_bps) =
+                    media_controls::step_playback_rate_bps(row.playback_rate_bps, true)
+                {
+                    self.dispatch_media_row_command(
+                        pos,
+                        MediaCommand::SetPlaybackRateBps(next_bps),
+                    );
+                }
+            }
         }
     }
 
-    fn dispatch_media_row_command(&mut self, pos: usize, command: MediaCommand) {
+    fn sync_active_media_pos_filter(&self) {
+        if let Ok(mut filter) = self.active_media_pos_filter.lock() {
+            *filter = self.media_position_coordinator.active_filter();
+        }
+    }
+
+    fn sync_media_position_subscription(&mut self, reconnect: bool) {
+        let panel_ready = media_controls::media_panel_ready_for_position_sub(
+            self.quick_panel_open,
+            self.quick_panel_kind == Some(QuickPanelKind::Media),
+            self.quick_panel_media_first_frame_presented,
+            self.media_position_updates_enabled,
+        );
+        let selected = panel_ready
+            .then(|| self.media_registry.selected_key().cloned())
+            .flatten();
+        let ops = self.media_position_coordinator.sync(
+            panel_ready,
+            self.media_position_updates_enabled,
+            selected,
+            reconnect,
+            Instant::now(),
+        );
+        self.sync_active_media_pos_filter();
+        if let Some((old_key, old_sub_id)) = ops.unsubscribe {
+            if let Ok(mut q) = self.pending_media_positions.lock() {
+                q.clear_tab(old_key.tab_id);
+            }
+            if let Some(webview) = self.webviews.get(&old_key.tab_id) {
+                if let Some(script) = media_controls::build_media_position_unsub_script(
+                    &old_key.doc_id,
+                    &old_key.media_id,
+                    old_sub_id,
+                ) {
+                    let _ = webview.evaluate_script(&script);
+                }
+            }
+        }
+        if let Some((key, sub_id, ttl_ms)) = ops.subscribe {
+            if let Some(webview) = self.webviews.get(&key.tab_id) {
+                if let Some(script) = media_controls::build_media_position_sub_script(
+                    &key.doc_id,
+                    &key.media_id,
+                    sub_id,
+                    ttl_ms,
+                ) {
+                    let _ = webview.evaluate_script(&script);
+                }
+            }
+        }
+    }
+
+    fn unsubscribe_media_position_all(&mut self) {
+        if let Ok(mut q) = self.pending_media_positions.lock() {
+            q.clear_all();
+        }
+        let old = self.media_position_coordinator.take_all();
+        self.sync_active_media_pos_filter();
+        if let Some((old_key, old_sub_id)) = old {
+            if let Some(webview) = self.webviews.get(&old_key.tab_id) {
+                if let Some(script) = media_controls::build_media_position_unsub_script(
+                    &old_key.doc_id,
+                    &old_key.media_id,
+                    old_sub_id,
+                ) {
+                    let _ = webview.evaluate_script(&script);
+                }
+            }
+        }
+    }
+
+    fn unsubscribe_media_position_for_tab(&mut self, tab_id: u32) {
+        if let Ok(mut q) = self.pending_media_positions.lock() {
+            q.clear_tab(tab_id);
+        }
+        let old = self.media_position_coordinator.clear_for_tab(tab_id);
+        self.sync_active_media_pos_filter();
+        if let Some((old_key, old_sub_id)) = old {
+            if let Some(webview) = self.webviews.get(&old_key.tab_id) {
+                if let Some(script) = media_controls::build_media_position_unsub_script(
+                    &old_key.doc_id,
+                    &old_key.media_id,
+                    old_sub_id,
+                ) {
+                    let _ = webview.evaluate_script(&script);
+                }
+            }
+        }
+    }
+
+    fn dispatch_media_row_command(&mut self, pos: usize, mut command: MediaCommand) {
+        if !command.is_valid() {
+            self.refresh_quick_panel_snapshot(
+                QuickPanelKind::Media,
+                Some("Medya işlemi tamamlanamadı".to_string()),
+            );
+            return;
+        }
+        if !command.is_phase48_basic() && self.media_legacy_controls {
+            self.refresh_quick_panel_snapshot(
+                QuickPanelKind::Media,
+                Some("Bu denetim temel modda devre dışı".to_string()),
+            );
+            return;
+        }
         let Some(row) = self.quick_panel_media.rows.get(pos).cloned() else {
             self.refresh_quick_panel_snapshot(
                 QuickPanelKind::Media,
@@ -9758,6 +10264,52 @@ impl BrowserApp {
             );
             return;
         }
+        match command {
+            MediaCommand::SeekByMs(_) if !row.can_seek_relative() => {
+                self.refresh_quick_panel_snapshot(
+                    QuickPanelKind::Media,
+                    Some(media_controls::media_action_failure_message_tr(
+                        command.wire_name(),
+                        "unsupported",
+                    )),
+                );
+                return;
+            }
+            MediaCommand::SeekToMs(ms) => {
+                let Some(clamped) = row
+                    .can_seek_absolute()
+                    .then(|| {
+                        media_controls::clamp_absolute_seek_ms(
+                            ms,
+                            &row.seekable_ranges,
+                            row.duration_ms,
+                        )
+                    })
+                    .flatten()
+                else {
+                    self.refresh_quick_panel_snapshot(
+                        QuickPanelKind::Media,
+                        Some(media_controls::media_action_failure_message_tr(
+                            command.wire_name(),
+                            "unsupported",
+                        )),
+                    );
+                    return;
+                };
+                command = MediaCommand::SeekToMs(clamped);
+            }
+            MediaCommand::SetPlaybackRateBps(_) if !row.can_change_rate() => {
+                self.refresh_quick_panel_snapshot(
+                    QuickPanelKind::Media,
+                    Some(media_controls::media_action_failure_message_tr(
+                        command.wire_name(),
+                        "unsupported",
+                    )),
+                );
+                return;
+            }
+            _ => {}
+        }
         let tab_is_http = {
             let browser = self.lock_browser();
             browser.tab(row.key.tab_id).is_some_and(|t| {
@@ -9774,6 +10326,7 @@ impl BrowserApp {
                     "not-found",
                 )),
             );
+            self.sync_media_position_subscription(false);
             self.request_redraw();
             return;
         }
@@ -9783,6 +10336,7 @@ impl BrowserApp {
                 QuickPanelKind::Media,
                 Some("Kaynak sekme uyku modunda; önce sekmeye dönün".to_string()),
             );
+            self.sync_media_position_subscription(false);
             self.request_redraw();
             return;
         };
@@ -9813,6 +10367,7 @@ impl BrowserApp {
             && self.quick_panel_kind == Some(QuickPanelKind::Media)
         {
             self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+            self.sync_media_position_subscription(false);
         }
     }
 
@@ -9871,6 +10426,7 @@ impl BrowserApp {
                 &mut self.quick_panel_row_pixmap,
             ),
         }
+        let mut presented = false;
         if let Some(ref mut surface) = self.quick_panel_surface {
             // The pixmap can already match the popup on the first frame, even
             // though the newly created softbuffer surface has no size yet.
@@ -9881,10 +10437,21 @@ impl BrowserApp {
                 let stride = buffer.width().get() as usize;
                 let rows = buffer.height().get().min(height) as usize;
                 blit_pixmap_rows_to_xrgb(pixmap, &mut buffer, stride, rows);
-                let _ = buffer.present();
+                if buffer.present().is_ok() {
+                    presented = true;
+                }
             }
         }
-        self.sync_quick_panel_a11y(kind, scale as f64);
+        if !std::mem::take(&mut self.quick_panel_a11y_fresh_from_open) {
+            self.sync_quick_panel_a11y(kind, scale as f64);
+        }
+        if presented
+            && kind == QuickPanelKind::Media
+            && !self.quick_panel_media_first_frame_presented
+        {
+            self.quick_panel_media_first_frame_presented = true;
+            self.sync_media_position_subscription(false);
+        }
     }
 
     fn drain_pending_favicon_events(&mut self) {
@@ -10054,15 +10621,20 @@ impl BrowserApp {
         if let Ok(mut q) = self.pending_media_events.lock() {
             q.clear_tab(tab_id);
         }
+        if let Ok(mut q) = self.pending_media_positions.lock() {
+            q.clear_tab(tab_id);
+        }
         if let Ok(mut q) = self.pending_media_resets.lock() {
             q.remove(&tab_id);
         }
         if let Ok(mut q) = self.pending_media_results.lock() {
             q.retain(|r| r.tab_id != tab_id);
         }
+        self.unsubscribe_media_position_for_tab(tab_id);
         if self.media_registry.reset_tab(tab_id) {
             if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Media) {
                 self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+                self.sync_media_position_subscription(false);
             }
             self.request_redraw();
         }
@@ -10072,15 +10644,20 @@ impl BrowserApp {
         if let Ok(mut q) = self.pending_media_events.lock() {
             q.clear_tab(tab_id);
         }
+        if let Ok(mut q) = self.pending_media_positions.lock() {
+            q.clear_tab(tab_id);
+        }
         if let Ok(mut q) = self.pending_media_resets.lock() {
             q.remove(&tab_id);
         }
         if let Ok(mut q) = self.pending_media_results.lock() {
             q.retain(|r| r.tab_id != tab_id);
         }
+        self.unsubscribe_media_position_for_tab(tab_id);
         if self.media_registry.clear_tab(tab_id) {
             if self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Media) {
                 self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+                self.sync_media_position_subscription(false);
             }
             self.request_redraw();
         }
@@ -10095,33 +10672,63 @@ impl BrowserApp {
             Ok(mut q) => q.drain(),
             Err(_) => Vec::new(),
         };
+        let positions: Vec<MediaPositionEvent> = match self.pending_media_positions.lock() {
+            Ok(mut q) => q.drain(),
+            Err(_) => Vec::new(),
+        };
         let results: Vec<MediaActionResult> = match self.pending_media_results.lock() {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => Vec::new(),
         };
-        if resets.is_empty() && events.is_empty() && results.is_empty() {
+        let retain_paused = media_controls::should_retain_paused_media(
+            self.quick_panel_open,
+            self.quick_panel_needs_open,
+            self.quick_panel_kind == Some(QuickPanelKind::Media),
+        );
+        let ready_for_pos = media_controls::media_panel_ready_for_position_sub(
+            self.quick_panel_open,
+            self.quick_panel_kind == Some(QuickPanelKind::Media),
+            self.quick_panel_media_first_frame_presented,
+            self.media_position_updates_enabled,
+        );
+        if resets.is_empty() && events.is_empty() && positions.is_empty() && results.is_empty() {
+            if ready_for_pos {
+                self.sync_media_position_subscription(false);
+            }
             return;
         }
 
         let mut changed = false;
+        let mut pos_changed = false;
+        let mut saw_state_for_open = false;
         let mut touched_tabs: HashSet<u32> = HashSet::new();
         for tab_id in resets {
+            self.unsubscribe_media_position_for_tab(tab_id);
             if self.media_registry.reset_tab(tab_id) {
                 changed = true;
             }
             touched_tabs.insert(tab_id);
         }
 
-        let retain_paused =
-            self.quick_panel_open && self.quick_panel_kind == Some(QuickPanelKind::Media);
         let now = Instant::now();
         for event in events {
             if !self.webviews.contains_key(&event.tab_id) {
                 continue;
             }
             let tab_id = event.tab_id;
+            let is_update = event.event == MediaEventKind::Update;
+            let ev_tab = event.tab_id;
+            let ev_doc = event.doc_id.clone();
+            let ev_media = event.media_id.clone();
             if self.media_registry.apply_event(event, retain_paused, now) {
                 changed = true;
+            }
+            if retain_paused && is_update {
+                if self.media_registry.selected_key().is_some_and(|sel| {
+                    sel.tab_id == ev_tab && sel.doc_id == ev_doc && sel.media_id == ev_media
+                }) {
+                    saw_state_for_open = true;
+                }
             }
             touched_tabs.insert(tab_id);
         }
@@ -10129,21 +10736,48 @@ impl BrowserApp {
         let mut notice: Option<String> = None;
         for res in results {
             if !res.ok {
+                let key = media_controls::MediaPlayerKey {
+                    tab_id: res.tab_id,
+                    doc_id: res.doc_id,
+                    media_id: res.media_id,
+                };
+                let retired = self.media_registry.is_doc_retired(key.tab_id, &key.doc_id);
+                let existed = self.media_registry.contains_key(&key);
                 if res.reason == "not-found" {
-                    let key = media_controls::MediaPlayerKey {
-                        tab_id: res.tab_id,
-                        doc_id: res.doc_id,
-                        media_id: res.media_id,
-                    };
-                    if self.media_registry.remove_player(&key) {
+                    let removed = self.media_registry.remove_player(&key);
+                    if removed {
                         changed = true;
+                        touched_tabs.insert(key.tab_id);
                     }
-                    touched_tabs.insert(res.tab_id);
+                    if removed || (!retired && existed) {
+                        notice = Some(media_controls::media_action_failure_message_tr(
+                            &res.action,
+                            &res.reason,
+                        ));
+                    }
+                } else if !retired && existed {
+                    notice = Some(media_controls::media_action_failure_message_tr(
+                        &res.action,
+                        &res.reason,
+                    ));
                 }
-                notice = Some(media_controls::media_action_failure_message_tr(
-                    &res.action,
-                    &res.reason,
-                ));
+            }
+        }
+
+        if retain_paused {
+            self.sync_media_position_subscription(saw_state_for_open);
+            if self.media_position_updates_enabled && !self.media_legacy_controls {
+                for pos_ev in positions {
+                    if !self.webviews.contains_key(&pos_ev.tab_id) {
+                        continue;
+                    }
+                    if !self.media_position_coordinator.accept_position(&pos_ev, now) {
+                        continue;
+                    }
+                    if self.media_registry.apply_position_update(pos_ev) {
+                        pos_changed = true;
+                    }
+                }
             }
         }
 
@@ -10167,7 +10801,7 @@ impl BrowserApp {
                 self.lock_browser().status_message = msg.clone();
             }
         }
-        if retain_paused && (changed || notice.is_some()) {
+        if retain_paused && (changed || pos_changed || notice.is_some()) {
             self.refresh_quick_panel_snapshot(QuickPanelKind::Media, notice);
         }
         if changed {
@@ -11720,13 +12354,31 @@ impl BrowserApp {
             if let Ok(mut q) = self.pending_media_events.lock() {
                 q.clear_tabs(&slept_ids);
             }
+            if let Ok(mut q) = self.pending_media_positions.lock() {
+                q.clear_tabs(&slept_ids);
+            }
             if let Ok(mut q) = self.pending_media_resets.lock() {
                 q.retain(|id| !slept_ids.contains(id));
             }
             if let Ok(mut q) = self.pending_media_results.lock() {
                 q.retain(|r| !slept_ids.contains(&r.tab_id));
             }
-            self.media_registry.clear_tabs(&slept_ids);
+            let _ = self.media_position_coordinator.clear_for_tabs(&slept_ids);
+            self.sync_active_media_pos_filter();
+            let media_cleared = self.media_registry.clear_tabs(&slept_ids);
+            if media_cleared
+                && self.quick_panel_open
+                && self.quick_panel_kind == Some(QuickPanelKind::Media)
+            {
+                self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+                self.sync_media_position_subscription(false);
+                if self.quick_panel_needs_redraw {
+                    self.quick_panel_needs_redraw = false;
+                    if let Some(ref w) = self.quick_panel_window {
+                        w.request_redraw();
+                    }
+                }
+            }
         }
 
         let live_count = self.webviews.len();
@@ -11799,17 +12451,23 @@ impl BrowserApp {
         if let Ok(mut q) = self.pending_media_events.lock() {
             q.clear_tabs(&affected_set);
         }
+        if let Ok(mut q) = self.pending_media_positions.lock() {
+            q.clear_tabs(&affected_set);
+        }
         if let Ok(mut q) = self.pending_media_resets.lock() {
             q.retain(|id| !affected_set.contains(id));
         }
         if let Ok(mut q) = self.pending_media_results.lock() {
             q.retain(|r| !affected_set.contains(&r.tab_id));
         }
+        let _ = self.media_position_coordinator.clear_for_tabs(&affected_set);
+        self.sync_active_media_pos_filter();
         if self.media_registry.clear_tabs(&affected_set)
             && self.quick_panel_open
             && self.quick_panel_kind == Some(QuickPanelKind::Media)
         {
             self.refresh_quick_panel_snapshot(QuickPanelKind::Media, None);
+            self.sync_media_position_subscription(false);
         }
         #[cfg(windows)]
         if should_reset_extension_ui_after_exit(
@@ -11917,11 +12575,13 @@ impl BrowserApp {
         let upgrades_for_nav = self.pending_https_upgrades.clone();
         let media_audio_for_nav = self.pending_media_audio.clone();
         let media_events_for_nav = self.pending_media_events.clone();
+        let media_positions_for_nav = self.pending_media_positions.clone();
         let media_resets_for_nav = self.pending_media_resets.clone();
         let browser_for_title = self.ui.clone();
         let browser_for_load = self.ui.clone();
         let media_audio_for_load = self.pending_media_audio.clone();
         let media_events_for_load = self.pending_media_events.clone();
+        let media_positions_for_load = self.pending_media_positions.clone();
         let media_resets_for_load = self.pending_media_resets.clone();
         let audio_resync_for_load = self.pending_audio_resync.clone();
         let cookie_sweeps_for_load = self.pending_cookie_sweeps.clone();
@@ -11947,6 +12607,8 @@ impl BrowserApp {
         let favicon_reqs_for_ipc = self.pending_favicon_requests.clone();
         let media_audio_for_ipc = self.pending_media_audio.clone();
         let media_events_for_ipc = self.pending_media_events.clone();
+        let media_positions_for_ipc = self.pending_media_positions.clone();
+        let media_pos_filter_for_ipc = self.active_media_pos_filter.clone();
         let media_results_for_ipc = self.pending_media_results.clone();
 
         let init_script = build_tab_init_script(adblock_enabled, cookie_policy);
@@ -12230,6 +12892,20 @@ impl BrowserApp {
                                     let media_id = message.media_id.unwrap_or_default();
                                     let kind = MediaKind::from_wire(message.media_kind.as_deref())
                                         .unwrap_or(MediaKind::Video);
+                                    let is_live = message.is_live.unwrap_or(false);
+                                    let duration_ms = if is_live {
+                                        None
+                                    } else {
+                                        media_controls::parse_wire_u64_ms(
+                                            message.duration_ms.as_ref(),
+                                            media_controls::MEDIA_MAX_DURATION_MS,
+                                        )
+                                    };
+                                    let seekable_ranges =
+                                        media_controls::parse_wire_seekable_ranges(
+                                            message.seekable.as_ref(),
+                                            duration_ms,
+                                        );
                                     let ev = MediaIpcEvent {
                                         tab_id,
                                         doc_id,
@@ -12245,9 +12921,86 @@ impl BrowserApp {
                                             message.title.as_deref(),
                                             media_controls::MAX_TITLE_CHARS,
                                         ),
+                                        artist: media_controls::sanitize_media_text(
+                                            message.artist.as_deref(),
+                                            media_controls::MAX_ARTIST_CHARS,
+                                        ),
+                                        duration_ms,
+                                        is_live,
+                                        volume_pct: media_controls::parse_wire_volume_pct(
+                                            message.volume_pct.as_ref(),
+                                        ),
+                                        playback_rate_bps: media_controls::parse_wire_rate_bps(
+                                            message.playback_rate_bps.as_ref(),
+                                        ),
+                                        seekable_ranges,
                                     };
                                     if let Ok(mut q) = media_events_for_ipc.lock() {
                                         q.push(ev);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "media-position" => {
+                        let authorized = browser_for_ipc
+                            .lock()
+                            .ok()
+                            .and_then(|b| b.tab(tab_id).map(|t| same_http_origin(&source_url, &t.url)))
+                            .unwrap_or(false);
+                        if authorized {
+                            if let (Some(doc_id), Some(media_id), Some(sub_id), Some(seq)) = (
+                                message.doc_id,
+                                message.media_id,
+                                message.sub_id,
+                                message.seq,
+                            ) {
+                                if media_controls::is_valid_media_token(&doc_id)
+                                    && media_controls::is_valid_media_token(&media_id)
+                                    && sub_id > 0
+                                    && seq > 0
+                                {
+                                    let filter_ok = media_pos_filter_for_ipc
+                                        .lock()
+                                        .ok()
+                                        .is_some_and(|f| {
+                                            media_controls::should_accept_media_position_filter(
+                                                *f, tab_id, sub_id,
+                                            )
+                                        });
+                                    if !filter_ok {
+                                        return;
+                                    }
+                                    let is_live = message.is_live.unwrap_or(false);
+                                    let duration_ms = if is_live {
+                                        None
+                                    } else {
+                                        media_controls::parse_wire_u64_ms(
+                                            message.duration_ms.as_ref(),
+                                            media_controls::MEDIA_MAX_DURATION_MS,
+                                        )
+                                    };
+                                    let position_ms = media_controls::parse_wire_u64_ms(
+                                        message.position_ms.as_ref(),
+                                        media_controls::MEDIA_MAX_POSITION_MS,
+                                    );
+                                    let seekable_ranges =
+                                        media_controls::parse_wire_seekable_ranges(
+                                            message.seekable.as_ref(),
+                                            duration_ms,
+                                        );
+                                    if let Ok(mut q) = media_positions_for_ipc.lock() {
+                                        q.push(MediaPositionEvent {
+                                            tab_id,
+                                            doc_id,
+                                            media_id,
+                                            sub_id,
+                                            seq,
+                                            position_ms,
+                                            duration_ms,
+                                            is_live,
+                                            seekable_ranges,
+                                        });
                                     }
                                 }
                             }
@@ -12269,10 +13022,7 @@ impl BrowserApp {
                                 if media_controls::is_valid_media_token(&doc_id)
                                     && (media_id.is_empty()
                                         || media_controls::is_valid_media_token(&media_id))
-                                    && matches!(
-                                        action.as_str(),
-                                        "toggle-play" | "mute" | "unmute" | "toggle-pip"
-                                    )
+                                    && media_controls::is_allowed_media_action_name(action.as_str())
                                 {
                                     let reason = media_controls::sanitize_media_text(
                                         message.reason.as_deref(),
@@ -12347,6 +13097,9 @@ impl BrowserApp {
                     if let Ok(mut q) = media_events_for_nav.lock() {
                         q.clear_tab(tab_id);
                     }
+                    if let Ok(mut q) = media_positions_for_nav.lock() {
+                        q.clear_tab(tab_id);
+                    }
                     if let Ok(mut q) = media_resets_for_nav.lock() {
                         q.insert(tab_id);
                     }
@@ -12402,6 +13155,9 @@ impl BrowserApp {
                 }
                 if reset_media {
                     if let Ok(mut q) = media_events_for_load.lock() {
+                        q.clear_tab(tab_id);
+                    }
+                    if let Ok(mut q) = media_positions_for_load.lock() {
                         q.clear_tab(tab_id);
                     }
                     if let Ok(mut q) = media_resets_for_load.lock() {
@@ -12916,6 +13672,9 @@ impl BrowserApp {
         }
         if let Some(next_vertical) = vertical_tabs_changed {
             self.sync_vertical_tabs_layout(next_vertical);
+        }
+        if matches!(target, NavigationTarget::Html { .. }) {
+            self.reset_media_for_tab(tab_id);
         }
         if let Some(webview) = self.webviews.get(&tab_id) {
             apply_navigation_target(webview, target);
@@ -13508,6 +14267,9 @@ impl BrowserApp {
             }
         };
         if let Some((Some(tab_id), target)) = target_opt {
+            if matches!(target, NavigationTarget::Html { .. }) {
+                self.reset_media_for_tab(tab_id);
+            }
             if let Some(webview) = self.webviews.get(&tab_id) {
                 apply_navigation_target(webview, target);
             }
@@ -13537,6 +14299,9 @@ impl BrowserApp {
             }
         };
         if let Some((Some(tab_id), target)) = target_opt {
+            if matches!(target, NavigationTarget::Html { .. }) {
+                self.reset_media_for_tab(tab_id);
+            }
             if let Some(webview) = self.webviews.get(&tab_id) {
                 apply_navigation_target(webview, target);
             }
@@ -20934,6 +21699,15 @@ mod tests {
                 pip_active: true,
                 pip_supported: true,
                 title: "1080p60 Örnek Belgesel".to_string(),
+                artist: "Oxi Studio".to_string(),
+                duration_ms: Some(180_000),
+                is_live: false,
+                volume_pct: Some(85),
+                playback_rate_bps: Some(100),
+                seekable_ranges: vec![media_controls::SeekableRangeMs {
+                    start_ms: 0,
+                    end_ms: 180_000,
+                }],
             },
             true,
             now,
@@ -20951,6 +21725,15 @@ mod tests {
                 pip_active: false,
                 pip_supported: true,
                 title: "Sessiz Arka Plan Klibi".to_string(),
+                artist: String::new(),
+                duration_ms: Some(60_000),
+                is_live: false,
+                volume_pct: Some(0),
+                playback_rate_bps: Some(125),
+                seekable_ranges: vec![media_controls::SeekableRangeMs {
+                    start_ms: 0,
+                    end_ms: 60_000,
+                }],
             },
             true,
             now,
@@ -20968,6 +21751,12 @@ mod tests {
                 pip_active: false,
                 pip_supported: false,
                 title: "Canlı Podcast Yayını".to_string(),
+                artist: "Radyo Oxi".to_string(),
+                duration_ms: None,
+                is_live: true,
+                volume_pct: Some(70),
+                playback_rate_bps: Some(100),
+                seekable_ranges: Vec::new(),
             },
             true,
             now,

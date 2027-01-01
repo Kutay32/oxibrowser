@@ -266,6 +266,22 @@ pub enum QuickPanelAction {
     MediaPlayPause(usize),
     MediaMute(usize),
     MediaPip(usize),
+    MediaSeekBack10(usize),
+    MediaSeekForward10(usize),
+    MediaSeekTo {
+        pos: usize,
+        position_ms: u64,
+    },
+    MediaSetVolume {
+        pos: usize,
+        volume_pct: u8,
+    },
+    MediaStepVolume {
+        pos: usize,
+        up: bool,
+    },
+    MediaSpeedDown(usize),
+    MediaSpeedUp(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -288,6 +304,12 @@ pub enum QuickPanelTarget {
     MediaPlayPause(usize),
     MediaMute(usize),
     MediaPip(usize),
+    MediaSeekBar(usize),
+    MediaSeekBack10(usize),
+    MediaSeekForward10(usize),
+    MediaVolumeBar(usize),
+    MediaSpeedDown(usize),
+    MediaSpeedUp(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1174,6 +1196,11 @@ pub fn resolve_target_action(
         QuickPanelTarget::MediaPlayPause(i) => Some(QuickPanelAction::MediaPlayPause(i)),
         QuickPanelTarget::MediaMute(i) => Some(QuickPanelAction::MediaMute(i)),
         QuickPanelTarget::MediaPip(i) => Some(QuickPanelAction::MediaPip(i)),
+        QuickPanelTarget::MediaSeekBar(_) | QuickPanelTarget::MediaVolumeBar(_) => None,
+        QuickPanelTarget::MediaSeekBack10(i) => Some(QuickPanelAction::MediaSeekBack10(i)),
+        QuickPanelTarget::MediaSeekForward10(i) => Some(QuickPanelAction::MediaSeekForward10(i)),
+        QuickPanelTarget::MediaSpeedDown(i) => Some(QuickPanelAction::MediaSpeedDown(i)),
+        QuickPanelTarget::MediaSpeedUp(i) => Some(QuickPanelAction::MediaSpeedUp(i)),
     }
 }
 
