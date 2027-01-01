@@ -74,11 +74,17 @@ pub struct CommandItem {
 /// Komut paletinin mantıksal piksel yüksekliğini hesaplar.
 /// Liste en fazla `PALETTE_MAX_ITEMS` satırla sınırlandırılır.
 pub fn palette_height(item_count: usize) -> f32 {
-    let visible = item_count.min(PALETTE_MAX_ITEMS);
-    if visible == 0 {
-        PALETTE_INPUT_HEIGHT
+    // Son eşleşme kaybolduğunda aynı satırda arama ipucunu göster.
+    let rows = item_count.clamp(1, PALETTE_MAX_ITEMS);
+    PALETTE_INPUT_HEIGHT + PALETTE_DIVIDER + 2.0 * PALETTE_PAD + rows as f32 * PALETTE_ROW_HEIGHT
+}
+
+pub fn palette_empty_message(query: &str) -> (&'static str, &'static str) {
+    let mut lowered = String::new();
+    if parse_query_mode(query.trim(), &mut lowered).0 {
+        ("Eşleşen sekme yok", "Sekme başlığı, site adresi veya grup adıyla arayın.")
     } else {
-        PALETTE_INPUT_HEIGHT + PALETTE_DIVIDER + PALETTE_PAD + (visible as f32) * PALETTE_ROW_HEIGHT + PALETTE_PAD
+        ("Sonuç bulunamadı", "Daha kısa bir ifade deneyin veya sekme aramak için @sekme yazın.")
     }
 }
 
@@ -2252,10 +2258,6 @@ pub fn draw_command_palette_with_scroll(
         );
     }
 
-    if visible == 0 {
-        return;
-    }
-
     // Ayırıcı çizgi
     fill_rounded_rect(
         pixmap,
@@ -2269,6 +2271,26 @@ pub fn draw_command_palette_with_scroll(
 
     let list_top = (PALETTE_INPUT_HEIGHT + PALETTE_DIVIDER + PALETTE_PAD) * s;
     let row_h = PALETTE_ROW_HEIGHT * s;
+
+    if visible == 0 {
+        let (title, hint) = palette_empty_message(query);
+        for (line, offset, size, color) in [
+            (title, 1.0, 13.0, text_primary),
+            (hint, 20.0, 11.5, text_secondary),
+        ] {
+            draw_ui_text(
+                pixmap,
+                line,
+                16.0 * s,
+                list_top + offset * s,
+                w - 32.0 * s,
+                size * s,
+                color,
+                TextAlign::Left,
+            );
+        }
+        return;
+    }
 
     for (row_idx, item) in items.iter().skip(safe_scroll).take(visible).enumerate() {
         let abs_idx = safe_scroll + row_idx;
@@ -2457,13 +2479,36 @@ mod tests {
     }
 
     #[test]
+    fn command_palette_empty_state_respects_scope_and_is_not_clickable() {
+        let tabs = palette_empty_message("@sekme arama");
+        assert_eq!(tabs, palette_empty_message("  @TAB arama"));
+        assert_ne!(tabs, palette_empty_message("@tablo"));
+        assert_eq!(hit_test_command_palette(32.0, palette_row_rect(0).1 + 12.0, 0), None);
+        for (dark, scale, query) in [(true, 1.0, "@sekme örnek"), (false, 1.5, "örnek")] {
+            let mut image = tiny_skia::Pixmap::new(
+                (PALETTE_WIDTH * scale) as u32,
+                (palette_height(0) * scale).ceil() as u32,
+            ).unwrap();
+            draw_command_palette(&mut image, query, &[], None, dark, scale);
+            let top = palette_row_rect(0).1;
+            for (start, end) in [(0.0, 19.0), (19.0, PALETTE_ROW_HEIGHT)] {
+                let mut y_range = ((top + start) * scale) as u32..((top + end) * scale) as u32;
+                assert!(y_range.any(|y| {
+                    let bg = image.pixel(10, y).unwrap();
+                    (16..image.width() / 2).any(|x| image.pixel(x, y).unwrap() != bg)
+                }));
+            }
+        }
+    }
+
+    #[test]
     fn palette_height_caps_at_max_items() {
         let h0 = palette_height(0);
         let h3 = palette_height(3);
         let h8 = palette_height(8);
         let h50 = palette_height(50);
 
-        assert_eq!(h0, PALETTE_INPUT_HEIGHT);
+        assert_eq!(h0, palette_height(1));
         assert!(h3 > h0);
         assert!(h8 > h3);
         assert_eq!(h8, h50);

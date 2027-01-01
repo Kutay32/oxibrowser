@@ -69,6 +69,7 @@ pub const SET_OPEN_FULL_ID: u64 = 27;
 
 pub const PALETTE_INPUT_ID: u64 = 30;
 pub const PALETTE_LIST_ID: u64 = 31;
+const PALETTE_STATUS_ID: u64 = 32;
 
 pub const OV_MANAGE_ALL_ID: u64 = 40;
 
@@ -1924,7 +1925,19 @@ pub fn build_command_palette_a11y_tree(
         f64::from(command_palette::PALETTE_WIDTH),
         f64::from(panel_h),
     ));
-    root.set_children(vec![input_id, list_id]);
+    let mut children = vec![input_id, list_id];
+    if items.is_empty() {
+        let id = NodeId(PALETTE_STATUS_ID);
+        let (title, hint) = command_palette::palette_empty_message(query);
+        let mut status = Node::new(Role::Status);
+        status.set_label(format!("{title}. {hint}"));
+        status.set_live(Live::Polite);
+        let (x, y, w, h) = command_palette::palette_row_rect(0);
+        status.set_bounds(sanitize_a11y_rect(x.into(), y.into(), w.into(), h.into()));
+        children.push(id);
+        nodes.push((id, status));
+    }
+    root.set_children(children);
 
     let mut all_nodes = Vec::with_capacity(nodes.len() + 3);
     all_nodes.push((root_id, root));
@@ -2490,6 +2503,18 @@ mod tests {
             .0;
         assert_eq!(play_1, play_2);
         assert_eq!(t1.focus, NodeId(play_1));
+    }
+
+    #[test]
+    fn command_palette_empty_status_keeps_focus_and_has_no_action() {
+        let (tree, actions) = build_command_palette_a11y_tree("@sekme xyz", &[], None, 0, 1.5);
+        let id = NodeId(PALETTE_STATUS_ID);
+        let status = &tree.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+        assert_eq!(status.role(), Role::Status);
+        assert_eq!(status.live(), Some(Live::Polite));
+        assert!(status.label().unwrap().starts_with("Eşleşen sekme yok"));
+        assert_eq!(tree.focus, NodeId(PALETTE_INPUT_ID));
+        assert!(!actions.contains_key(&id.0));
     }
 
     #[test]
