@@ -343,14 +343,14 @@ fn resolve_manifest_name(dir: &Path, manifest: &serde_json::Value, fallback_name
 fn read_extension_manifest(dir: &Path, fallback_name: &str) -> Result<(String, String), String> {
     let manifest_path = dir.join("manifest.json");
     let raw = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("manifest.json okunamadÄ±: {e}"))?;
+        .map_err(|e| format!("manifest.json okunamadı: {e}"))?;
     let json: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("manifest.json JSON hatasÄ±: {e}"))?;
+        serde_json::from_str(&raw).map_err(|e| format!("manifest.json JSON hatası: {e}"))?;
     let (tier, _warnings, blockers) =
         crate::extension_compat::inspect_manifest_compatibility(&json);
     if tier == crate::extension_compat::CompatTier::Incompatible {
         let reason = if blockers.is_empty() {
-            "UzantÄ± manifesti WebView2 ile uyumsuz.".to_string()
+            "Uzantı manifesti WebView2 ile uyumsuz.".to_string()
         } else {
             blockers.join(" ")
         };
@@ -660,7 +660,7 @@ pub fn sync_all_active_extensions(
                 }
             }
             Err(err) => {
-                log::warn!("UzantÄ± uyumluluk derleme hatasÄ± ({active_name}): {err}");
+                log::warn!("Uzantı uyumluluk derleme hatası ({active_name}): {err}");
             }
         }
     }
@@ -1292,6 +1292,20 @@ mod tests {
         assert!(resolve_extension_icon_path(&fb_dir)
             .expect("fallback ikon bulunmalı")
             .ends_with("logo.png"));
+    }
+
+    #[test]
+    fn manifest_errors_use_valid_turkish_utf8() {
+        let g = TempDirGuard::new("turkish-manifest-err");
+
+        let missing_err =
+            read_extension_manifest(&g.0, "demo").expect_err("eksik manifest hata vermeli");
+        assert!(missing_err.starts_with("manifest.json okunamadı:"));
+
+        std::fs::write(g.0.join("manifest.json"), b"{invalid").unwrap();
+        let json_err =
+            read_extension_manifest(&g.0, "demo").expect_err("bozuk JSON hata vermeli");
+        assert!(json_err.starts_with("manifest.json JSON hatası:"));
     }
 
     #[test]

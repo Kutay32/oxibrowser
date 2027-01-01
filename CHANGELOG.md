@@ -2,6 +2,11 @@
 
 Bu projedeki tüm önemli değişiklikler bu dosyada belgelenir. Biçim [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) yaklaşımını ve [Semantic Versioning](https://semver.org/lang/tr/) sürümleme düzenini izler.
 
+## [0.3.1] - 2027-01-01
+
+- Uzantı uyumluluk etiketleri ve hata iletileri bozuk karakterlerden arındırılarak düzgün Türkçe UTF-8 metinle gösteriliyor.
+- Uzantı uyumluluk sayfası ve manifest hata iletileri için Türkçe UTF-8 doğrulama testleri güncellendi.
+
 ## [0.3.0] - 2027-01-01
 
 - `Ctrl+Shift+M` medya paneli oynatma ve duraklatmaya ek olarak zaman çizelgesi, ±10 sn ileri/geri sarma, oynatma hızı, ses ayarı ve desteklenen videolarda PiP kontrolü sunuyor.
