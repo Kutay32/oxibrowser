@@ -1,0 +1,81 @@
+name: Windows EXE
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/windows-exe.yml'
+      - 'assets/windows.rc'
+      - 'assets/AppIcon.ico'
+      - 'scripts/package_windows.py'
+      - 'scripts/test_package_windows.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'src/main.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-single-exe
+      - name: Test packaging checks
+        run: python -m unittest discover -s scripts -p test_package_windows.py
+      - name: Build one executable with embedded runtime libraries
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'release') {
+            python scripts/package_windows.py --tag "$env:RELEASE_TAG"
+          } else {
+            python scripts/package_windows.py
+          }
+      - name: Verify executable version and checksum
+        shell: pwsh
+        run: |
+          $exe = Get-Item target/windows-release/OxiBrowser.exe
+          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
+          if ($exe.VersionInfo.ProductVersion -ne $version) { throw "Unexpected product version" }
+          $expected = (Get-Content "$($exe.FullName).sha256").Split(' ')[0]
+          if ((Get-FileHash $exe.FullName).Hash -ne $expected) { throw "EXE checksum mismatch" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          if-no-files-found: error
+          path: |
+            target/windows-release/OxiBrowser.exe
+            target/windows-release/OxiBrowser.exe.sha256
+
+  publish:
+    name: Attach EXE to published release
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-x64
+      - name: Check digest and attach files without replacing existing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum --check OxiBrowser.exe.sha256
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release upload "$RELEASE_TAG" OxiBrowser.exe OxiBrowser.exe.sha256 --repo "$GITHUB_REPOSITORY"

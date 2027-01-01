@@ -8834,7 +8834,7 @@ document.addEventListener('click', function (e) {
             <li><strong>SHA-256 öz-testi (NIST &quot;{vec_in}&quot;)</strong><small>{sha_badge} · {digest}</small></li>
             <li><strong>Gizli Mod izolasyonu</strong><small>wry .with_incognito(true) (Windows WebView2 InPrivate), geçmiş/parola/oturum diske yazılmaz.</small></li>
             <li><strong>Sync bütünlüğü</strong><small>SHA-256 zarf doğrulamalı JSON snapshot; parolalar taşınabilir snapshot'a düz metin olarak eklenmez.</small></li>
-            <li><strong>Lisans</strong><small>{license} (LICENSE + THIRD_PARTY_NOTICES.md)</small></li>
+            <li><strong>Lisans</strong><small>{license} · <a href="about:version">Lisans ve üçüncü taraf bildirimleri</a></small></li>
             <li><a href="about:vault">OxiVault — Ana Parolalı Şifre Kasası</a><small>PBKDF2-HMAC-SHA256 (120.000 iterasyon) + AES-256-GCM anahtar sarma ve otomatik kilitleme.</small></li>
             <li><a href="about:shield">OxiShield — Gizlilik ve Phishing Kalkanı</a><small>O(labels) izleyici/reklam/phishing engelleme, javascript:/vbscript: koruması ve HTTPS-Only modu.</small></li>
             <li><a href="https://example.com">Canlı HTTPS testi aç (example.com)</a><small>Yeşil kilit ikonu ve WebView2 TLS el sıkışmasını doğrulayın.</small></li>
@@ -9125,7 +9125,12 @@ document.addEventListener('click', function (e) {
 <body>
     <div class="box">
         <h1>OxiBrowser {version}</h1>
-        <p><strong>Lisans:</strong> MIT</p>
+        <details>
+            <summary>MIT lisansı ve üçüncü taraf bildirimleri</summary>
+            <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{license}
+
+{notices}</pre>
+        </details>
         <p><strong>Motor ve Kabuk:</strong> Rust, <code>winit</code> / <code>softbuffer</code> / <code>tiny-skia</code> kabuğu ve Wry native WebView motoru.</p>
         <p><strong>Güvenlik ve Gizlilik Yığını:</strong> <code>rustls + ring</code> TLS 1.2/1.3, <code>AES-256-GCM</code> + DPAPI/0600 yerel kasa koruması, Cloudflare <code>1.1.1.1</code> DoH Güvenli DNS, uBlock Origin Lite (MV3), OxiShield ve Tracker Guard.</p>
         <p><a href="about:settings">Ayarlar</a> · <a href="about:cookies">Çerezler</a> · <a href="about:shield">Kalkan</a> · <a href="about:security">Güvenlik</a> · <a href="about:welcome">Başlangıç</a></p>
@@ -9135,6 +9140,8 @@ document.addEventListener('click', function (e) {
 </html>
 "#,
             css = crate::page_styles::version_css(),
+            license = Self::escape_html(include_str!("../LICENSE")),
+            notices = Self::escape_html(include_str!("../THIRD_PARTY_NOTICES.md")),
             version = Self::escape_html(env!("CARGO_PKG_VERSION")),
             script = Self::internal_nav_script()
         )
@@ -11854,7 +11861,8 @@ mod tests {
         let html = browser.about_version_html();
 
         assert!(html.contains(&format!("OxiBrowser {}", env!("CARGO_PKG_VERSION"))));
-        assert!(html.contains("MIT"));
+        assert!(html.contains(&Browser::escape_html(include_str!("../LICENSE"))));
+        assert!(html.contains(&Browser::escape_html(include_str!("../THIRD_PARTY_NOTICES.md"))));
         assert!(html.contains("about:settings"));
         assert!(html.contains("about:cookies"));
         assert!(html.contains("about:shield"));
