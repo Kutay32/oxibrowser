@@ -3,7 +3,7 @@
 OxiBrowser is licensed under the **MIT License** (see [LICENSE](LICENSE)).
 Generated from `cargo metadata --format-version 1` after dependency cleanup.
 
-## Direct Dependencies (28 entries)
+## Direct Dependencies (29 entries)
 
 | Crate | Version | SPDX License | Repository |
 |---|---|---|---|
@@ -29,6 +29,7 @@ Generated from `cargo metadata --format-version 1` after dependency cleanup.
 | `softbuffer` | `0.4.8` | `MIT OR Apache-2.0` | https://github.com/rust-windowing/softbuffer |
 | `tiny-skia` | `0.11.4` | `BSD-3-Clause` | https://github.com/RazrFalcon/tiny-skia |
 | `tokio` | `1.55.0` | `MIT` | https://github.com/tokio-rs/tokio |
+| `unicode-segmentation` | `1.14.0` | `MIT OR Apache-2.0` | https://github.com/unicode-rs/unicode-segmentation |
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
 | `windows` | `0.61.3` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `winit` | `0.30.13` | `Apache-2.0` | https://github.com/rust-windowing/winit |

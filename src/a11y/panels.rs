@@ -1791,6 +1791,9 @@ fn command_action_hash(action: &CommandAction) -> u64 {
         CommandAction::OpenHistory => stable_a11y_hash(HASH_TAG_PALETTE, &[&[19]]),
         CommandAction::OpenDownloads => stable_a11y_hash(HASH_TAG_PALETTE, &[&[20]]),
         CommandAction::OpenVault => stable_a11y_hash(HASH_TAG_PALETTE, &[&[21]]),
+        CommandAction::OpenBookmarks => stable_a11y_hash(HASH_TAG_PALETTE, &[&[22]]),
+        CommandAction::OpenExtensions => stable_a11y_hash(HASH_TAG_PALETTE, &[&[23]]),
+        CommandAction::OpenPerformance => stable_a11y_hash(HASH_TAG_PALETTE, &[&[24]]),
     }
 }
 
@@ -2503,6 +2506,15 @@ mod tests {
             .0;
         assert_eq!(play_1, play_2);
         assert_eq!(t1.focus, NodeId(play_1));
+    }
+
+    #[test]
+    fn palette_accessibility_keeps_the_unabridged_query() {
+        let query = format!("@sekme {}son", "İ".repeat(225));
+        let (tree, _) = build_command_palette_a11y_tree(&query, &[], None, 0, 1.5);
+        let input = &tree.nodes.iter().find(|(key, _)| key.0 == PALETTE_INPUT_ID).unwrap().1;
+        assert_eq!(input.value(), Some(query.as_str()));
+        assert_eq!(tree.focus, NodeId(PALETTE_INPUT_ID));
     }
 
     #[test]

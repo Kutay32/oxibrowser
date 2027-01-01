@@ -2745,7 +2745,7 @@ dependencies = [
 
 [[package]]
 name = "oxibrowser"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2765,6 +2765,7 @@ dependencies = [
  "softbuffer",
  "tiny-skia",
  "tokio",
+ "unicode-segmentation",
  "url",
  "webview2-com",
  "windows 0.61.3",

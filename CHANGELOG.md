@@ -2,6 +2,12 @@
 
 Bu projedeki tüm önemli değişiklikler bu dosyada belgelenir. Biçim [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) yaklaşımını ve [Semantic Versioning](https://semver.org/lang/tr/) sürümleme düzenini izler.
 
+## [0.4.0] - 2027-01-01
+
+- Komut ve sekme aramasında uzun sorguların sonu görünür kalıyor. Sonuç yoksa ekran okuyucuların da erişebildiği bir öneri gösteriliyor.
+- Palete metin yapıştırabilir, birleşik karakterleri tek adımda silebilir ve Page Up / Page Down ile listede gezinebilirsiniz.
+- Yer imlerini, uzantıları ve performans ayarlarını doğrudan komut paletinden açabilirsiniz.
+
 ## [0.3.2] - 2027-01-01
 
 - Yeni kurulan uzantılar için Türkçe adlar ve bölgesel dil dosyaları daha iyi destekleniyor.

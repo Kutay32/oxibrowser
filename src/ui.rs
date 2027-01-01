@@ -7862,8 +7862,8 @@ impl BrowserApp {
                         if !is_valid_a11y_text_input(&s) {
                             return;
                         }
-                        const MAX_PALETTE_A11Y_QUERY_CHARS: usize = 256;
-                        let clamped: String = s.chars().take(MAX_PALETTE_A11Y_QUERY_CHARS).collect();
+                        let mut clamped = String::new();
+                        command_palette::query::append(&mut clamped, &s);
                         if self.palette_mru_cycle {
                             self.palette_mru_cycle = false;
                             self.tab_cycle = None;
@@ -8781,6 +8781,17 @@ impl BrowserApp {
         }
     }
 
+    fn append_palette_text(&mut self, text: &str) {
+        if self.palette_mru_cycle {
+            self.palette_mru_cycle = false;
+            self.tab_cycle = None;
+            self.palette_query = "@sekme ".to_string();
+        }
+        if command_palette::query::append(&mut self.palette_query, text) {
+            self.refresh_palette_items();
+        }
+    }
+
     fn handle_palette_window_event(&mut self, event: WindowEvent) {
         match event {
             WindowEvent::RedrawRequested => {
@@ -8965,26 +8976,33 @@ impl BrowserApp {
                             self.execute_command_action_for_window(item.action, owner_id);
                         }
                     }
+                    PhysicalKey::Code(key @ (KeyCode::PageUp | KeyCode::PageDown)) if !primary && !is_alt => {
+                        let next = command_palette::query::page(
+                            self.palette_selected,
+                            self.palette_items.len(),
+                            key == KeyCode::PageDown,
+                        );
+                        self.set_palette_selection(next);
+                    }
+                    PhysicalKey::Code(KeyCode::KeyV) if primary && !is_alt => {
+                        if let Some(text) = crate::win_focus::clipboard_get_text() {
+                            self.append_palette_text(&text);
+                        }
+                    }
                     PhysicalKey::Code(KeyCode::Backspace) => {
                         if self.palette_mru_cycle {
                             self.palette_mru_cycle = false;
                             self.tab_cycle = None;
                             self.palette_query = "@sekme ".to_string();
                             self.refresh_palette_items();
-                        } else if self.palette_query.pop().is_some() {
+                        } else if command_palette::query::backspace(&mut self.palette_query, primary) {
                             self.refresh_palette_items();
                         }
                     }
                     _ => {
                         if !primary {
                             if let Some(ch) = extract_printable_text(event.text.as_deref(), &event.logical_key) {
-                                if self.palette_mru_cycle {
-                                    self.palette_mru_cycle = false;
-                                    self.tab_cycle = None;
-                                    self.palette_query = "@sekme ".to_string();
-                                }
-                                self.palette_query.push_str(&ch);
-                                self.refresh_palette_items();
+                                self.append_palette_text(&ch);
                             }
                         }
                     }
@@ -9075,6 +9093,9 @@ impl BrowserApp {
             CommandAction::OpenHistory => self.open_or_focus_internal_tab("about:history"),
             CommandAction::OpenDownloads => self.open_or_focus_internal_tab("about:downloads"),
             CommandAction::OpenVault => self.navigate_active("about:vault"),
+            CommandAction::OpenBookmarks => self.open_or_focus_internal_tab("about:bookmarks"),
+            CommandAction::OpenExtensions => self.open_or_focus_internal_tab("about:extensions"),
+            CommandAction::OpenPerformance => self.open_or_focus_internal_tab("about:performance"),
         }
     }
 
