@@ -7,7 +7,7 @@
 **Rust shell ve native WebView motoru ile geliştirilmiş; güvenlik odaklı, hafif ve modern web tarayıcısı.**
 
 [![CI](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/Kutay32/oxibrowser/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/Version-0.4.0-teal)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.5.0-teal)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/Edition-2021-informational)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -20,7 +20,7 @@
 
 ---
 
-OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünürlüklü (HiDPI) özel tarayıcı kabuğunu, platformun kendi WebView motoru (**WebView2 / WKWebView / WebKitGTK**) ile birleştiren açık kaynaklı bir masaüstü tarayıcısıdır. Güncel sürüm `v0.4.0`.
+OxiBrowser; `winit`, `softbuffer` ve `tiny-skia` ile çizilen yüksek çözünürlüklü (HiDPI) özel tarayıcı kabuğunu, platformun kendi WebView motoru (**WebView2 / WKWebView / WebKitGTK**) ile birleştiren açık kaynaklı bir masaüstü tarayıcısıdır. Güncel sürüm `v0.5.0`.
 
 ---
 
@@ -201,23 +201,26 @@ Not: Linux'ta pano ve klasör seçici için ilgili sistem aracının (`wl-clipbo
 
 ## 🧪 Test ve CI Doğrulama
 
-Depo, **birim testleri**, **60 penetrasyon/güvenlik testi** (Suite 1–12) ve **4 site uyumluluk regresyon testi** olmak üzere otomatik testler (ayrıca **3** ayrı TLS, Cloudflare DoH ve eklenti testi) içerir.
+Rust testleri birim testlerini, güvenlik senaryolarını ve site uyumluluğunu kapsar. Yerel ölçüm için ayrılan testler varsayılan koşuda atlanır.
 
 ```bash
-# Kütüphane (birim) testleri
-cargo test --locked --lib
-
-# Penetrasyon ve güvenlik test paketi
-cargo test --locked --test pentest_security
-
-# Site uyumluluk regresyon testleri
-cargo test --locked --test site_compat_regression
-
-# Tüm hedeflerin derleme kontrolü
+# Birim, entegrasyon, güvenlik, uyumluluk ve dokümantasyon testleri
+cargo test --locked
 cargo check --locked --all-targets
+
+# Sürüm tutarlılığı (Python 3.11+) ve medya denetimleri (Node.js)
+python scripts/check_release.py
+python -m unittest discover -s scripts -p test_release.py
+node scripts/test_media_controls.mjs
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerinde **Windows**, **macOS** ve **Linux** koşucularında tüm test paketlerini çalıştırır; ayrıca `hygiene` işi ile `LICENSE`, `THIRD_PARTY_NOTICES.md` ve `Cargo.lock` takibini doğrular.
+GitHub Actions, master dalına yapılan gönderilerde ve bu dalı hedefleyen PR'larda Windows, macOS ve Linux testlerini çalıştırır. Ayrı işler Rust 1.89 desteğini, lisansları, sürüm tutarlılığını ve medya denetimlerini sınar.
+
+### Profil korunuyor uyarısı
+
+Tarayıcı başlangıçta `profile.json` dosyasını okuyamazsa veya dosya bozuksa o oturumda bu dosyaya yazmaz. Kasa anahtarı okunamadığında ya da şifreli kayıtların anahtarı eksik olduğunda aynı koruma devreye girer. Bu uyarı açıkken oturum değişiklikleri kalıcı olmaz.
+
+Kaydetmeden çıkışı onaylayın. Profil klasörünün bir kopyasını alın, dosya izinlerini ve başka uygulamaların dosyayı kilitleyip kilitlemediğini kontrol edin. Yedekten dönmeniz gerekiyorsa aynı profile ait `profile.json` ve `vault.key` dosyalarını birlikte geri yükleyin. Dosyalar düzeldikten sonra tarayıcıyı yeniden açın. Normal bir oturumda sonradan oluşan geçici yazma hatalarında **Yeniden dene** kullanılabilir.
 
 ---
 
@@ -283,11 +286,11 @@ GitHub Actions (`.github/workflows/ci.yml`) her `push` ve `pull_request` üzerin
 ```text
 .github/workflows/ci.yml    # Windows / macOS / Linux CI ve lisans/hijyen kapısı
 LICENSE                     # MIT lisansı
-CHANGELOG.md                # Sürüm değişiklik günlüğü (v0.1.0 → v0.4.0)
+CHANGELOG.md                # Sürüm değişiklik günlüğü (v0.1.0 → v0.5.0)
 THIRD_PARTY_NOTICES.md      # Üçüncü parti bağımlılık lisans dökümü
 assets/                     # AppIcon.ico/.icns/.iconset, plist ve entitlements
 scripts/                    # macOS bundle, iOS build ve ikon üretim betikleri
-tests/pentest_security.rs   # 60 penetrasyon ve güvenlik regresyon testi (Suite 1–12)
+tests/pentest_security.rs   # Güvenlik regresyon testleri
 src/
 ├── main.rs                 # Binary giriş noktası
 ├── lib.rs                  # Kütüphane kökü ve modül dışa aktarımları
