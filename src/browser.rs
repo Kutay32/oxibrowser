@@ -11696,7 +11696,7 @@ mod tests {
         let browser = guard.browser();
         let html = browser.about_version_html();
 
-        assert!(html.contains("OxiBrowser 0.2.0"));
+        assert!(html.contains(&format!("OxiBrowser {}", env!("CARGO_PKG_VERSION"))));
         assert!(html.contains("MIT"));
         assert!(html.contains("about:settings"));
         assert!(html.contains("about:cookies"));
