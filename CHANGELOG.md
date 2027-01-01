@@ -7,6 +7,7 @@ Bu projedeki tüm önemli değişiklikler bu dosyada belgelenir. Biçim [Keep a 
 - Yeni kurulan uzantılar için Türkçe adlar ve bölgesel dil dosyaları daha iyi destekleniyor.
 - Uzantı adı çözülemediğinde varsa kısa adı gösteriliyor.
 - Bazı eski uzantılarda araç çubuğu simgesinin eksik kalması ve açılır pencere yerine ayarların açılması düzeltildi.
+- WebView2’nin dönüştürülen uzantıları yüklemesini engelleyen yardımcı dosya adları değiştirildi.
 
 ## [0.3.1] - 2027-01-01
 
