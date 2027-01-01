@@ -140,6 +140,18 @@ mod tests {
     }
 
     #[test]
+    fn invalid_or_tiny_widths_never_cut_into_a_grapheme() {
+        for width in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(visible("@sekme", 14.0, width), "");
+        }
+        let width = measure_ui_text_width("…a", 14.0) + 0.1;
+        let result = visible("@sekme deneme a", 14.0, width);
+        assert!(result.starts_with('…') && result.ends_with('a'));
+        assert!(measure_ui_text_width(&result, 14.0) <= width);
+        assert!(visible("@sekme", 14.0, width).starts_with('…'));
+    }
+
+    #[test]
     fn page_navigation_clamps_and_selection_remains_visible() {
         assert_eq!(page(None, 0, true), None);
         assert_eq!(page(Some(6), 50, true), Some(14));

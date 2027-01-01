@@ -216,6 +216,10 @@ node scripts/test_media_controls.mjs
 
 GitHub Actions, master dalına yapılan gönderilerde ve bu dalı hedefleyen PR'larda Windows, macOS ve Linux testlerini çalıştırır. Ayrı işler Rust 1.89 desteğini, lisansları, sürüm tutarlılığını ve medya denetimlerini sınar.
 
+### Yerel satır kapsamı
+
+Rust araç zinciriniz için bir kez `rustup component add llvm-tools-preview` çalıştırın. Ardından `python scripts/rust_coverage.py` ile kütüphane testlerini ölçün. Sonuçlar `target/coverage/html/index.html` ve `target/coverage/lines.json` dosyalarına yazılır. Özet, `src/` içindeki test kodunu içerir. Entegrasyon testleri, JavaScript ve canlı arayüz senaryoları bu ölçüme dahil değildir.
+
 ### Profil korunuyor uyarısı
 
 Tarayıcı başlangıçta `profile.json` dosyasını okuyamazsa veya dosya bozuksa o oturumda bu dosyaya yazmaz. Kasa anahtarı okunamadığında ya da şifreli kayıtların anahtarı eksik olduğunda aynı koruma devreye girer. Bu uyarı açıkken oturum değişiklikleri kalıcı olmaz.

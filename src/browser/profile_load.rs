@@ -88,3 +88,16 @@ impl Loaded {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_metadata_lookup_does_not_initialize_a_new_profile() {
+        let path = Path::new("invalid\0profile.json");
+        let loaded = Loaded::open(path);
+        assert_eq!(loaded.block, Some(WriteBlock::Read));
+        assert!(loaded.raw.is_none());
+    }
+}
