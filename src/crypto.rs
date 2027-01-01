@@ -89,17 +89,27 @@ impl VaultCipher {
         Ok(key)
     }
 
+    pub(crate) fn load_existing_for_profile(profile_path: &Path) -> Result<Self, String> {
+        let key_path = key_path_for_profile(profile_path);
+        if !key_path.is_file() {
+            return Err("Kasa anahtarı dosyası bulunamadı.".into());
+        }
+        let content = std::fs::read_to_string(key_path)
+            .map_err(|e| format!("Kasa anahtarı okunamadı: {e}"))?;
+        let (raw_key, backend) = unprotect_stored_key(content.trim())?;
+        Ok(Self {
+            key: Zeroizing::new(raw_key),
+            key_backend: backend,
+        })
+    }
+
     /// Profil dosyasının yanında `vault.key` dosyasını yükler veya oluşturur.
     pub fn load_or_create_for_profile(profile_path: &Path) -> Result<Self, String> {
         let key_path = key_path_for_profile(profile_path);
-        if key_path.exists() {
-            let content = std::fs::read_to_string(&key_path)
-                .map_err(|e| format!("Kasa anahtarı okunamadı: {e}"))?;
-            let (raw_key, backend) = unprotect_stored_key(content.trim())?;
-            return Ok(Self {
-                key: Zeroizing::new(raw_key),
-                key_backend: backend,
-            });
+        match std::fs::symlink_metadata(&key_path) {
+            Ok(_) => return Self::load_existing_for_profile(profile_path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Kasa anahtarı denetlenemedi: {e}")),
         }
 
         if let Some(parent) = key_path.parent() {

@@ -1,4 +1,6 @@
 mod history;
+mod profile_load;
+use self::profile_load::WriteBlock;
 pub use self::history::HistoryBuffer;
 use self::history::HistorySnapshot;
 
@@ -1220,7 +1222,7 @@ pub struct ProfileStore {
     pub data: ProfileData,
     pub vault: VaultCipher,
     store_id: u64,
-    migration_blocked: bool,
+    write_block: Option<WriteBlock>,
     bg_writer: Arc<OnceLock<ProfileWriterState>>,
 }
 
@@ -1231,7 +1233,7 @@ impl Clone for ProfileStore {
             data: self.data.clone(),
             vault: self.vault.clone(),
             store_id: next_profile_store_id(),
-            migration_blocked: self.migration_blocked,
+            write_block: self.write_block,
             bg_writer: Arc::clone(&self.bg_writer),
         }
     }
@@ -1276,32 +1278,22 @@ impl ProfileStore {
     }
 
     pub fn load_from_path(path: PathBuf) -> Self {
-        let raw_text = std::fs::read_to_string(&path).ok();
-        let data = match raw_text.as_deref() {
-            Some(text) => match serde_json::from_str::<ProfileData>(text) {
-                Ok(data) => data,
-                Err(_) => {
-                    let backup = path.with_extension(format!("json.bad-{}", now_secs()));
-                    let _ = std::fs::rename(&path, backup);
-                    ProfileData::default()
-                }
-            },
-            None => ProfileData::default(),
-        };
-        let vault = VaultCipher::load_or_create_for_profile(&path).unwrap_or_else(|err| {
-            log::warn!("Kasa anahtarı yüklenemedi, geçici bellek anahtarı kullanılıyor: {err}");
-            VaultCipher::from_raw_key(
-                VaultCipher::generate_random_key().unwrap_or([0x5A; 32]),
-            )
-        });
+        let profile_load::Loaded { data, raw: raw_text, vault, block } =
+            profile_load::Loaded::open(&path);
         let mut store = Self {
             path,
             data,
             vault,
             store_id: next_profile_store_id(),
-            migration_blocked: false,
+            write_block: block,
             bg_writer: Arc::default(),
         };
+        if let Some(reason) = block {
+            log::warn!("{}", reason.message());
+            // Never migrate credentials or start a writer with a temporary key.
+            store.data.passwords.clear();
+            return store;
+        }
         // Eski düz metin parolaları otomatik olarak AES-256-GCM biçimine yükselt.
         let mut migrated_passwords = false;
         for cred in &mut store.data.passwords {
@@ -1349,8 +1341,9 @@ impl ProfileStore {
                 }
             }
         }
-        store.migration_blocked = !can_save_migrated_bookmarks;
-        if !store.migration_blocked && (migrated_passwords || migrated_bookmarks) {
+        if !can_save_migrated_bookmarks {
+            store.write_block = Some(WriteBlock::Migration);
+        } else if migrated_passwords || migrated_bookmarks {
             let _ = store.save();
         }
         store
@@ -1363,10 +1356,15 @@ impl ProfileStore {
         })
     }
 
-    fn queue_save(&self) -> Result<(), String> {
-        if self.migration_blocked {
-            return Err("Göç yedeği oluşturulamadı. Profil korunuyor.".into());
+    fn ensure_writable(&self) -> Result<(), String> {
+        match self.write_block {
+            Some(reason) => Err(reason.message().to_owned()),
+            None => Ok(()),
         }
+    }
+
+    fn queue_save(&self) -> Result<(), String> {
+        self.ensure_writable()?;
         let state = self.writer_state();
         let snapshot = state
             .cache
@@ -1385,7 +1383,7 @@ impl ProfileStore {
         cookies_rev: u64,
         last_history_append: Option<(u64, usize)>,
     ) {
-        if self.migration_blocked { return; }
+        if self.write_block.is_some() { return; }
         let state = self.writer_state();
         let snapshot = state
             .cache
@@ -1405,9 +1403,7 @@ impl ProfileStore {
     }
 
     fn save_title_deferred(&self, tab_id: u32, title: &str) -> Result<(), String> {
-        if self.migration_blocked {
-            return Err("Göç yedeği oluşturulamadı. Profil korunuyor.".into());
-        }
+        self.ensure_writable()?;
         let state = self.writer_state();
         let snapshot = state
             .cache
@@ -1434,6 +1430,7 @@ impl ProfileStore {
     }
 
     pub fn flush(&self) -> Result<(), String> {
+        self.ensure_writable()?;
         let Some(state) = self.bg_writer.get() else {
             return Ok(());
         };
@@ -1464,7 +1461,8 @@ impl ProfileStore {
     }
 
     pub fn last_write_error(&self) -> Option<String> {
-        self.bg_writer.get().and_then(|s| s.writer.last_error())
+        self.write_block.map(|why| why.message().to_owned())
+            .or_else(|| self.bg_writer.get().and_then(|s| s.writer.last_error()))
     }
 }
 
@@ -2861,6 +2859,12 @@ impl Browser {
                 "about:profile-retry" => {
                     self.profile_exit_confirm_pending = false;
                     self.pending_exit_without_saving = false;
+                    if self.profile.write_block == Some(WriteBlock::Directory)
+                        && matches!(std::fs::symlink_metadata(&self.profile.path),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        self.profile.write_block = None;
+                    }
                     self.status_message = match self.profile.save() {
                         Ok(()) => "Profil kaydedildi.".into(),
                         Err(err) => format!("Kaydedilemedi: {err}"),
@@ -4951,6 +4955,10 @@ impl Browser {
         username: &str,
         password: &str,
     ) -> bool {
+        if let Some(why) = self.profile.write_block {
+            self.status_message = why.message().to_owned();
+            return false;
+        }
         // Gizli sekme kontrolü aktif sekme yerine gerçek kaynak sekme üzerinden yapılır.
         if let Some(tid) = tab_id {
             if self.tab(tid).is_none_or(|tab| tab.incognito) {
@@ -6432,23 +6440,31 @@ impl Browser {
             ),
             Some(err) => {
                 let escaped_err = Self::escape_html(&err);
-                if self.profile_exit_confirm_pending {
-                    self.list_page_html(
-                        "Profil kaydı",
-                        "Kalıcı yazma hatası — kaydetmeden çıkış onayı",
-                        &format!(
-                            r#"<li><strong>Kaydedilemedi</strong><small>{escaped_err}</small><p>Emin misiniz? Son kaydedilmemiş değişiklikler kaybolacak ve profil dosyası değiştirilmeden çıkılacak.</p><div class="item-actions"><a href="about:profile-retry">Yeniden dene</a> <a href="about:profile-exit-confirm">Evet, kaydetmeden çık</a> <a href="about:profile-exit-cancel">Vazgeç</a></div></li>"#
-                        ),
+                let protected = matches!(self.profile.write_block, Some(why) if why != WriteBlock::Directory);
+                let retry = if protected { "" } else {
+                    r#"<a href="about:profile-retry">Yeniden dene</a> "#
+                };
+                let (heading, hint, actions) = if self.profile_exit_confirm_pending {
+                    (
+                        "Kaydetmeden çıkış onayı",
+                        "Kaydedilmemiş değişiklikler kaybolacak. Profil dosyası değiştirilmeden çıkılsın mı?",
+                        r#"<a href="about:profile-exit-confirm">Evet, kaydetmeden çık</a> <a href="about:profile-exit-cancel">Vazgeç</a>"#,
                     )
                 } else {
-                    self.list_page_html(
-                        "Profil kaydı",
-                        "Profil diske kaydedilemedi",
-                        &format!(
-                            r#"<li><strong>Kaydedilemedi</strong><small>{escaped_err}</small><p>Kaydetmeyi yeniden deneyebilir veya kaydedilmemiş değişikliklerden vazgeçerek güvenle çıkmayı onaylayabilirsiniz.</p><div class="item-actions"><a href="about:profile-retry">Yeniden dene</a> <a href="about:profile-exit-request">Kaydetmeden çık</a></div></li>"#
-                        ),
-                    )
-                }
+                    let (heading, hint) = if protected {
+                        ("Profil korunuyor", "Bu oturumdaki değişiklikler profile kaydedilmeyecek. Tarayıcıyı kapatın, dosyaları kontrol edin ve yeniden açın.")
+                    } else {
+                        ("Profil diske kaydedilemedi", "Kaydetmeyi yeniden deneyebilir veya kaydetmeden çıkabilirsiniz.")
+                    };
+                    (heading, hint, r#"<a href="about:profile-exit-request">Kaydetmeden çık</a>"#)
+                };
+                self.list_page_html(
+                    "Profil kaydı",
+                    heading,
+                    &format!(
+                        r#"<li><strong>Kaydedilemedi</strong><small>{escaped_err}</small><p>{hint}</p><div class="item-actions">{retry}{actions}</div></li>"#
+                    ),
+                )
             }
         }
     }
@@ -9476,6 +9492,139 @@ mod tests {
         assert_eq!(guard.browser().profile.data.settings.home_url, "https://home.test/");
     }
 
+    fn assert_profile_protected(path: &std::path::Path, expected: &[u8]) {
+        let mut store = ProfileStore::load_from_path(path.to_owned());
+        assert!(store.last_write_error().is_some());
+        assert!(store.save().is_err());
+        assert!(store.clone().save().is_err());
+        store.save_background();
+        store.save_session_background(1, 1, 1, None);
+        assert!(store.save_title_deferred(1, "test").is_err());
+        assert!(store.flush().is_err());
+        assert!(store.bg_writer.get().is_none());
+        drop(store);
+        assert_eq!(std::fs::read(path).unwrap(), expected);
+    }
+
+    #[test]
+    fn profile_guard_rejects_corrupt_or_incompatible_input_without_renaming() {
+        let g = TempProfileGuard::new("guard_bad");
+        for input in [&b""[..], b"{", b"\xff\xfe", b"null", b"[]", br#"{"tabs":1,"bookmarks":"wrong"}"#] {
+            std::fs::write(&g.path, input).unwrap();
+            assert_profile_protected(&g.path, input);
+            assert!(!crypto::key_path_for_profile(&g.path).exists());
+        }
+    }
+
+    #[test]
+    fn profile_guard_does_not_overwrite_repaired_file_until_reopened() {
+        let g = TempProfileGuard::new("guard_reopen");
+        std::fs::write(&g.path, b"broken").unwrap();
+        let mut browser = g.browser();
+        let id = browser.new_tab("about:profile-save");
+        browser.switch_to_tab_id(id);
+        let html = browser.profile_save_html();
+        assert!(html.contains("Kaydedilemedi"));
+        assert!(html.contains("about:profile-exit-request"));
+        assert!(!html.contains("about:profile-retry"));
+        let good = br#"{"settings":{"home_url":"https://restored.test/"}}"#;
+        std::fs::write(&g.path, good).unwrap();
+        browser.plan_navigation("about:profile-retry");
+        assert!(browser.profile.flush().is_err());
+        browser.plan_navigation("about:profile-exit-confirm");
+        assert!(!browser.pending_exit_without_saving);
+        browser.plan_navigation("about:profile-exit-request");
+        browser.plan_navigation("about:profile-exit-confirm");
+        assert!(browser.pending_exit_without_saving);
+        drop(browser);
+        assert_eq!(std::fs::read(&g.path).unwrap(), good);
+        let reopened = ProfileStore::load_from_path(g.path.clone());
+        assert_eq!(reopened.data.settings.home_url, "https://restored.test/");
+        reopened.save().unwrap();
+    }
+
+    #[test]
+    fn profile_guard_preserves_data_if_key_is_invalid_or_missing() {
+        let g = TempProfileGuard::new("guard_key");
+        let key = crypto::key_path_for_profile(&g.path);
+        let profile = br#"{"passwords":[{"origin":"https://example.test","username":"demo","password":"enc:v1:fixture","updated_at":1}]}"#;
+        std::fs::write(&g.path, profile).unwrap();
+        assert_profile_protected(&g.path, profile);
+        assert!(!key.exists());
+        std::fs::write(&key, b"bad-key").unwrap();
+        assert_profile_protected(&g.path, profile);
+        assert_eq!(std::fs::read(&key).unwrap(), b"bad-key");
+    }
+
+    #[test]
+    fn profile_guard_allows_normal_use_after_the_original_key_returns() {
+        let g = TempProfileGuard::new("guard_restore_key");
+        let key = crypto::key_path_for_profile(&g.path);
+        let mut store = ProfileStore::load_from_path(g.path.clone());
+        let aad = VaultCipher::credential_aad("https://example.test", "test");
+        store.data.passwords.push(PasswordCredential {
+            origin: "https://example.test".into(),
+            username: "test".into(),
+            password: store.vault.encrypt("fixture", &aad).unwrap(),
+            updated_at: 1,
+        });
+        store.save().unwrap();
+        drop(store);
+        let moved = g.dir.join("held.key");
+        std::fs::rename(&key, &moved).unwrap();
+        let original = std::fs::read(&g.path).unwrap();
+        let mut browser = g.browser();
+        assert!(browser.profile.data.passwords.is_empty());
+        assert!(!browser.save_password_for_url("https://example.test", "test", "temporary"));
+        std::fs::rename(&moved, &key).unwrap();
+        assert!(browser.profile.save().is_err());
+        drop(browser);
+        assert_eq!(std::fs::read(&g.path).unwrap(), original);
+        let reopened = ProfileStore::load_from_path(g.path.clone());
+        let saved = &reopened.data.passwords[0].password;
+        assert_eq!(reopened.vault.decrypt_or_legacy(saved, &aad).unwrap().0, "fixture");
+        reopened.save().unwrap();
+    }
+
+    #[test]
+    fn profile_guard_does_not_replace_a_file_that_replaced_a_directory() {
+        let g = TempProfileGuard::new("guard_directory");
+        std::fs::create_dir(&g.path).unwrap();
+        let mut browser = g.browser();
+        browser.new_tab("about:profile-save");
+        std::fs::remove_dir(&g.path).unwrap();
+        std::fs::write(&g.path, b"{}").unwrap();
+        browser.plan_navigation("about:profile-retry");
+        assert!(browser.profile.save().is_err());
+        drop(browser);
+        assert_eq!(std::fs::read(&g.path).unwrap(), b"{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_guard_does_not_replace_dangling_symlink() {
+        let g = TempProfileGuard::new("guard_link");
+        let target = g.dir.join("missing.json");
+        std::os::unix::fs::symlink(&target, &g.path).unwrap();
+        let store = ProfileStore::load_from_path(g.path.clone());
+        assert!(store.save().is_err());
+        assert_eq!(std::fs::read_link(&g.path).unwrap(), target);
+        assert!(!target.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_guard_preserves_file_after_read_lock_is_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let g = TempProfileGuard::new("guard_lock");
+        std::fs::write(&g.path, b"{}").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&g.path).unwrap();
+        let store = ProfileStore::load_from_path(g.path.clone());
+        drop(lock);
+        assert!(store.save().is_err());
+        assert_eq!(std::fs::read(&g.path).unwrap(), b"{}");
+    }
+
     #[test]
     fn profile_store_loads_saved_json_and_falls_back_on_bad_json() {
         let g = TempProfileGuard::new("profile_store");
@@ -9493,7 +9642,7 @@ mod tests {
             },
             vault: VaultCipher::load_or_create_for_profile(&g.path).unwrap(),
             store_id: next_profile_store_id(),
-            migration_blocked: false,
+            write_block: None,
             bg_writer: Arc::default(),
         };
         store.save().unwrap();

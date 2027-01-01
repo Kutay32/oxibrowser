@@ -2,6 +2,12 @@
 
 Bu projedeki tüm önemli değişiklikler bu dosyada belgelenir. Biçim [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) yaklaşımını ve [Semantic Versioning](https://semver.org/lang/tr/) sürümleme düzenini izler.
 
+## [0.5.0] - 2027-01-01
+
+- Okunamayan veya bozuk profiller korunuyor. Uygulama kaydetmeyi durdurup dosyayı kontrol etmeniz gerektiğini bildiriyor.
+- Kasa anahtarı açılamadığında geçici oturumun parola kayıtları diske yazılmıyor. Şifreli kayıtlar varken eksik anahtarın yerine yenisi oluşturulmuyor.
+- CI artık sürüm bilgilerini, JavaScript medya kontrollerini ve yeni eklenen Rust test paketlerini de denetliyor.
+
 ## [0.4.0] - 2027-01-01
 
 - Komut ve sekme aramasında uzun sorguların sonu görünür kalıyor. Sonuç yoksa ekran okuyucuların da erişebildiği bir öneri gösteriliyor.
